@@ -1,7 +1,7 @@
 import { applyOrder } from '@shared/layout'
 
 /**
- * 中央のタブ列を「いつもある画面（ダッシュボード・ブラウザ・指摘・ビジュアルレビュー・価値ユースケース）」と「開いたもの（設定・ファイル）」に分ける（純粋な関数。単体テストの対象）。
+ * 中央のタブ列を「いつもある画面（ダッシュボード・ブラウザ・指摘・エージェントループ）」と「開いたもの（設定・ファイル）」に分ける（純粋な関数。単体テストの対象）。
  *
  * いつもある画面は列の左に固定の切り替え（セグメント）として置き、開いたファイルとは別の軸にする。
  * ファイルのタブが横幅をすべて使えるように、ドラッグの並び（order）はファイル・設定にだけ効かせる。
@@ -9,7 +9,7 @@ import { applyOrder } from '@shared/layout'
  */
 
 /** いつもある画面のタブ（並びは固定） */
-export const VIEW_TABS = ['dashboard', 'browser', 'findings', 'visual-review', 'value-usecases', 'agent-loop', 'design-system'] as const
+export const VIEW_TABS = ['dashboard', 'browser', 'findings', 'agent-loop'] as const
 export type ViewTab = (typeof VIEW_TABS)[number]
 
 export function isViewTab(tab: string): tab is ViewTab {

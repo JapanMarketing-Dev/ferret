@@ -6,6 +6,7 @@ import { AGENT_CATALOG, BUILTIN_AGENTS, agentLabel, firstCommandWord, isBuiltinA
 import { listAgents } from '../lib/agentListing'
 import { addCustomAgent, isDefaultLaunch, removeCustomAgent, resetLaunchConfig, setAgentEnabled, setLaunchConfig, startableAgents, toggleStartupAgent, updateCustomAgent } from '../lib/agentPrefs'
 import { defaultAgentPrompt, renderAgentPrompt } from '@shared/agentPrompt'
+import { DEFAULT_AGENT_LOOP_PROMPT } from '@shared/agentLoop'
 import { type TranslationKey } from '@shared/i18n'
 import { Button, Field, LocaleSelect, ThemeSegmented, useToast } from '../ui'
 import { starFromMenu } from './StarPrompt'
@@ -16,7 +17,6 @@ import { RemoteSection } from './RemoteSection'
 import { ProjectsSetting } from './ProjectsSetting'
 import { AgentIcon } from './AgentIcon'
 import { AgentResourcesSection } from './AgentResourcesSection'
-import { CliToolsSection } from './CliToolsSection'
 import { BrowserExtensionsSection } from './BrowserExtensionsSection'
 import { BrowserImportSection } from './BrowserImportSection'
 import { BrowserProfilesSection } from './BrowserProfilesSection'
@@ -108,12 +108,15 @@ const PREVIEW_TARGET = { relativeDir: '.ferret/reviews/20261003-101500', feedbac
  * 既定の引数は空。権限確認を省く引数はプロジェクトごとに許したときだけ main が付ける（security-3 [1]、src/shared/agentCatalog.ts）。
  * インストール済みかは main の検出（agents:list / agents:changed）で知る。
  */
-function AgentSection({ value, onChange, prompt, onPromptChange }: {
+function AgentSection({ value, onChange, prompt, onPromptChange, loopPrompt, onLoopPromptChange }: {
   value: AgentPreferences
   onChange: (next: AgentPreferences) => void
   /** 「Agentへ送信」「Agent向けにコピー」の指示。空なら既定文 */
   prompt: string
   onPromptChange: (next: string) => void
+  /** エージェントループの固定プロンプト。空なら既定文 */
+  loopPrompt?: string
+  onLoopPromptChange?: (next: string) => void
 }) {
   const t = useT()
   const locale = useLocale()
@@ -290,6 +293,30 @@ function AgentSection({ value, onChange, prompt, onPromptChange }: {
     <div className="st-agent__reset">
       <Button variant="ghost" disabled={!prompt.trim()} onClick={() => onPromptChange('')}>{t('settings.agents.resetPrompt')}</Button>
     </div>
+
+    {onLoopPromptChange && (
+      <>
+        <label className="st-prompt">
+          <span className="st-row__label">{t('settings.agents.loopPrompt')}</span>
+          <textarea
+            className="st-textarea st-textarea--prompt"
+            rows={5}
+            aria-label={t('settings.agents.loopPrompt')}
+            placeholder={DEFAULT_AGENT_LOOP_PROMPT}
+            spellCheck={false}
+            value={loopPrompt ?? ''}
+            onChange={(e) => onLoopPromptChange(e.target.value)}
+            data-testid="agent-loop-default-prompt"
+          />
+        </label>
+        <p className="st-note">{t('settings.agents.loopPromptHelp')}</p>
+        <div className="st-agent__reset">
+          <Button variant="ghost" disabled={!(loopPrompt ?? '').trim()} onClick={() => onLoopPromptChange('')}>
+            {t('settings.agents.resetLoopPrompt')}
+          </Button>
+        </div>
+      </>
+    )}
     {/* 有効でインストール済みの CLI ごとのスキル・コマンド・MCP（読むだけ） */}
     <AgentResourcesSection agents={options.filter((o) => o.installed && enabled(o.id)).map((o) => ({ id: o.id, label: label(o.id) }))} />
   </div>
@@ -342,6 +369,8 @@ export function SettingsPage({
   onAgentsChange,
   agentPrompt,
   onAgentPromptChange,
+  agentLoopPrompt,
+  onAgentLoopPromptChange,
   focus
 }: {
   value: CaptureSettings
@@ -359,6 +388,8 @@ export function SettingsPage({
   onAgentsChange: (next: AgentPreferences) => void
   agentPrompt: string
   onAgentPromptChange: (next: string) => void
+  agentLoopPrompt?: string
+  onAgentLoopPromptChange?: (next: string) => void
   /** 外から特定の節を開く（Agent 設定・アカウント管理など）。nonce が変わるたびにその節へ移る */
   focus?: { section: SettingsSectionId; nonce: number } | null
 }) {
@@ -457,7 +488,14 @@ export function SettingsPage({
       <DecisionSection recording={recording} />
     </PageSection>,
     agents: <PageSection key="agents" id="agents" title={titleOf('agents')}>
-      <AgentSection value={agents} onChange={onAgentsChange} prompt={agentPrompt} onPromptChange={onAgentPromptChange} />
+      <AgentSection
+        value={agents}
+        onChange={onAgentsChange}
+        prompt={agentPrompt}
+        onPromptChange={onAgentPromptChange}
+        loopPrompt={agentLoopPrompt}
+        onLoopPromptChange={onAgentLoopPromptChange}
+      />
     </PageSection>,
     orchestra: <PageSection key="orchestra" id="orchestra" title={titleOf('orchestra')}>
       {/* 全体の共通のルールとプロダクトごとのルール。読み込み・保存は自分で行う（src/renderer/components/OrchestraSection.tsx） */}
@@ -482,10 +520,6 @@ export function SettingsPage({
     browserImport: <PageSection key="browserImport" id="browserImport" title={titleOf('browserImport')}>
       {/* ほかのブラウザのパスワードの CSV・履歴の取り込み。読み込み・保存は main が行う（src/renderer/components/BrowserImportSection.tsx） */}
       <BrowserImportSection />
-    </PageSection>,
-    cli: <PageSection key="cli" id="cli" title={titleOf('cli')}>
-      {/* よく使うサービスの CLI。ボタンで公式のコマンドを内蔵ターミナルの新しいタブで走らせる（src/renderer/components/CliToolsSection.tsx） */}
-      <CliToolsSection />
       <GithubRepoDefaults />
     </PageSection>,
     about: <PageSection key="about" id="about" title={titleOf('about')}>

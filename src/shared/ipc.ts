@@ -89,7 +89,7 @@ import type { PlanListing, RecordingNote, VisualPlanReply, VisualPlanReplyResult
 import type { AttachOutcome } from './visualReviewRecording'
 import type { ValueReply, ValueReplyResult, ValueUseCaseListing } from './valueUseCase'
 import type { DesignSystemStatus } from './designSystem'
-import type { AgentLoopConfig, AgentLoopState, LoopLiveLog, LoopModelOption } from './agentLoop'
+import type { AgentLoopConfig, AgentLoopState, LoopLiveLog, LoopModelOption, LoopRole } from './agentLoop'
 
 /**
  * IPC の全チャネルを1か所で宣言する。
@@ -160,10 +160,16 @@ export interface IpcRequests {
   'agentLoop:continue': (runId: string, steeringNote?: string) => AgentLoopState
   'agentLoop:approve': (runId: string, note?: string) => AgentLoopState
   'agentLoop:steer': (runId: string, text: string) => AgentLoopState
+  'agentLoop:followUp': (previousRunId: string, feedbackText: string) => AgentLoopState
   'agentLoop:deleteRun': (runId: string) => AgentLoopState
   'agentLoop:clearErrors': () => AgentLoopState
   'agentLoop:captureUrl': (url: string) => { ok: boolean; message?: string }
+  'agentLoop:openInChrome': (url: string) => { ok: boolean; message?: string }
   'agentLoop:readLog': (relPath: string) => string | null
+  'agentLoop:readReport': (relPath: string) => string | null
+  'agentLoop:image': (relPath: string) => string | null
+  'agentLoop:completeStep': (runId: string, role?: LoopRole) => { ok: boolean; message?: string }
+  'agentLoop:resendStepPrompt': (runId: string, role?: LoopRole) => { ok: boolean; message?: string }
   'agentLoop:refreshModels': () => Record<string, LoopModelOption[]>
   /** 価値ユースケースに返事する（承認・フィードバック）。文書の JSON を書き換え、書いた Agent のターミナルへ送る。囲みの screen は手順の通しの番号 */
   'valueUseCase:respond': (id: string, reply: ValueReply) => ValueReplyResult
@@ -248,6 +254,8 @@ export interface IpcRequests {
   'agents:resources': (agent: TuiAgent) => AgentResourceList
   /** 空文字で既定文に戻す */
   'settings:agentPrompt': (template: string) => void
+  /** エージェントループの固定プロンプト。空文字で既定文に戻す */
+  'settings:agentLoopPrompt': (prompt: string) => void
   /** Agent への依頼文の変更（src/shared/agentRequests.ts）。定期の送った時刻は main が持つ */
   'settings:agentRequests': (prefs: import('./agentRequests').AgentRequestPrefs) => void
   /** 選んだ依頼文を、開いているプロジェクトの Agent へ送る（複数ならまとめて1つの依頼） */
@@ -820,7 +828,7 @@ export const IPC_REQUEST_CHANNELS = [
   'app:checkUpdate',
   'app:openUpdate', 'app:openExternal', 'agent:sendText', 'visualReview:list', 'visualReview:image', 'visualReview:respond', 'visualReview:delete', 'visualReview:attachRecording',
   'valueUseCase:list', 'designSystem:status', 'valueUseCase:respond', 'valueUseCase:delete', 'valueUseCase:attachRecording',
-  'agentLoop:state', 'agentLoop:saveConfig', 'agentLoop:start', 'agentLoop:stop', 'agentLoop:continue', 'agentLoop:approve', 'agentLoop:steer', 'agentLoop:deleteRun', 'agentLoop:clearErrors', 'agentLoop:captureUrl', 'agentLoop:readLog', 'agentLoop:refreshModels',
+  'agentLoop:state', 'agentLoop:saveConfig', 'agentLoop:start', 'agentLoop:stop', 'agentLoop:continue', 'agentLoop:approve', 'agentLoop:steer', 'agentLoop:followUp', 'agentLoop:deleteRun', 'agentLoop:clearErrors', 'agentLoop:captureUrl', 'agentLoop:openInChrome', 'agentLoop:readLog', 'agentLoop:readReport', 'agentLoop:image', 'agentLoop:completeStep', 'agentLoop:resendStepPrompt', 'agentLoop:refreshModels',
   'update:status', 'update:download', 'update:install', 'update:setAutoDownload', 'update:versions', 'update:chooseVersion',
   'resources:snapshot',
   'resources:kill',
@@ -858,6 +866,7 @@ export const IPC_REQUEST_CHANNELS = [
   'cliTools:list',
   'agents:resources',
   'settings:agentPrompt',
+  'settings:agentLoopPrompt',
   'settings:agentRequests',
   'agentRequests:send',
   'devPlaybook:state', 'devPlaybook:add', 'devPlaybook:addFile', 'devPlaybook:digest', 'devPlaybook:rebuild', 'devPlaybook:setEnabled', 'devPlaybook:remove',

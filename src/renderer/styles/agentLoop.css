@@ -168,6 +168,10 @@
   gap: var(--space-2);
 }
 
+.aloop__pipeline--two {
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+}
+
 @media (max-width: 860px) {
   .aloop__pipeline {
     grid-template-columns: minmax(0, 1fr);
@@ -700,5 +704,222 @@
   border: var(--size-border) solid var(--color-danger);
   background: var(--color-danger-quiet);
   color: var(--color-danger);
+  font-size: var(--text-xs);
+}
+
+/* ── 人間が求める価値フォーム ──────────────────────────── */
+
+.aloop__values-box {
+  border: var(--size-border) solid var(--color-accent);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-elevated);
+  padding: var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.aloop__textarea--values {
+  min-height: 88px;
+}
+
+.aloop__req-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.aloop__req-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.aloop__req-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.aloop__req-input {
+  flex: 1;
+}
+
+.aloop__req-add {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px;
+}
+
+/* ── 固定ループプロンプト（設定保存） ──────────────────── */
+
+.aloop__prompt-box {
+  border: var(--size-border) solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-app);
+  padding: var(--space-2) var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.aloop__prompt-preview {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--color-text-muted);
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+.aloop__prompt-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* ── Main Agent + Subagents 階層 ───────────────────────── */
+
+.aloop__hierarchy {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.aloop__role--main {
+  border-color: var(--color-accent);
+  background: var(--color-bg-elevated);
+}
+
+.aloop__role-fields--row {
+  display: grid;
+  grid-template-columns: minmax(150px, 1fr) minmax(200px, 1.3fr) minmax(140px, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+
+@media (max-width: 860px) {
+  .aloop__role-fields--row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.aloop__subagents-header {
+  padding-left: 8px;
+  border-left: 2px solid var(--color-border-strong);
+}
+
+/* ── ベンチマーク（メモ付き） ──────────────────────────── */
+
+.aloop__bm-add--with-note {
+  grid-template-columns: 120px minmax(0, 1.1fr) minmax(0, 1fr) auto;
+}
+
+@media (max-width: 900px) {
+  .aloop__bm-add--with-note {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.aloop__bm-note {
+  color: var(--color-text-muted);
+  font-size: 11px;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── ラン詳細の価値進捗チェックリスト ──────────────────── */
+
+.aloop__run-values {
+  border: var(--size-border) solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-app);
+  padding: var(--space-2) var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.aloop__val-checklist {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.aloop__val-item {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: var(--text-xs);
+  line-height: 1.45;
+}
+
+.aloop__val-icon--ok {
+  color: var(--color-success);
+  flex-shrink: 0;
+}
+
+.aloop__val-icon--fail {
+  color: var(--color-danger);
+  flex-shrink: 0;
+}
+
+.aloop__val-icon--pending {
+  color: var(--color-text-muted);
+  flex-shrink: 0;
+}
+
+.aloop__val-text {
+  font-weight: 500;
+}
+
+/* ── 実ターミナル（PTY + xterm.js）埋め込み ───────────── */
+
+.aloop__live--terminal {
+  grid-column: 1 / -1;
+}
+
+.aloop__live-subhead {
+  padding: 4px 10px;
+  font-size: 11px;
+  color: var(--color-text-muted);
+  background: var(--color-bg-panel);
+  border-bottom: var(--size-border) solid var(--color-border);
+}
+
+.aloop__live-term-host {
+  position: relative;
+  width: 100%;
+  height: 380px;
+  min-height: 220px;
+  max-height: 75vh;
+  resize: vertical;
+  overflow: hidden;
+  background: var(--color-bg-terminal);
+}
+
+/* ── メイン Agent 精査（Triage）カード ─────────────────── */
+
+.aloop__step--triage {
+  border-color: var(--color-accent);
+  background: var(--color-bg-elevated);
+}
+
+.aloop__dismissed-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 4px;
+  border-top: var(--size-border) solid var(--color-border);
+}
+
+.aloop__dismissed-item {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
   font-size: var(--text-xs);
 }

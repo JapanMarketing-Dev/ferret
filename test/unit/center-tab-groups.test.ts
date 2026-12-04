@@ -5,14 +5,14 @@ const groups = (over: Partial<Parameters<typeof centerTabGroups>[0]> = {}) =>
   centerTabGroups({ dashboard: false, settingsOpen: false, files: [], order: [], ...over })
 
 describe('中央のタブ列（いつもある画面とファイルを別の軸に分ける）', () => {
-  it('ブラウザ・指摘・ビジュアルレビューは固定の側にだけ並び、ファイルの側には入らない', () => {
+  it('ブラウザ・指摘・エージェントループは固定の側にだけ並び、ファイルの側には入らない', () => {
     const { views, docs } = groups({ files: ['file:/p/a.md', 'file:/p/b.md'] })
-    expect(views).toEqual(['browser', 'findings', 'visual-review', 'value-usecases', 'agent-loop', 'design-system'])
+    expect(views).toEqual(['browser', 'findings', 'agent-loop'])
     expect(docs).toEqual(['file:/p/a.md', 'file:/p/b.md'])
   })
 
   it('全体（すべてのプロダクト）のときだけ、ダッシュボードを先頭に出す', () => {
-    expect(groups({ dashboard: true }).views).toEqual(['dashboard', 'browser', 'findings', 'visual-review', 'value-usecases', 'agent-loop', 'design-system'])
+    expect(groups({ dashboard: true }).views).toEqual(['dashboard', 'browser', 'findings', 'agent-loop'])
     expect(groups({ dashboard: false }).views).not.toContain('dashboard')
   })
 
@@ -31,8 +31,8 @@ describe('中央のタブ列（いつもある画面とファイルを別の軸�
   })
 
   it('以前の並び（ブラウザ・指摘・ダッシュボードを含む）を渡されても、それらはファイルの側に混ざらない', () => {
-    const { views, docs } = groups({ dashboard: true, files: ['file:/p/a.md', 'file:/p/b.md'], order: ['file:/p/b.md', 'findings', 'visual-review', 'browser', 'dashboard', 'file:/p/a.md'] })
-    expect(views).toEqual(['dashboard', 'browser', 'findings', 'visual-review', 'value-usecases', 'agent-loop', 'design-system'])
+    const { views, docs } = groups({ dashboard: true, files: ['file:/p/a.md', 'file:/p/b.md'], order: ['file:/p/b.md', 'findings', 'browser', 'dashboard', 'file:/p/a.md'] })
+    expect(views).toEqual(['dashboard', 'browser', 'findings', 'agent-loop'])
     expect(docs).toEqual(['file:/p/b.md', 'file:/p/a.md'])
   })
 
@@ -41,7 +41,10 @@ describe('中央のタブ列（いつもある画面とファイルを別の軸�
   })
 
   it('いつもある画面の判定', () => {
-    expect(['dashboard', 'browser', 'findings', 'visual-review', 'value-usecases', 'agent-loop', 'design-system'].every(isViewTab)).toBe(true)
+    expect(['dashboard', 'browser', 'findings', 'agent-loop'].every(isViewTab)).toBe(true)
+    expect(isViewTab('visual-review')).toBe(false)
+    expect(isViewTab('value-usecases')).toBe(false)
+    expect(isViewTab('design-system')).toBe(false)
     expect(isViewTab('settings')).toBe(false)
     expect(isViewTab('file:/p/browser')).toBe(false)
     expect(isViewTab('')).toBe(false)

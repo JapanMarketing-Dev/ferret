@@ -8,6 +8,8 @@ import {
   AGENT_LOOP_LIMITS,
   applyGoalCommand,
   buildHeadlessAgentArgv,
+  parseStreamJsonLine,
+  type LoopExecutionEngine,
   type LoopRole
 } from '@shared/agentLoop'
 import { tokenizeStartupCommand } from '@shared/agentLaunch'
@@ -30,6 +32,11 @@ export const GOAL_STEP_TIMEOUT_MS = 45 * 60 * 1000
 /** stdout+stderr をメモリに保持する上限（文字数） */
 const MAX_CAPTURE_CHARS = 200_000
 
+export interface AgentStepControls {
+  completeNow: () => void
+  resendPrompt: () => Promise<void>
+}
+
 export interface AgentStepExecutionInput {
   agent: TuiAgent
   role: LoopRole
@@ -41,9 +48,20 @@ export interface AgentStepExecutionInput {
   extraEnv?: Record<string, string>
   useChrome?: boolean
   useGoalCommand?: boolean
+  executionEngine?: LoopExecutionEngine
+  /** プロンプトを保存した相対パス（.ferret/agent-loop/...） */
+  promptFile?: string
+  /** 結果 JSON の保存先相対パス（.ferret/agent-loop/...） */
+  resultFile?: string
+  /** Markdown レポートの保存先相対パス（任意） */
+  reportFile?: string
   timeoutMs?: number
   signal: AbortSignal
   onChunk?: (chunk: string) => void
+  /** 実ターミナル（PTY）を起動した直後に PTY ID を通知する */
+  onPtyReady?: (ptyId: string) => void
+  /** 実行中のステップを手動完了・プロンプト再送するためのハンドルを登録する */
+  registerControls?: (controls: AgentStepControls) => void
 }
 
 export interface AgentStepExecutionResult {
@@ -57,12 +75,22 @@ export interface AgentStepExecutionResult {
 
 export type AgentStepRunner = (input: AgentStepExecutionInput) => Promise<AgentStepExecutionResult>
 
-/** プロジェクトに不要な環境変数・親セッションの印を外してクリーンな env を作る */
+/** プロジェクトに不要な環境変数・APIキー・親セッションの印を外してサブスク CLI 専用のクリーンな env を作る */
 function sanitizedStepEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const env: Record<string, string> = {}
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined) continue
-    if (['ELECTRON_RUN_AS_NODE', 'NODE_OPTIONS', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN'].includes(key)) continue
+    if ([
+      'ELECTRON_RUN_AS_NODE',
+      'NODE_OPTIONS',
+      'OPENAI_API_KEY',
+      'ANTHROPIC_API_KEY',
+      'ANTHROPIC_AUTH_TOKEN',
+      'GEMINI_API_KEY',
+      'GOOGLE_API_KEY',
+      'CLAUDE_API_KEY',
+      'CODEX_API_KEY'
+    ].includes(key)) continue
     if (isInheritedAgentSessionEnv(key, value)) continue
     if (DECISION_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))) continue
     if (key.startsWith('FERRET_AGENT_')) continue
@@ -144,6 +172,7 @@ export const runHeadlessAgentStep: AgentStepRunner = async (input) => {
   }
 
   try {
+    const wantStreamJson = input.agent === 'claude' || input.agent === 'antigravity'
     const built = buildHeadlessAgentArgv({
       agent: input.agent,
       role: input.role,
@@ -153,11 +182,13 @@ export const runHeadlessAgentStep: AgentStepRunner = async (input) => {
       commandTail: cmd.tail,
       outputLastMessageFile: lastMessageFile,
       useChrome: !!input.useChrome,
-      useGoalCommand: !!input.useGoalCommand
+      useGoalCommand: !!input.useGoalCommand,
+      streamJson: wantStreamJson
     })
     if (!built.ok) throw new Error(built.error)
 
     const resolved = resolveSpawn(trusted.path, built.argv, env)
+    input.onChunk?.(`$ ${cmd.head} ${built.argv.join(' ')}\n`)
     const child = spawn(resolved.file, resolved.args, {
       cwd: input.cwd,
       env: resolved.env,
@@ -169,6 +200,9 @@ export const runHeadlessAgentStep: AgentStepRunner = async (input) => {
 
     let stdout = ''
     let stderr = ''
+    let streamLineBuf = ''
+    let streamAssistantText = ''
+    let streamFinalText = ''
     let aborted = false
     let timedOut = false
 
@@ -177,11 +211,29 @@ export const runHeadlessAgentStep: AgentStepRunner = async (input) => {
       return next.length > MAX_CAPTURE_CHARS ? next.slice(next.length - MAX_CAPTURE_CHARS) : next
     }
 
+    const processStreamLine = (line: string) => {
+      const evt = parseStreamJsonLine(line)
+      if (!evt) {
+        if (line.trim() && !line.trim().startsWith('{')) input.onChunk?.(`${line}\n`)
+        return
+      }
+      if (evt.display) input.onChunk?.(evt.display)
+      if (evt.assistantDelta) streamAssistantText = appendBounded(streamAssistantText, evt.assistantDelta)
+      if (evt.finalText) streamFinalText = evt.finalText
+    }
+
     child.stdout?.setEncoding('utf8')
     child.stderr?.setEncoding('utf8')
     child.stdout?.on('data', (chunk: string) => {
       stdout = appendBounded(stdout, chunk)
-      input.onChunk?.(chunk)
+      if (built.streamJson) {
+        streamLineBuf += chunk
+        const lines = streamLineBuf.split(/\r?\n/)
+        streamLineBuf = lines.pop() ?? ''
+        for (const line of lines) processStreamLine(line)
+      } else {
+        input.onChunk?.(chunk)
+      }
     })
     child.stderr?.on('data', (chunk: string) => {
       stderr = appendBounded(stderr, chunk)
@@ -214,10 +266,21 @@ export const runHeadlessAgentStep: AgentStepRunner = async (input) => {
       input.signal.removeEventListener('abort', onAbort)
     })
 
-    let finalOutput = stdout
+    if (built.streamJson && streamLineBuf.trim()) {
+      processStreamLine(streamLineBuf)
+    }
+
+    let finalOutput = built.streamJson
+      ? (streamFinalText || streamAssistantText || stdout)
+      : stdout
     if (lastMessageFile) {
       const saved = await readFile(lastMessageFile, 'utf8').catch(() => '')
       if (saved.trim()) finalOutput = saved
+    }
+    if (input.resultFile) {
+      const resultAbs = join(input.cwd, ...input.resultFile.split('/'))
+      const resultText = await readFile(resultAbs, 'utf8').catch(() => '')
+      if (resultText.trim()) finalOutput = resultText.trim()
     }
     if (!finalOutput.trim() && stderr.trim()) {
       finalOutput = stderr.slice(-AGENT_LOOP_LIMITS.maxLiveLogChars)

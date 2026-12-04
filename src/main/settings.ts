@@ -191,6 +191,7 @@ export function sanitize(raw: unknown): Settings {
     ...(r.limitFailover && typeof r.limitFailover === 'object' ? { limitFailover: sanitizeLimitFailover(r.limitFailover) } : {}),
     // 空・空白だけは「未設定」（既定文を使う）。長すぎる値は切り詰める
     ...(typeof r.agentPrompt === 'string' && r.agentPrompt.trim() ? { agentPrompt: r.agentPrompt.trim().slice(0, 2000) } : {}),
+    ...(typeof r.agentLoopPrompt === 'string' && r.agentLoopPrompt.trim() ? { agentLoopPrompt: r.agentLoopPrompt.trim().slice(0, 4000) } : {}),
     ...(() => { const requests = sanitizeAgentRequestPrefs(r.agentRequests); return requests ? { agentRequests: requests } : {} })(),
     ...(() => { const orchestra = sanitizeOrchestraRules(r.orchestra); return orchestra ? { orchestra } : {} })(),
     // 判定モデルの接続先。未設定は書かない（既定は Ollama + clef-flash、無効）。キー本体は入れない

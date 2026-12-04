@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { FileCode, FileText, Globe, LayoutDashboard, ListChecks, Palette, RefreshCw, ScanEye, Settings, Target, X } from 'lucide-react'
+import { FileCode, FileText, Globe, LayoutDashboard, ListChecks, RefreshCw, Settings, X } from 'lucide-react'
 import { moveItem } from '@shared/layout'
 import { CountBadge } from '../ui'
 import { useT } from '../lib/i18n'
@@ -16,7 +16,7 @@ import '../styles/editor.css'
 /**
  * settings … 設定のページ（⌘, で開閉。開いている間だけタブを出す）。
  */
-export type CenterTab = 'dashboard' | 'browser' | 'findings' | 'visual-review' | 'value-usecases' | 'agent-loop' | 'design-system' | 'settings' | FileTabId
+export type CenterTab = 'dashboard' | 'browser' | 'findings' | 'agent-loop' | 'settings' | FileTabId
 
 /** タブのドラッグで運ぶデータの種類（ほかの DnD と混ざらないように） */
 const DRAG_TYPE = 'application/x-ade-center-tab'
@@ -43,8 +43,6 @@ export function CenterTabs({
   active,
   pageTitle,
   findingCount,
-  visualReviewCount = 0,
-  valueUseCaseCount = 0,
   agentLoopCount = 0,
   agentLoopRunning = false,
   files = [],
@@ -64,10 +62,6 @@ export function CenterTabs({
   /** ブラウザの切り替えのツールチップに出すページ名 */
   pageTitle: string
   findingCount: number
-  /** ビジュアルレビューで返事を待っている計画の数 */
-  visualReviewCount?: number
-  /** 価値ユースケースで返事を待っている文書の数 */
-  valueUseCaseCount?: number
   /** エージェントループで承認待ちの数 */
   agentLoopCount?: number
   /** エージェントループが実行中か */
@@ -163,38 +157,6 @@ export function CenterTabs({
               <CountBadge count={findingCount} />
             </button>
           )
-          if (tab === 'visual-review') return (
-            <button
-              key={tab}
-              type="button"
-              role="tab"
-              className="cview"
-              aria-selected={active === 'visual-review'}
-              onClick={() => onChange('visual-review')}
-              data-testid="ctab-visual-review"
-              title={visualReviewCount > 0 ? t('visualReview.tabPending', { count: visualReviewCount }) : t('centerTabs.visualReview')}
-            >
-              <ScanEye size={13} strokeWidth={1.75} />
-              <span className="cview__label">{t('centerTabs.visualReview')}</span>
-              <CountBadge count={visualReviewCount} tone="warning" />
-            </button>
-          )
-          if (tab === 'value-usecases') return (
-            <button
-              key={tab}
-              type="button"
-              role="tab"
-              className="cview"
-              aria-selected={active === 'value-usecases'}
-              onClick={() => onChange('value-usecases')}
-              data-testid="ctab-value-usecases"
-              title={valueUseCaseCount > 0 ? t('valueUseCase.tabPending', { count: valueUseCaseCount }) : t('centerTabs.valueUseCases')}
-            >
-              <Target size={13} strokeWidth={1.75} />
-              <span className="cview__label">{t('centerTabs.valueUseCases')}</span>
-              <CountBadge count={valueUseCaseCount} tone="warning" />
-            </button>
-          )
           if (tab === 'agent-loop') return (
             <button
               key={tab}
@@ -209,12 +171,6 @@ export function CenterTabs({
               <RefreshCw size={13} strokeWidth={1.75} />
               <span className="cview__label">{t('centerTabs.agentLoop')}</span>
               <CountBadge count={agentLoopCount > 0 ? agentLoopCount : agentLoopRunning ? 1 : 0} tone={agentLoopCount > 0 ? 'warning' : 'brand'} />
-            </button>
-          )
-          if (tab === 'design-system') return (
-            <button key={tab} type="button" role="tab" className="cview" aria-selected={active === 'design-system'} onClick={() => onChange('design-system')} data-testid="ctab-design-system" title={t('centerTabs.designSystem')}>
-              <Palette size={13} strokeWidth={1.75} />
-              <span className="cview__label">{t('centerTabs.designSystem')}</span>
             </button>
           )
           return (

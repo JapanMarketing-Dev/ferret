@@ -51,7 +51,6 @@ import { extensionPopupGetsReviewPreload, shouldCloseExtensionPopup, type Annota
 import { findProjectByFolder, markProjectOpened, newProject, reorderProjects, upsertProjectFolder } from './projects'
 import { ensureWorkFolder, withWorkProject, workFolderPath } from './workProject'
 import { ensureGlobalFolder, globalFolderPath, readGlobalGuidance, readGlobalRules, syncAgentGlobalRules, syncGlobalFiles, withGlobalOrchestra } from './globalOrchestra'
-import { syncVisualReviewSkill } from './visualReviewSkill'
 import { CallLog, setApiCallSink } from './decision/callLog'
 import { GLOBAL_PROJECTS_FILE, GLOBAL_RULES_FILE } from '@shared/globalOrchestra'
 import { DEV_PLAYBOOK_DIGESTS_DIR, DEV_PLAYBOOK_DIR, DEV_PLAYBOOK_FILE, DEV_PLAYBOOK_SOURCES_FILE } from '@shared/devPlaybook'
@@ -124,7 +123,8 @@ import { allowFrameInApp, isLocalStorybookUrl } from '@shared/designSystem'
 import { acceptsDuringShutdown, replyAfterShutdown } from './ipcShutdown'
 import { BrowserErrorCollector } from './browserErrors'
 import { AgentLoopService } from './agentLoop/service'
-import { AGENT_LOOP_DIR, sanitizeBenchmarkUrl } from '@shared/agentLoop'
+import { createTerminalAgentStepRunner } from './agentLoop/terminalRunner'
+import { AGENT_LOOP_DIR, DEFAULT_AGENT_LOOP_PROMPT, sanitizeBenchmarkUrl } from '@shared/agentLoop'
 import { SCREEN_JPEG_QUALITY } from '@shared/screenCache'
 
 /*
@@ -779,6 +779,8 @@ const fileWatcher = new ProjectWatcher((event) => {
 }, (kind) => {
   send(kind === 'value-usecases' ? 'valueUseCase:changed' : 'visualReview:changed')
   scheduleFeedbackSkillSync()
+}, () => {
+  void agentLoopService?.publish().catch(() => undefined)
 })
 
 /** Office の文書の形式を変える LibreOffice（1つを使い回す。作業フォルダは利用者のデータの下） */
@@ -1814,20 +1816,15 @@ function syncBrowserSkillNow(): void {
     .catch((err: unknown) => reportHandled(err, { area: 'browser', op: 'sync skill' }))
 }
 
-/** 画面・動きの変更を作る前に計画を見せる skill（ferret-visual-review）を Claude Code・Codex に入れる。配布版だけ */
-function syncVisualReviewSkillNow(): void {
+/** エージェントループ用 skill（ferret-agent-loop）を同期し、廃止したブロッキング系 skill（visual-review / value-usecases / design-system）の Ferret 生成版を片付ける。配布版だけ */
+function syncAgentLoopSkillNow(): void {
   if (!IS_PACKAGED) return
-  void Promise.resolve()
-    .then(() => syncVisualReviewSkill(app.getVersion()))
-    .catch((err: unknown) => reportHandled(err, { area: 'review', op: 'sync visual review skill' }))
-  // システムの価値と、価値を得るまでの手順を先に定義して承認を待つ skill（ferret-value-usecases）
-  void import('./valueUseCaseSkill')
-    .then(({ syncValueUseCaseSkill }) => syncValueUseCaseSkill(app.getVersion()))
-    .catch((err: unknown) => reportHandled(err, { area: 'review', op: 'sync value use case skill' }))
-  // どのプロジェクトでも Storybook のデザインシステムを作り、画面はそれだけで組む skill（ferret-design-system）
-  void import('./designSystemSkill')
-    .then(({ syncDesignSystemSkill }) => syncDesignSystemSkill(app.getVersion()))
-    .catch((err: unknown) => reportHandled(err, { area: 'review', op: 'sync design system skill' }))
+  void import('./agentLoop/skill')
+    .then(async ({ syncAgentLoopSkill, cleanupObsoleteSkills }) => {
+      await cleanupObsoleteSkills()
+      await syncAgentLoopSkill(app.getVersion())
+    })
+    .catch((err: unknown) => reportHandled(err, { area: 'review', op: 'sync agent loop skill' }))
 }
 
 /** 内蔵ブラウザの最新の画面の控え（プロジェクトの .ferret/screens/。src/main/screenCache.ts）。E2E では書かない */
@@ -1847,6 +1844,8 @@ function getAgentLoop(): AgentLoopService {
         return { root: workspace.folderPath, project }
       },
       getAgentPrefs: () => currentSettings().agents,
+      getDefaultLoopPrompt: () => currentSettings().agentLoopPrompt?.trim() || DEFAULT_AGENT_LOOP_PROMPT,
+      runner: createTerminalAgentStepRunner(() => terminals),
       getBrowserEnv: async (projectId) => {
         try {
           return await (await browserAutomation()).env(cdpScopeOf(projectId ?? workspace.projectId) ?? undefined)
@@ -2874,6 +2873,7 @@ function registerIpc(): void {
     'agentLoop:continue': async (runId, steeringNote) => getAgentLoop().continueRun(runId, steeringNote),
     'agentLoop:approve': async (runId, note) => getAgentLoop().approveRun(runId, note),
     'agentLoop:steer': async (runId, text) => getAgentLoop().steer(runId, text),
+    'agentLoop:followUp': async (previousRunId, feedbackText) => getAgentLoop().startFollowUp(previousRunId, feedbackText),
     'agentLoop:deleteRun': async (runId) => getAgentLoop().deleteRun(runId),
     'agentLoop:clearErrors': async () => getAgentLoop().clearBrowserErrors(),
     'agentLoop:captureUrl': async (rawUrl) => {
@@ -2882,11 +2882,28 @@ function registerIpc(): void {
       await browser.navigate(safeUrl)
       return { ok: true }
     },
+    'agentLoop:openInChrome': async (rawUrl) => {
+      const safeUrl = sanitizeBenchmarkUrl(rawUrl)
+      if (!safeUrl) return { ok: false, message: 'Invalid URL.' }
+      if (process.platform === 'darwin') {
+        try {
+          const { execFile } = await import('node:child_process')
+          await new Promise<void>((resolve, reject) => {
+            execFile('open', ['-a', 'Google Chrome', safeUrl], { timeout: 5000 }, (err) => (err ? reject(err) : resolve()))
+          })
+          return { ok: true }
+        } catch {
+          // Chrome が既定の場所で見つからなければ OS の既定ブラウザで開く
+        }
+      }
+      await shell.openExternal(safeUrl)
+      return { ok: true }
+    },
     'agentLoop:readLog': async (relPath) => {
       const root = workspace.folderPath
       if (!root || typeof relPath !== 'string') return null
       const normalized = relPath.trim().replace(/\\/g, '/')
-      if (!normalized.startsWith(`${AGENT_LOOP_DIR}/`) || !normalized.endsWith('.log') || normalized.includes('..')) return null
+      if (!normalized.startsWith(`${AGENT_LOOP_DIR}/`) || (!normalized.endsWith('.log') && !normalized.endsWith('.md')) || normalized.includes('..')) return null
       const { assertContained, readFileNoFollow } = await import('./sessions/containment')
       const full = join(root, ...normalized.split('/'))
       try {
@@ -2896,6 +2913,40 @@ function registerIpc(): void {
         return null
       }
     },
+    'agentLoop:readReport': async (relPath) => {
+      const root = workspace.folderPath
+      if (!root || typeof relPath !== 'string') return null
+      const normalized = relPath.trim().replace(/\\/g, '/')
+      if (!normalized.startsWith(`${AGENT_LOOP_DIR}/`) || (!normalized.endsWith('.md') && !normalized.endsWith('.log')) || normalized.includes('..')) return null
+      const { assertContained, readFileNoFollow } = await import('./sessions/containment')
+      const full = join(root, ...normalized.split('/'))
+      try {
+        assertContained(root, full)
+        return await readFileNoFollow(full, 'utf8', { maxBytes: 512 * 1024 })
+      } catch {
+        return null
+      }
+    },
+    'agentLoop:image': async (relPath) => {
+      const root = workspace.folderPath
+      if (!root || typeof relPath !== 'string') return null
+      const normalized = relPath.trim().replace(/\\/g, '/')
+      if (!normalized.startsWith(`${AGENT_LOOP_DIR}/`) || normalized.includes('..')) return null
+      const ext = normalized.toLowerCase().slice(normalized.lastIndexOf('.'))
+      const mime = ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : null
+      if (!mime) return null
+      const { assertContained, readFileNoFollow } = await import('./sessions/containment')
+      const full = join(root, ...normalized.split('/'))
+      try {
+        assertContained(root, full)
+        const buf = await readFileNoFollow(full, null, { maxBytes: 8 * 1024 * 1024 })
+        return `data:${mime};base64,${buf.toString('base64')}`
+      } catch {
+        return null
+      }
+    },
+    'agentLoop:completeStep': async (runId, role) => getAgentLoop().completeStep(runId, role),
+    'agentLoop:resendStepPrompt': async (runId, role) => getAgentLoop().resendStepPrompt(runId, role),
     'agentLoop:refreshModels': async () => getAgentLoop().refreshModels(),
     'valueUseCase:list': async () => {
       const root = workspace.folderPath
@@ -3051,6 +3102,10 @@ function registerIpc(): void {
     'cliTools:list': (refresh) => listCliTools(refresh === true),
     'agents:resources': (agent) => listAgentResources(String(agent) as Parameters<typeof listAgentResources>[0], workspace.folderPath ?? null),
     'settings:agentPrompt': (template) => updateSettings({ agentPrompt: typeof template === 'string' ? template : undefined }),
+    'settings:agentLoopPrompt': (prompt) => {
+      updateSettings({ agentLoopPrompt: typeof prompt === 'string' && prompt.trim() ? prompt.trim().slice(0, 4000) : undefined })
+      void agentLoopService?.publish().catch(() => undefined)
+    },
     'settings:agentRequests': async (prefs) => {
       const { sanitizeAgentRequestPrefs } = await import('@shared/agentRequests')
       updateSettings({ agentRequests: sanitizeAgentRequestPrefs(prefs) })
@@ -3494,7 +3549,14 @@ function registerIpc(): void {
       // Agent の設定のフォルダへ書くので、利用者が押した直後だけ
       if (!gestures.consume('choice')) throw new UserFacingError(t('errors.needsUserAction'))
       const wanted = Array.isArray(agents) ? agents.filter((a): a is AgentSkillAgent => (AGENT_SKILL_AGENTS as readonly string[]).includes(a)) : undefined
-      return (await import('./agentSkill')).installAgentSkill(agentSkillContext(), wanted)
+      const res = await (await import('./agentSkill')).installAgentSkill(agentSkillContext(), wanted)
+      void import('./agentLoop/skill')
+        .then(async ({ syncAgentLoopSkill, cleanupObsoleteSkills }) => {
+          await cleanupObsoleteSkills()
+          await syncAgentLoopSkill(app.getVersion())
+        })
+        .catch(() => undefined)
+      return res
     },
     'settings:onboarding': async (patch) => {
       const { applyOnboardingPatch } = await import('@shared/onboarding')
@@ -4654,7 +4716,7 @@ async function main(): Promise<void> {
   removeLegacyAgentMail()
   removeLegacyPublish()
   syncBrowserSkillNow()
-  syncVisualReviewSkillNow()
+  syncAgentLoopSkillNow()
   scheduleProjectsSkillSync(3000)
   startFeedbackCloudRefresh()
   scheduleGlobalRulesSync(3000)

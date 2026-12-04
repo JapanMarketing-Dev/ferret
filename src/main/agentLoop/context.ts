@@ -488,7 +488,7 @@ export async function collectLoopRoundContext(input: {
     collectedAt,
     appShots,
     benchmarkShots,
-    benchmarkUrls: benchmarks.map((b) => ({ label: b.label, url: b.url })),
+    benchmarkUrls: benchmarks.map((b) => ({ label: b.label, url: b.url, ...(b.exploreNote ? { exploreNote: b.exploreNote } : {}) })),
     errors,
     previousLessonsCount: lessonsCount,
     previousFeedbackSnippet: feedbackBundle.snippet,

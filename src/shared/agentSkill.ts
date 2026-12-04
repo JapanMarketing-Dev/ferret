@@ -230,6 +230,10 @@ An orchestra runs one top-level agent over a group of products, with one subagen
 - **Feedback from one recording across products**: reviews recorded in All products are split by the page URL of each finding; each product's own agent gets its findings directly, and the rest come to the top-level agent with the product named. When you get such a request, run the products in parallel through their subagents, and inside each product run independent work in parallel too.
 - **Interrupted work**: when Ferret was closed or the computer slept in the middle of a request, Ferret reopens the conversation and asks you to continue. Check what is already done (git status, files, the last report) before continuing, and do not redo finished steps.
 
+## Agent Loop (3-Agent autonomous value-improvement loop)
+
+Each project's Agent Loop configuration lives in \`<project>/.ferret/agent-loop/config.json\` (and accumulated lessons/human feedback in \`<project>/.ferret/agent-loop/lessons.md\`). You can brainstorm system value with the human in the terminal and write \`systemValueStatement\`, \`valueRequirements\`, \`benchmarks\`, and \`roles\` (\`main\`, \`reviewer\`, \`implementer\`, optional \`security\`) directly into \`config.json\` — Ferret reloads it live in the Agent Loop tab. Use global \`agentLoopPrompt\` in \`settings.json\` for the recurring default loop prompt. See the \`ferret-agent-loop\` skill for the full schema.
+
 ## How to edit
 
 1. Read the settings file. If it does not exist yet, create it with only the keys you set (Ferret fills in the defaults).

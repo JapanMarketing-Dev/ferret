@@ -55,10 +55,7 @@ import { TitleBar } from './components/TitleBar'
 import { useViewBounds } from './hooks/useViewBounds'
 import { useAnyModalOpen } from './lib/openModals'
 import { useProjectSession } from './hooks/useProjectSession'
-import { useValueUseCases, useVisualReviews } from './hooks/useVisualReviews'
 import { useAgentLoop } from './hooks/useAgentLoop'
-import { useVisualReviewRecording } from './hooks/useVisualReviewRecording'
-import { shouldAutoOpenVisualReview } from '@shared/visualReview'
 import { matchWindowSource } from '@shared/projectTargets'
 import { feedbackPressStartsRecording, planNewReview } from './lib/newReview'
 import { useProjectActivity } from './terminal/agentActivity'
@@ -110,9 +107,6 @@ const { Component: SettingsPage } = preloadable<PropsOf<typeof import('./compone
 const { Component: OrchestraDashboard } = preloadable<PropsOf<typeof import('./components/OrchestraDashboard').OrchestraDashboard>>(() => import('./components/OrchestraDashboard').then((m) => ({ default: m.OrchestraDashboard })))
 const { Component: OnboardingFlow } = preloadable<PropsOf<typeof import('./onboarding/OnboardingFlow').OnboardingFlow>>(() => import('./onboarding/OnboardingFlow').then((m) => ({ default: m.OnboardingFlow })))
 const { Component: MeetingImportDialog } = preloadable<PropsOf<typeof import('./components/MeetingImportDialog').MeetingImportDialog>>(() => import('./components/MeetingImportDialog').then((m) => ({ default: m.MeetingImportDialog })))
-const { Component: DesignSystem } = preloadable<PropsOf<typeof import('./components/DesignSystem').DesignSystem>>(() => import('./components/DesignSystem').then((m) => ({ default: m.DesignSystem })))
-const { Component: ValueUseCases } = preloadable<PropsOf<typeof import('./components/ValueUseCases').ValueUseCases>>(() => import('./components/ValueUseCases').then((m) => ({ default: m.ValueUseCases })))
-const { Component: VisualReview } = preloadable<PropsOf<typeof import('./components/VisualReview').VisualReview>>(() => import('./components/VisualReview').then((m) => ({ default: m.VisualReview })))
 const { Component: AgentLoop } = preloadable<PropsOf<typeof import('./components/AgentLoop').AgentLoop>>(() => import('./components/AgentLoop').then((m) => ({ default: m.AgentLoop })))
 const { Component: Gallery } = preloadable<PropsOf<typeof import('./gallery/Gallery').Gallery>>(() => import('./gallery/Gallery').then((m) => ({ default: m.Gallery })))
 /** 内蔵ブラウザの状態をそのまま読む部品（読み込み中の印・タブの一覧は App を描き直さずにここだけ描き直す。lib/browserStore.ts） */
@@ -172,6 +166,7 @@ function Workspace({ onOnboardingSettled }: { onOnboardingSettled: () => void })
   const [agents, setAgents] = useState<AgentPreferences>(DEFAULT_AGENT_PREFERENCES)
   /** Agentへ渡す指示のテンプレート。空なら既定文 */
   const [agentPrompt, setAgentPrompt] = useState('')
+  const [agentLoopPrompt, setAgentLoopPrompt] = useState('')
   /** プロジェクト一覧・URL登録ダイアログ。開いている間はビューを隠す（ビューがDOMの上に重なるため） */
   const [projectMenuOpen, setProjectMenuOpen] = useState(false)
   const [urlDialogOpen, setUrlDialogOpen] = useState(false)
@@ -259,7 +254,6 @@ function Workspace({ onOnboardingSettled }: { onOnboardingSettled: () => void })
   /** 止めた録画のレビューを main が裏で作っているものと進み具合（録画はもう止まっている。次の録画・プロジェクトの切り替えはできる） */
   const [finishingJobs, setFinishingJobs] = useState<ReviewFinishJob[]>([])
   useEffect(() => window.ade.on('review:finishing', setFinishingJobs), [])
-  const reviewFinishing = finishingJobs.length > 0
   const recordLock = useRef(false)
   /** 次の録画を足す先のレビュー（Findings の「追加で録る」）。toggleRecording が読んで空にする */
   const appendNext = useRef<string | null>(null)
@@ -572,6 +566,10 @@ function Workspace({ onOnboardingSettled }: { onOnboardingSettled: () => void })
     setAgentPrompt(next)
     void window.ade.invoke('settings:agentPrompt', next.trim())
   }
+  const changeAgentLoopPrompt = (next: string) => {
+    setAgentLoopPrompt(next)
+    void window.ade.invoke('settings:agentLoopPrompt', next.trim())
+  }
 
   /** 設定のページを開く。section を渡すとその節へ移る。フィードバックモードではエディタへ戻ってから開く */
   const openSettings = useCallback((section?: SettingsSectionId) => {
@@ -714,18 +712,11 @@ function Workspace({ onOnboardingSettled }: { onOnboardingSettled: () => void })
     return () => offs.forEach((off) => off())
   }, [toast, t, refreshHistory])
 
-  /** ビジュアルレビューの「声と書き込みでフィードバック」。録画が止まってできたレビューを計画に添える */
-  const planRecording = useVisualReviewRecording({ folderPath: workspace.folderPath, active: recording || recordBusy, finishing: reviewFinishing,
-    onReviewUpdated: (next) => { setReview((cur) => (cur?.id === next.id ? next : cur)); void refreshHistory().catch(() => undefined) } })
-  /** 録画を止めたあとに開くタブ。声と書き込みのフィードバックなら計画へ戻す */
-  const activePlanTab = planRecording.activeTab
-  const stoppedTab = useCallback((): CenterTab => activePlanTab() ?? 'findings', [activePlanTab])
   /**
    * 録画の開始・停止。始めるときは既定で「ワンクリック録画」（Ferret の窓がある画面の全体を、選択画面なしで録る。main が画面を決める）。
    * 'target' は選んだ対象（内蔵ブラウザ・選択画面で選んだもの）を録る（対象の選択画面から始めたとき）。
-   * 'plan' は画面全体を録るが、画面は切り替えない（ビジュアルレビューの計画を見せたまま話して囲む）
    */
-  const recordWith = useCallback((how: 'screen' | 'target' | 'plan') => {
+  const recordWith = useCallback((how: 'screen' | 'target') => {
     // Findings の「追加で録る」から来たときだけ、開いているレビューへ足す（1回限り）
     const appendTo = appendNext.current
     appendNext.current = null
@@ -741,12 +732,12 @@ function Workspace({ onOnboardingSettled }: { onOnboardingSettled: () => void })
           // フィードバック画面はビューが全面を覆い、知らせが見えない。エディタへ戻してから伝える
           changeMode('editor')
           // 失敗は main の IPC が Sentry へ送る（ここは既定のまま続ける）
-        await refreshHistory().catch(() => undefined)
+          await refreshHistory().catch(() => undefined)
           throw err
         }
         setTool('none')
         if (!stayFeedbackOnStop) changeMode('editor')
-        setCenterTab(stoppedTab())
+        setCenterTab('findings')
         await refreshHistory()
       } else {
         // 画面全体・別のウインドウを録るなら、内蔵ブラウザにページが無くてもよい（保存先のフォルダは要る）
@@ -754,14 +745,15 @@ function Workspace({ onOnboardingSettled }: { onOnboardingSettled: () => void })
         if (emptyReason && (emptyReason === 'no-folder' || kind === 'browser')) { toast({ tone: 'warning', message: emptyReason === 'load-failed' ? t('app.recordNoPage') : t('app.recordNoFolder') }); return }
         // 録画は書き込みなしで始まる。前回の停止が失敗して道具の表示が残っていても揃える
         setTool('none')
-        if (how !== 'plan') { setCenterTab('browser'); changeMode('feedback') }
+        setCenterTab('browser')
+        changeMode('feedback')
         try {
           setRecordStatus(await window.ade.invoke('recording:start', { captureSystemAudio, captureMic, transcription, language, micDeviceId,
             ...(how === 'target' ? { captureTarget: captureTargetRef.current } : { fullScreen: true }), ...(appendTo ? { appendTo } : {}) }))
-        } catch (err) { if (how !== 'plan') changeMode('editor'); throw err }
+        } catch (err) { changeMode('editor'); throw err }
       }
     }).finally(() => { recordLock.current = false; setRecordBusy(false) })
-  }, [recording, emptyReason, changeMode, run, refreshHistory, toast, captureMic, transcription, captureSystemAudio, language, micDeviceId, stayFeedbackOnStop, stoppedTab])
+  }, [recording, emptyReason, changeMode, run, refreshHistory, toast, captureMic, transcription, captureSystemAudio, language, micDeviceId, stayFeedbackOnStop])
   /** 録画ボタン・⌘⇧R・フィードバックのボタン。始めるときは画面全体（設定・選択なし） */
   const toggleRecording = useCallback(() => recordWith('screen'), [recordWith])
   /**
@@ -815,28 +807,7 @@ function Workspace({ onOnboardingSettled }: { onOnboardingSettled: () => void })
     toggleRecordingRef.current()
   }), [run, projects.projects, recording, toast, t, changeMode])
 
-  const recordingRef = useRef(recording)
-  recordingRef.current = recording
-  /*
-   * ビジュアルレビュー（Agent が作る前に書いた計画。.ferret/visual-review/）。新しい計画が出たら知らせ、
-   * ブラウザ・指摘を見ているだけなら（エディタで打っている・録画中でなければ）タブを開く
-   */
-  const openProposed = (target: 'visual-review' | 'value-usecases'): void => {
-    const active = document.activeElement
-    const typing = !!active && active !== document.body && !active.classList.contains('xterm-helper-textarea')
-      && (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement || (active as HTMLElement).isContentEditable)
-    setCenterTab((tab) => (modeRef.current === 'editor' && shouldAutoOpenVisualReview({ tab, recording: recordingRef.current, typing }) ? target : tab))
-  }
-  const visualReviews = useVisualReviews(workspace.folderPath, (fresh) => {
-    toast({ tone: 'info', message: t('visualReview.newPlan', { title: fresh[0]!.title }) })
-    openProposed('visual-review')
-  })
-  /* 価値ユースケース（.ferret/value-usecases/）。ビジュアルレビューと同じく、新しい文書が出たら知らせ、同じ決まりでタブを開く */
   const agentLoop = useAgentLoop(workspace.folderPath)
-  const valueUseCases = useValueUseCases(workspace.folderPath, (fresh) => {
-    toast({ tone: 'info', message: t('valueUseCase.newDoc', { title: fresh[0]!.title }) })
-    openProposed('value-usecases')
-  })
   /** 全体の Agent が動いているか（右下のボタンの印） */
   const allActivity = useProjectActivity()
   const orchestraBusy = !!workspace.projectId && allActivity[workspace.projectId] === 'working'
@@ -918,14 +889,14 @@ function Workspace({ onOnboardingSettled }: { onOnboardingSettled: () => void })
       window.ade.on('annotation:history', setAnnotationHistory),
       window.ade.on('recording:warning', (message) => { toast({ tone: 'warning', message, duration: 0 }); showNotice(message) }),
       window.ade.on('review:ready', (data) => {
-        setReview(data); setSessionId(data.id); setCenterTab(stoppedTab()); setTool('none')
+        setReview(data); setSessionId(data.id); setCenterTab('findings'); setTool('none')
         if (!stayFeedbackOnStop) changeMode('editor')
         void refreshHistory()
       })
     ]
     void run(async () => { setAvailable(await window.ade.invoke('capture:availability')); setMicDevices(await window.ade.invoke('capture:devices')); await refreshHistory() })
     return () => offs.forEach((off) => off())
-  }, [workspace.folderPath, run, refreshHistory, toast, stayFeedbackOnStop, changeMode, showNotice, stoppedTab])
+  }, [workspace.folderPath, run, refreshHistory, toast, stayFeedbackOnStop, changeMode, showNotice])
 
   /*
    * Agent が progress.json（指摘の進み具合）を書いたら、サイドバーの「完了数/対象数」と開いている Findings を読み直す。
@@ -955,6 +926,7 @@ function Workspace({ onOnboardingSettled }: { onOnboardingSettled: () => void })
       setSplitRatio(settings.splitRatio)
       setAgents(sanitizeAgentPreferences(settings.agents))
       setAgentPrompt(settings.agentPrompt ?? '')
+      setAgentLoopPrompt(settings.agentLoopPrompt ?? '')
       if (settings.capture) {
         setCaptureMic(settings.capture.captureMic); setCaptureSystemAudio(settings.capture.captureSystemAudio)
         setTranscription(settings.capture.transcription); setLanguage(settings.capture.language); setMicDeviceId(settings.capture.micDeviceId ?? '')
@@ -984,6 +956,7 @@ function Workspace({ onOnboardingSettled }: { onOnboardingSettled: () => void })
       // 古い形の設定（main が古いまま動いているときなど）でも描画が落ちないよう、ここでも整える
       setAgents(sanitizeAgentPreferences(settings.agents))
       setAgentPrompt(settings.agentPrompt ?? '')
+      setAgentLoopPrompt(settings.agentLoopPrompt ?? '')
       onboardingStoreRef.current?.reset(settings.onboarding ?? null)
       if (settings.capture) {
         setCaptureMic(settings.capture.captureMic); setCaptureSystemAudio(settings.capture.captureSystemAudio)
@@ -1266,8 +1239,6 @@ function Workspace({ onOnboardingSettled }: { onOnboardingSettled: () => void })
                 active={centerTab}
                 pageTitle={browserState.title}
                 findingCount={review?.document.items.length ?? findings.length}
-                visualReviewCount={visualReviews.pending}
-                valueUseCaseCount={valueUseCases.pending}
                 agentLoopCount={agentLoop.awaiting}
                 agentLoopRunning={agentLoop.running}
                 onChange={setCenterTab}
@@ -1305,6 +1276,8 @@ function Workspace({ onOnboardingSettled }: { onOnboardingSettled: () => void })
               onAgentsChange={changeAgents}
               agentPrompt={agentPrompt}
               onAgentPromptChange={changeAgentPrompt}
+              agentLoopPrompt={agentLoopPrompt}
+              onAgentLoopPromptChange={changeAgentLoopPrompt}
                   focus={settingsFocus}
                 />
                 </Suspense></ErrorBoundary>
@@ -1316,18 +1289,6 @@ function Workspace({ onOnboardingSettled }: { onOnboardingSettled: () => void })
                   </Suspense>
                   </ErrorBoundary>
                 )
-              ) : centerTab === 'visual-review' ? (
-                <ErrorBoundary name="visual-review"><Suspense fallback={<div className="editor-area" />}>
-                  <VisualReview listing={visualReviews.listing} onChanged={visualReviews.reload} folderPath={workspace.folderPath}
-                    recording={{ pending: planRecording.pending?.kind === 'visual-review' ? planRecording.pending : null, busy: recording || recordBusy || (!!planRecording.pending && planRecording.pending.kind !== 'visual-review'), live,
-                      onStart: (plan, note) => { if (planRecording.begin('visual-review', plan, note)) recordWith('plan') }, onNote: (id, note) => planRecording.updateNote('visual-review', id, note), onStop: toggleRecording }} />
-                </Suspense></ErrorBoundary>
-              ) : centerTab === 'value-usecases' ? (
-                <ErrorBoundary name="value-usecases"><Suspense fallback={<div className="editor-area" />}>
-                  <ValueUseCases listing={valueUseCases.listing} onChanged={valueUseCases.reload} folderPath={workspace.folderPath}
-                    recording={{ pending: planRecording.pending?.kind === 'value-usecases' ? planRecording.pending : null, busy: recording || recordBusy || (!!planRecording.pending && planRecording.pending.kind !== 'value-usecases'), live,
-                      onStart: (doc, note) => { if (planRecording.begin('value-usecases', doc, note)) recordWith('plan') }, onNote: (id, note) => planRecording.updateNote('value-usecases', id, note), onStop: toggleRecording }} />
-                </Suspense></ErrorBoundary>
               ) : centerTab === 'agent-loop' ? (
                 <ErrorBoundary name="agent-loop"><Suspense fallback={<div className="editor-area" />}>
                   <AgentLoop
@@ -1337,10 +1298,6 @@ function Workspace({ onOnboardingSettled }: { onOnboardingSettled: () => void })
                     folderPath={workspace.folderPath}
                     onOpenBrowser={() => setCenterTab('browser')}
                   />
-                </Suspense></ErrorBoundary>
-              ) : centerTab === 'design-system' ? (
-                <ErrorBoundary name="design-system"><Suspense fallback={<div className="editor-area" />}>
-                  <DesignSystem folderPath={workspace.folderPath} />
                 </Suspense></ErrorBoundary>
               ) : centerTab === 'browser' ? (
                 <ErrorBoundary name="browser">

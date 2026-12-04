@@ -337,6 +337,7 @@ export const SETTINGS_SCHEMA: JsonSchema = {
       }
     },
     agentPrompt: str('One-line instruction sent to the agent with a review. {{path}} is the absolute path of feedback.md, {{relpath}} the project-relative path. Omit for the default.', { maxLength: 2000 }),
+    agentLoopPrompt: str('Default recurring prompt used automatically whenever the Agent Loop runs. Omit to use the built-in default.', { maxLength: 4000 }),
     whisperModel: str('Absolute path of the local whisper.cpp model (ggml .bin) used for local transcription.'),
     capture: {
       type: 'object',

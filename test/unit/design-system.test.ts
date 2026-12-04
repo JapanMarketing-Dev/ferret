@@ -151,8 +151,8 @@ describe('動いているかを確かめる（main）', () => {
 })
 
 describe('タブ', () => {
-  it('前回開いていたデザインシステムのタブに戻れる', () => {
-    expect(decodeCenterTab('design-system', '/p')).toBe('design-system')
+  it('廃止されたデザインシステムのタブは復元しない', () => {
+    expect(decodeCenterTab('design-system', '/p')).toBeUndefined()
   })
   it('Agent への依頼は skill を名指しし、言語ごと', () => {
     expect(designSystemRequest('ja')).toContain('ferret-design-system')

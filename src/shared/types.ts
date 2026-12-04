@@ -418,6 +418,8 @@ export interface Settings {
   limitFailover?: LimitFailoverPrefs
   /** Agentへ渡す1行の指示のテンプレート（{{path}} = feedback.md の絶対パス、{{relpath}} = 相対パス）。未設定・空なら既定文 */
   agentPrompt?: string
+  /** エージェントループで毎回使う固定プロンプト。未設定・空なら既定文（src/shared/agentLoop.ts） */
+  agentLoopPrompt?: string
   /** 全体（すべてのプロダクト）で人が書く、共通のルールとプロダクトごとのルール（src/shared/orchestrator.ts） */
   orchestra?: import('./orchestrator').OrchestraRules
   /** Agent への依頼文（dream・コンパクト・セキュリティなど。src/shared/agentRequests.ts） */

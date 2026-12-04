@@ -8,8 +8,11 @@ import {
   AGENT_LOOP_RUNS_DIR,
   AGENT_MODEL_CATALOG,
   DEFAULT_AGENT_LOOP_CONFIG,
+  DEFAULT_AGENT_LOOP_PROMPT,
+  applyValueChecks,
   benchmarksFromProjectTargets,
   buildImplementerPrompt,
+  buildMainTriagePrompt,
   buildReviewerPrompt,
   buildSecurityPrompt,
   createLoopRunId,
@@ -20,12 +23,14 @@ import {
   mergedBenchmarks,
   normalizeGoalInput,
   parseImplementReport,
+  parseMainTriage,
   parseStepVerdict,
   pickImplementerForRound,
   sanitizeAgentLoopConfig,
   type AgentLoopConfig,
   type AgentLoopState,
   type FerretFeedbackOverview,
+  type LoopExecutionEngine,
   type LoopFinding,
   type LoopImplementResult,
   type LoopLiveLog,
@@ -33,7 +38,8 @@ import {
   type LoopRole,
   type LoopRound,
   type LoopRun,
-  type LoopStepResult
+  type LoopStepResult,
+  type LoopTriageResult
 } from '@shared/agentLoop'
 import type { AgentPreferences, Project } from '@shared/types'
 import { assertContained, mkdirContained, readFileNoFollow, writeFileNoFollow } from '../sessions/containment'
@@ -45,11 +51,13 @@ import {
   type LoopContextCollectorDeps
 } from './context'
 import { discoverAgentModels } from './models'
-import { runHeadlessAgentStep, type AgentStepRunner } from './runner'
+import { runHeadlessAgentStep, type AgentStepControls, type AgentStepRunner } from './runner'
 
 export interface AgentLoopServiceDeps extends LoopContextCollectorDeps {
   getWorkspace: () => { root: string | null; project: Project | null }
   getAgentPrefs: () => AgentPreferences
+  /** 設定（Settings.agentLoopPrompt）に保存された既定プロンプトを返す */
+  getDefaultLoopPrompt?: () => string
   getBrowserEnv?: (projectId?: string) => Promise<Record<string, string>>
   clearBrowserErrors?: (projectId?: string | null) => void
   emitState: (state: AgentLoopState) => void
@@ -87,6 +95,7 @@ export class AgentLoopService {
   private readonly fetchFeedbackOverview: () => Promise<FerretFeedbackOverview>
   private active: ActiveExecution | null = null
   private liveLogsMap = new Map<LoopRole, LoopLiveLog>()
+  private stepControls = new Map<LoopRole, AgentStepControls>()
   private lastLogEmitAt = 0
   private logTimer: ReturnType<typeof setTimeout> | null = null
   /** 同一プロジェクトの JSON 読み書きを直列化する（Windows の rename と open の EPERM/EBUSY 衝突を防ぐ） */
@@ -114,6 +123,33 @@ export class AgentLoopService {
 
   private currentLiveLogs(): LoopLiveLog[] {
     return Array.from(this.liveLogsMap.values())
+  }
+
+  private resolveDefaultPrompt(): string {
+    const raw = this.deps.getDefaultLoopPrompt?.().trim()
+    return raw || DEFAULT_AGENT_LOOP_PROMPT
+  }
+
+  /** 実行中の実ターミナルステップを手動で完了して次へ進める */
+  completeStep(runId: string, role?: LoopRole): { ok: boolean; message?: string } {
+    if (!this.active || this.active.runId !== runId) {
+      return { ok: false, message: 'No active step for this run.' }
+    }
+    const ctrl = role ? this.stepControls.get(role) : this.stepControls.values().next().value
+    if (!ctrl) return { ok: false, message: 'Step is not running in interactive terminal mode.' }
+    ctrl.completeNow()
+    return { ok: true }
+  }
+
+  /** 実行中の実ターミナルステップへ依頼プロンプトを再送する */
+  async resendStepPrompt(runId: string, role?: LoopRole): Promise<{ ok: boolean; message?: string }> {
+    if (!this.active || this.active.runId !== runId) {
+      return { ok: false, message: 'No active step for this run.' }
+    }
+    const ctrl = role ? this.stepControls.get(role) : this.stepControls.values().next().value
+    if (!ctrl) return { ok: false, message: 'Step is not running in interactive terminal mode.' }
+    await ctrl.resendPrompt()
+    return { ok: true }
   }
 
   /** Agent ごとの利用可能モデル一覧を再検出して返す */
@@ -146,7 +182,8 @@ export class AgentLoopService {
         liveLog: null,
         liveLogs: [],
         agentModels,
-        ferretFeedback
+        ferretFeedback,
+        defaultPrompt: this.resolveDefaultPrompt()
       }
     }
     const [config, runs, lessons] = await Promise.all([
@@ -174,7 +211,8 @@ export class AgentLoopService {
       liveLog: activeLogs[0] ?? null,
       liveLogs: activeLogs,
       agentModels,
-      ferretFeedback
+      ferretFeedback,
+      defaultPrompt: this.resolveDefaultPrompt()
     }
   }
 
@@ -195,6 +233,7 @@ export class AgentLoopService {
     const saved = await this.readConfig(root)
     const rawConfig = sanitizeAgentLoopConfig(override ? { ...saved, ...override, roles: { ...saved.roles, ...(override.roles ?? {}) } } : saved)
     const normalizedGoal = normalizeGoalInput(rawConfig.goal)
+    const effectiveGoal = normalizedGoal.goal || this.resolveDefaultPrompt()
     const config: AgentLoopConfig = {
       ...rawConfig,
       goal: normalizedGoal.goal,
@@ -206,11 +245,22 @@ export class AgentLoopService {
     const benchmarks = mergedBenchmarks(projectBenchmarks, config.benchmarks)
     const createdAt = this.now().toISOString()
     const runId = createLoopRunId(this.now())
+    // 新しいランでは各価値要件を未確認（pending）から誠実に検証し直す
+    const initialValueRequirements = config.valueRequirements.map((v) => ({
+      id: v.id,
+      text: v.text,
+      status: 'pending' as const
+    }))
     const run: LoopRun = {
       id: runId,
       projectId: project?.id ?? null,
       projectName: project?.name || basename(root),
-      goal: config.goal,
+      goal: effectiveGoal,
+      systemValueStatement: config.systemValueStatement,
+      valueRequirements: initialValueRequirements,
+      continueUntilAllValuesMet: config.continueUntilAllValuesMet,
+      useMainAgentTriage: config.useMainAgentTriage,
+      executionEngine: config.executionEngine,
       status: 'collecting',
       createdAt,
       updatedAt: createdAt,
@@ -272,6 +322,7 @@ export class AgentLoopService {
     if (this.active?.runId === runId) {
       this.active.controller.abort()
       this.active = null
+      this.stepControls.clear()
       this.clearLiveLogs()
     }
     const run = await this.readRun(root, runId)
@@ -307,6 +358,36 @@ export class AgentLoopService {
     return this.publish()
   }
 
+  /**
+   * 長時間実行後の人間フィードバックを lessons.md と次ループの初期ステアリングへ踏襲し、新しいループを開始する。
+   */
+  async startFollowUp(previousRunId: string, feedbackText: string): Promise<AgentLoopState> {
+    const { root } = this.deps.getWorkspace()
+    if (!root) throw new Error('Open a project folder first.')
+    if (this.active) throw new Error('An Agent Loop is already running. Stop it first.')
+    const trimmed = feedbackText.trim().slice(0, AGENT_LOOP_LIMITS.maxSteeringChars)
+    const prev = isValidLoopRunId(previousRunId) ? await this.readRun(root, previousRunId) : null
+    if (prev && trimmed) {
+      prev.steeringNotes.push({ at: this.now().toISOString(), round: prev.currentRound, text: trimmed })
+      prev.updatedAt = this.now().toISOString()
+      await this.writeRun(root, prev)
+      await this.persistLessons(root, prev)
+    } else if (trimmed) {
+      const synthetic: Pick<LoopRun, 'id' | 'goal' | 'rounds' | 'steeringNotes'> = {
+        id: previousRunId || 'feedback',
+        goal: '',
+        rounds: [],
+        steeringNotes: [{ at: this.now().toISOString(), round: 1, text: trimmed }]
+      }
+      await this.persistLessons(root, synthetic as LoopRun)
+    }
+    const state = await this.start()
+    if (trimmed && state.activeRunId) {
+      return this.steer(state.activeRunId, trimmed)
+    }
+    return state
+  }
+
   /** 実行中のループを停止する */
   async stop(): Promise<AgentLoopState> {
     const current = this.active
@@ -322,6 +403,7 @@ export class AgentLoopService {
         await this.persistLessons(current.root, run)
       }
       this.active = null
+      this.stepControls.clear()
       this.clearLiveLogs()
     }
     return this.publish()
@@ -335,6 +417,7 @@ export class AgentLoopService {
     }
     if (this.logTimer) clearTimeout(this.logTimer)
     this.logTimer = null
+    this.stepControls.clear()
     this.liveLogsMap.clear()
   }
 
@@ -381,20 +464,64 @@ export class AgentLoopService {
 
       const useChrome = run.useChrome ?? config.useChrome
       const useGoalCommand = run.useGoalCommand ?? config.useGoalCommand
+      const useMainTriage = run.useMainAgentTriage ?? config.useMainAgentTriage
+      const executionEngine: LoopExecutionEngine = run.executionEngine ?? config.executionEngine ?? 'terminal'
+      const requireAllHumanValues = run.continueUntilAllValuesMet ?? config.continueUntilAllValuesMet ?? true
+
+      const unverifiedValueFindings = (): LoopFinding[] => {
+        if (!requireAllHumanValues || !run.valueRequirements?.length) return []
+        return run.valueRequirements
+          .filter((req) => req.status !== 'verified')
+          .map((req) => ({
+            id: `VAL-${req.id}`,
+            severity: 'high' as const,
+            category: 'value' as const,
+            title: `Unfulfilled human value requirement (${req.id}): ${req.text.slice(0, 120)}`,
+            detail: req.lastNote
+              ? `Requirement "${req.text}" is still ${req.status}. Note: ${req.lastNote}`
+              : `Requirement "${req.text}" has not been verified as achieved yet.`,
+            acceptanceCriteria: req.text
+          }))
+      }
+
+      const effectiveReviewDecision = (roundObj: LoopRound): {
+        verdict: 'ok' | 'needs_changes'
+        findings: LoopFinding[]
+        summary: string
+      } => {
+        const triage = roundObj.triage
+        const review = roundObj.review
+        let verdict: 'ok' | 'needs_changes' = triage ? triage.verdict : (review?.verdict ?? 'needs_changes')
+        let findings: LoopFinding[] = triage ? [...triage.acceptedFindings] : [...(review?.findings ?? [])]
+        let summary = triage ? triage.summary : (review?.summary ?? '')
+
+        const pendingValues = unverifiedValueFindings()
+        if (pendingValues.length > 0 || (triage && !triage.allHumanValuesSatisfied)) {
+          verdict = 'needs_changes'
+          if (findings.length === 0 && pendingValues.length > 0) {
+            findings = pendingValues
+          }
+          if (!summary) {
+            summary = `${pendingValues.length} human value requirement(s) still not verified.`
+          }
+        }
+        return { verdict, findings, summary }
+      }
 
       const combineRoundIssues = (roundObj: LoopRound): {
         source: 'review' | 'security' | 'both'
         findings: LoopFinding[]
         summary: string
       } => {
-        const revBad = roundObj.review?.verdict === 'needs_changes'
+        const revDec = effectiveReviewDecision(roundObj)
+        const revBad = revDec.verdict === 'needs_changes'
         const secBad = roundObj.security?.verdict === 'needs_changes'
         if (revBad && secBad) {
           return {
             source: 'both',
-            findings: [...(roundObj.review?.findings ?? []), ...(roundObj.security?.findings ?? [])],
+            findings: [...revDec.findings, ...(roundObj.security?.findings ?? [])],
             summary: [
-              `[Review] ${roundObj.review?.summary ?? ''}`,
+              `[Review/Main] ${revDec.summary}`,
               `[Security] ${roundObj.security?.summary ?? ''}`
             ].filter(Boolean).join('\n')
           }
@@ -408,8 +535,8 @@ export class AgentLoopService {
         }
         return {
           source: 'review',
-          findings: roundObj.review?.findings ?? [],
-          summary: roundObj.review?.summary ?? ''
+          findings: revDec.findings,
+          summary: revDec.summary
         }
       }
 
@@ -420,10 +547,10 @@ export class AgentLoopService {
         const latest = run.rounds[run.rounds.length - 1]
         if (nextAction === 'implement' && latest) {
           const { source, findings, summary } = combineRoundIssues(latest)
-          await this.runImplementStep(root, run, latest, source, findings, summary, extraEnv, signal, useGoalCommand)
+          await this.runImplementStep(root, run, latest, source, findings, summary, extraEnv, signal, { useGoalCommand, executionEngine })
           if (signal.aborted) return
           if (config.securityMode === 'every-round' && source === 'review') {
-            const sec = await this.runSecurityStep(root, run, latest, extraEnv, signal, { useGoalCommand })
+            const sec = await this.runSecurityStep(root, run, latest, extraEnv, signal, { useGoalCommand, executionEngine })
             if (signal.aborted) return
             if (sec.verdict === 'needs_changes' && run.executionMode === 'supervised') {
               await this.pauseForApproval(root, run, 'implement')
@@ -437,18 +564,18 @@ export class AgentLoopService {
           }
           run.currentRound += 1
         } else if (nextAction === 'security' && latest) {
-          const sec = await this.runSecurityStep(root, run, latest, extraEnv, signal, { useGoalCommand })
+          const sec = await this.runSecurityStep(root, run, latest, extraEnv, signal, { useGoalCommand, executionEngine })
           if (signal.aborted) return
           if (sec.verdict === 'ok') {
             latest.finishedAt = this.now().toISOString()
-            await this.finishRun(root, run, 'approved', latest.review?.summary || sec.summary)
+            await this.finishRun(root, run, 'approved', latest.triage?.summary || latest.review?.summary || sec.summary)
             return
           }
           if (run.executionMode === 'supervised') {
             await this.pauseForApproval(root, run, 'implement')
             return
           }
-          await this.runImplementStep(root, run, latest, 'security', sec.findings, sec.summary, extraEnv, signal, useGoalCommand)
+          await this.runImplementStep(root, run, latest, 'security', sec.findings, sec.summary, extraEnv, signal, { useGoalCommand, executionEngine })
           if (signal.aborted) return
           latest.finishedAt = this.now().toISOString()
           if (run.currentRound >= run.maxRounds) {
@@ -496,7 +623,7 @@ export class AgentLoopService {
         await this.writeRun(root, run)
         await this.publish()
 
-        // 2-A. 並列モード（1. レビュー + 3. セキュリティを同時実行 → まとめて 2. 実装で修正）
+        // 2-A. 並列モード（1. レビュー + 3. セキュリティを同時実行 → メイン精査 → まとめて 2. 実装で修正）
         if (run.securityMode === 'parallel') {
           run.status = 'reviewing_and_security'
           run.updatedAt = this.now().toISOString()
@@ -507,18 +634,30 @@ export class AgentLoopService {
             this.runReviewStep(root, run, roundObj, lessonsText, extraEnv, signal, {
               useChrome,
               useGoalCommand,
+              executionEngine,
               manageStatus: false
             }),
             this.runSecurityStep(root, run, roundObj, extraEnv, signal, {
               useGoalCommand,
+              executionEngine,
               manageStatus: false
             })
           ])
           if (signal.aborted) return
 
-          if (review.verdict === 'ok' && sec.verdict === 'ok') {
+          if (useMainTriage) {
+            await this.runMainTriageStep(root, run, roundObj, review, lessonsText, extraEnv, signal, {
+              useChrome,
+              useGoalCommand,
+              executionEngine
+            })
+            if (signal.aborted) return
+          }
+
+          const decision = effectiveReviewDecision(roundObj)
+          if (decision.verdict === 'ok' && sec.verdict === 'ok') {
             roundObj.finishedAt = this.now().toISOString()
-            await this.finishRun(root, run, 'approved', review.summary)
+            await this.finishRun(root, run, 'approved', decision.summary)
             return
           }
 
@@ -534,32 +673,43 @@ export class AgentLoopService {
             return
           }
 
-          await this.runImplementStep(root, run, roundObj, source, findings, summary, extraEnv, signal, useGoalCommand)
+          await this.runImplementStep(root, run, roundObj, source, findings, summary, extraEnv, signal, { useGoalCommand, executionEngine })
           if (signal.aborted) return
           roundObj.finishedAt = this.now().toISOString()
           run.currentRound += 1
           continue
         }
 
-        // 2-B. 通常モード（1. Reviewer → 必要なら 2. Implementer → 最後に 3. Security）
+        // 2-B. 通常モード（1. Reviewer Subagent → 2. Main Agent 精査・価値確認 → 必要なら 3. Implementer Subagent → 最後に Security）
         const review = await this.runReviewStep(root, run, roundObj, lessonsText, extraEnv, signal, {
           useChrome,
-          useGoalCommand
+          useGoalCommand,
+          executionEngine
         })
         if (signal.aborted) return
 
-        if (review.verdict === 'ok') {
-          // レビュー OK → セキュリティチェックへ（on-approve または every-round）
+        if (useMainTriage) {
+          await this.runMainTriageStep(root, run, roundObj, review, lessonsText, extraEnv, signal, {
+            useChrome,
+            useGoalCommand,
+            executionEngine
+          })
+          if (signal.aborted) return
+        }
+
+        const decision = effectiveReviewDecision(roundObj)
+        if (decision.verdict === 'ok') {
+          // レビュー＋メイン価値検証 OK → セキュリティチェックへ（on-approve または every-round）
           if (run.securityMode !== 'off') {
             if (run.executionMode === 'supervised') {
               await this.pauseForApproval(root, run, 'security')
               return
             }
-            const sec = await this.runSecurityStep(root, run, roundObj, extraEnv, signal, { useGoalCommand })
+            const sec = await this.runSecurityStep(root, run, roundObj, extraEnv, signal, { useGoalCommand, executionEngine })
             if (signal.aborted) return
             if (sec.verdict === 'ok') {
               roundObj.finishedAt = this.now().toISOString()
-              await this.finishRun(root, run, 'approved', review.summary)
+              await this.finishRun(root, run, 'approved', decision.summary)
               return
             }
             // セキュリティで指摘が出た → Implementer に修正させて次のラウンドで再レビュー！
@@ -568,7 +718,7 @@ export class AgentLoopService {
               await this.finishRun(root, run, 'max_rounds', `Security audit found issues on final round ${run.maxRounds}.`)
               return
             }
-            await this.runImplementStep(root, run, roundObj, 'security', sec.findings, sec.summary, extraEnv, signal, useGoalCommand)
+            await this.runImplementStep(root, run, roundObj, 'security', sec.findings, sec.summary, extraEnv, signal, { useGoalCommand, executionEngine })
             if (signal.aborted) return
             roundObj.finishedAt = this.now().toISOString()
             run.currentRound += 1
@@ -576,14 +726,14 @@ export class AgentLoopService {
           }
 
           roundObj.finishedAt = this.now().toISOString()
-          await this.finishRun(root, run, 'approved', review.summary)
+          await this.finishRun(root, run, 'approved', decision.summary)
           return
         }
 
-        // レビューで要修正（needs_changes）
+        // 要修正（needs_changes）または人間の価値要件が未達
         if (run.currentRound >= run.maxRounds) {
           roundObj.finishedAt = this.now().toISOString()
-          await this.finishRun(root, run, 'max_rounds', review.summary)
+          await this.finishRun(root, run, 'max_rounds', decision.summary)
           return
         }
 
@@ -592,16 +742,16 @@ export class AgentLoopService {
           return
         }
 
-        // 3. Implementer（既定: Antigravity / Gemini 4 Neon High）で修正
-        await this.runImplementStep(root, run, roundObj, 'review', review.findings, review.summary, extraEnv, signal, useGoalCommand)
+        // 3. Implementer Subagent（既定: Antigravity / Gemini 4 Neon High）で修正
+        await this.runImplementStep(root, run, roundObj, 'review', decision.findings, decision.summary, extraEnv, signal, { useGoalCommand, executionEngine })
         if (signal.aborted) return
 
         // every-round なら修正直後にもセキュリティチェックを走らせる
         if (run.securityMode === 'every-round') {
-          const sec = await this.runSecurityStep(root, run, roundObj, extraEnv, signal, { useGoalCommand })
+          const sec = await this.runSecurityStep(root, run, roundObj, extraEnv, signal, { useGoalCommand, executionEngine })
           if (signal.aborted) return
           if (sec.verdict === 'needs_changes') {
-            await this.runImplementStep(root, run, roundObj, 'security', sec.findings, sec.summary, extraEnv, signal, useGoalCommand)
+            await this.runImplementStep(root, run, roundObj, 'security', sec.findings, sec.summary, extraEnv, signal, { useGoalCommand, executionEngine })
             if (signal.aborted) return
           }
         }
@@ -643,7 +793,7 @@ export class AgentLoopService {
     lessons: string,
     extraEnv: Record<string, string>,
     signal: AbortSignal,
-    opts?: { useChrome?: boolean; useGoalCommand?: boolean; manageStatus?: boolean }
+    opts?: { useChrome?: boolean; useGoalCommand?: boolean; executionEngine?: LoopExecutionEngine; manageStatus?: boolean }
   ): Promise<LoopStepResult> {
     await this.syncSteeringFromDisk(root, run)
     const roleCfg = run.roles.reviewer
@@ -654,6 +804,11 @@ export class AgentLoopService {
       await this.publish()
     }
 
+    const roundRel = `${AGENT_LOOP_DIR}/${run.id}/round-${roundObj.round}`
+    const promptFile = `${roundRel}/reviewer-prompt.md`
+    const reviewReportFile = `${roundRel}/review-report.md`
+    const resultFile = `${roundRel}/reviewer-result.json`
+
     const prompt = buildReviewerPrompt({
       projectName: run.projectName,
       goal: run.goal,
@@ -663,11 +818,20 @@ export class AgentLoopService {
       previousRounds: run.rounds.slice(0, -1),
       steeringNotes: run.steeringNotes,
       lessons,
-      useChrome: !!opts?.useChrome
+      useChrome: !!opts?.useChrome,
+      systemValueStatement: run.systemValueStatement,
+      valueRequirements: run.valueRequirements,
+      reviewReportFile,
+      resultFile
     })
 
     const startedAt = this.now().toISOString()
-    this.startLiveLog(run.id, roundObj.round, 'reviewer', roleCfg.agent, roleCfg.model, startedAt)
+    this.startLiveLog(run.id, roundObj.round, 'reviewer', roleCfg.agent, roleCfg.model, startedAt, {
+      promptFile,
+      reportFile: reviewReportFile,
+      resultFile,
+      engine: opts?.executionEngine
+    })
     const execRes = await this.runner({
       agent: roleCfg.agent,
       role: 'reviewer',
@@ -679,9 +843,16 @@ export class AgentLoopService {
       extraEnv,
       useChrome: !!opts?.useChrome,
       useGoalCommand: !!opts?.useGoalCommand,
+      executionEngine: opts?.executionEngine,
+      promptFile,
+      resultFile,
+      reportFile: reviewReportFile,
       signal,
-      onChunk: (chunk) => this.appendLiveLog('reviewer', chunk)
+      onChunk: (chunk) => this.appendLiveLog('reviewer', chunk),
+      onPtyReady: (ptyId) => this.setLiveLogPty('reviewer', ptyId),
+      registerControls: (ctrl) => this.stepControls.set('reviewer', ctrl)
     })
+    this.stepControls.delete('reviewer')
     this.clearLiveLogs('reviewer')
 
     if (execRes.timedOut) throw new Error('Reviewer agent timed out.')
@@ -689,6 +860,9 @@ export class AgentLoopService {
 
     const logFile = await this.writeStepLog(root, run.id, roundObj.round, 'reviewer', execRes.output, execRes.stderr)
     const parsed = parseStepVerdict(execRes.output, 'reviewer')
+    const ensuredReport = await this.ensureMarkdownReport(root, reviewReportFile, () =>
+      this.formatFallbackReviewMarkdown(roundObj.round, roleCfg.agent, roleCfg.model, parsed.summary, parsed.findings, parsed.valueProofScore)
+    )
     const step: LoopStepResult = {
       role: 'reviewer',
       agent: roleCfg.agent,
@@ -703,6 +877,7 @@ export class AgentLoopService {
       durationMs: execRes.durationMs,
       exitCode: execRes.exitCode,
       ...(logFile ? { logFile } : {}),
+      ...(ensuredReport ? { reportFile: ensuredReport } : {}),
       ...(parsed.parseFallback ? { parseFallback: true } : {})
     }
     roundObj.review = step
@@ -710,6 +885,111 @@ export class AgentLoopService {
     await this.writeRun(root, run)
     await this.publish()
     return step
+  }
+
+  private async runMainTriageStep(
+    root: string,
+    run: LoopRun,
+    roundObj: LoopRound,
+    review: LoopStepResult,
+    lessons: string,
+    extraEnv: Record<string, string>,
+    signal: AbortSignal,
+    opts?: { useChrome?: boolean; useGoalCommand?: boolean; executionEngine?: LoopExecutionEngine }
+  ): Promise<LoopTriageResult> {
+    await this.syncSteeringFromDisk(root, run)
+    const roleCfg = run.roles.main ?? run.roles.implementer
+    run.status = 'triaging'
+    run.updatedAt = this.now().toISOString()
+    await this.writeRun(root, run)
+    await this.publish()
+
+    const roundRel = `${AGENT_LOOP_DIR}/${run.id}/round-${roundObj.round}`
+    const promptFile = `${roundRel}/main-prompt.md`
+    const triageReportFile = `${roundRel}/triage.md`
+    const resultFile = `${roundRel}/main-result.json`
+
+    const prompt = buildMainTriagePrompt({
+      projectName: run.projectName,
+      goal: run.goal,
+      round: roundObj.round,
+      maxRounds: run.maxRounds,
+      review,
+      reviewReportFile: review.reportFile,
+      triageReportFile,
+      resultFile,
+      context: roundObj.context,
+      previousRounds: run.rounds.slice(0, -1),
+      steeringNotes: run.steeringNotes,
+      lessons,
+      systemValueStatement: run.systemValueStatement,
+      valueRequirements: run.valueRequirements
+    })
+
+    const startedAt = this.now().toISOString()
+    this.startLiveLog(run.id, roundObj.round, 'main', roleCfg.agent, roleCfg.model, startedAt, {
+      promptFile,
+      reportFile: triageReportFile,
+      resultFile,
+      engine: opts?.executionEngine
+    })
+    const execRes = await this.runner({
+      agent: roleCfg.agent,
+      role: 'main',
+      model: roleCfg.model,
+      extraArgs: roleCfg.extraArgs,
+      prompt,
+      cwd: root,
+      agentsPrefs: this.deps.getAgentPrefs(),
+      extraEnv,
+      useChrome: !!opts?.useChrome,
+      useGoalCommand: !!opts?.useGoalCommand,
+      executionEngine: opts?.executionEngine,
+      promptFile,
+      resultFile,
+      reportFile: triageReportFile,
+      signal,
+      onChunk: (chunk) => this.appendLiveLog('main', chunk),
+      onPtyReady: (ptyId) => this.setLiveLogPty('main', ptyId),
+      registerControls: (ctrl) => this.stepControls.set('main', ctrl)
+    })
+    this.stepControls.delete('main')
+    this.clearLiveLogs('main')
+
+    if (execRes.timedOut) throw new Error('Main agent timed out during triage.')
+    if (execRes.aborted) throw new Error('Aborted')
+
+    const logFile = await this.writeStepLog(root, run.id, roundObj.round, 'main', execRes.output, execRes.stderr)
+    const parsed = parseMainTriage(execRes.output, review.findings, run.valueRequirements ?? [])
+    if (run.valueRequirements?.length && parsed.valueChecks.length > 0) {
+      run.valueRequirements = applyValueChecks(run.valueRequirements, parsed.valueChecks, roundObj.round)
+    }
+    const ensuredTriage = await this.ensureMarkdownReport(root, triageReportFile, () =>
+      this.formatFallbackTriageMarkdown(roundObj.round, roleCfg.agent, roleCfg.model, parsed)
+    )
+    const triage: LoopTriageResult = {
+      agent: roleCfg.agent,
+      model: roleCfg.model,
+      verdict: parsed.verdict,
+      allHumanValuesSatisfied: parsed.allHumanValuesSatisfied,
+      summary: parsed.summary,
+      acceptedFindings: parsed.acceptedFindings,
+      dismissedFindings: parsed.dismissedFindings,
+      valueChecks: parsed.valueChecks,
+      lessons: parsed.lessons,
+      ...(ensuredTriage ? { triageReportFile: ensuredTriage } : {}),
+      startedAt,
+      finishedAt: this.now().toISOString(),
+      durationMs: execRes.durationMs,
+      exitCode: execRes.exitCode,
+      ...(logFile ? { logFile } : {}),
+      ...(parsed.parseFallback ? { parseFallback: true } : {})
+    }
+    roundObj.triage = triage
+    run.updatedAt = triage.finishedAt
+    await this.writeRun(root, run)
+    await this.publish()
+    return triage
   }
 
   private async runImplementStep(
@@ -721,7 +1001,7 @@ export class AgentLoopService {
     reviewSummary: string,
     extraEnv: Record<string, string>,
     signal: AbortSignal,
-    useGoalCommand?: boolean
+    opts?: { useGoalCommand?: boolean; executionEngine?: LoopExecutionEngine }
   ): Promise<LoopImplementResult> {
     await this.syncSteeringFromDisk(root, run)
     const stagnation = detectReviewStagnation(run.rounds.slice(0, -1), roundObj.review)
@@ -730,6 +1010,10 @@ export class AgentLoopService {
     run.updatedAt = this.now().toISOString()
     await this.writeRun(root, run)
     await this.publish()
+
+    const roundRel = `${AGENT_LOOP_DIR}/${run.id}/round-${roundObj.round}`
+    const promptFile = `${roundRel}/implementer-prompt.md`
+    const resultFile = `${roundRel}/implementer-result.json`
 
     const lessons = await this.readLessons(root)
     const prompt = buildImplementerPrompt({
@@ -743,6 +1027,12 @@ export class AgentLoopService {
       context: roundObj.context,
       steeringNotes: run.steeringNotes,
       lessons,
+      systemValueStatement: run.systemValueStatement,
+      valueRequirements: run.valueRequirements,
+      reviewReportFile: roundObj.review?.reportFile,
+      triageReportFile: roundObj.triage?.triageReportFile,
+      dismissedFindings: roundObj.triage?.dismissedFindings,
+      resultFile,
       ...(escalated && stagnation.reason
         ? {
             escalation: {
@@ -755,7 +1045,11 @@ export class AgentLoopService {
     })
 
     const startedAt = this.now().toISOString()
-    this.startLiveLog(run.id, roundObj.round, 'implementer', roleCfg.agent, roleCfg.model, startedAt)
+    this.startLiveLog(run.id, roundObj.round, 'implementer', roleCfg.agent, roleCfg.model, startedAt, {
+      promptFile,
+      resultFile,
+      engine: opts?.executionEngine
+    })
     const execRes = await this.runner({
       agent: roleCfg.agent,
       role: 'implementer',
@@ -765,10 +1059,16 @@ export class AgentLoopService {
       cwd: root,
       agentsPrefs: this.deps.getAgentPrefs(),
       extraEnv,
-      useGoalCommand: !!useGoalCommand,
+      useGoalCommand: !!opts?.useGoalCommand,
+      executionEngine: opts?.executionEngine,
+      promptFile,
+      resultFile,
       signal,
-      onChunk: (chunk) => this.appendLiveLog('implementer', chunk)
+      onChunk: (chunk) => this.appendLiveLog('implementer', chunk),
+      onPtyReady: (ptyId) => this.setLiveLogPty('implementer', ptyId),
+      registerControls: (ctrl) => this.stepControls.set('implementer', ctrl)
     })
+    this.stepControls.delete('implementer')
     this.clearLiveLogs('implementer')
 
     if (execRes.timedOut) throw new Error('Implementer agent timed out.')
@@ -807,7 +1107,7 @@ export class AgentLoopService {
     roundObj: LoopRound,
     extraEnv: Record<string, string>,
     signal: AbortSignal,
-    opts?: { useGoalCommand?: boolean; manageStatus?: boolean }
+    opts?: { useGoalCommand?: boolean; executionEngine?: LoopExecutionEngine; manageStatus?: boolean }
   ): Promise<LoopStepResult> {
     const roleCfg = run.roles.security
     if (opts?.manageStatus !== false) {
@@ -816,6 +1116,10 @@ export class AgentLoopService {
       await this.writeRun(root, run)
       await this.publish()
     }
+
+    const roundRel = `${AGENT_LOOP_DIR}/${run.id}/round-${roundObj.round}`
+    const promptFile = `${roundRel}/security-prompt.md`
+    const resultFile = `${roundRel}/security-result.json`
 
     const git = await readGitSnapshot(root)
     const prompt = buildSecurityPrompt({
@@ -826,11 +1130,16 @@ export class AgentLoopService {
       gitDiffStat: git.diffStat,
       gitDiffSnippet: git.diffSnippet,
       context: roundObj.context,
-      previousRounds: run.rounds.slice(0, -1)
+      previousRounds: run.rounds.slice(0, -1),
+      resultFile
     })
 
     const startedAt = this.now().toISOString()
-    this.startLiveLog(run.id, roundObj.round, 'security', roleCfg.agent, roleCfg.model, startedAt)
+    this.startLiveLog(run.id, roundObj.round, 'security', roleCfg.agent, roleCfg.model, startedAt, {
+      promptFile,
+      resultFile,
+      engine: opts?.executionEngine
+    })
     const execRes = await this.runner({
       agent: roleCfg.agent,
       role: 'security',
@@ -841,9 +1150,15 @@ export class AgentLoopService {
       agentsPrefs: this.deps.getAgentPrefs(),
       extraEnv,
       useGoalCommand: !!opts?.useGoalCommand,
+      executionEngine: opts?.executionEngine,
+      promptFile,
+      resultFile,
       signal,
-      onChunk: (chunk) => this.appendLiveLog('security', chunk)
+      onChunk: (chunk) => this.appendLiveLog('security', chunk),
+      onPtyReady: (ptyId) => this.setLiveLogPty('security', ptyId),
+      registerControls: (ctrl) => this.stepControls.set('security', ctrl)
     })
+    this.stepControls.delete('security')
     this.clearLiveLogs('security')
 
     if (execRes.timedOut) throw new Error('Security agent timed out.')
@@ -904,10 +1219,125 @@ export class AgentLoopService {
     this.deps.emitLogs?.(logs)
   }
 
-  private startLiveLog(runId: string, round: number, role: LoopRole, agent: LoopRun['roles'][LoopRole]['agent'], model: string, startedAt: string): void {
-    this.liveLogsMap.set(role, { runId, round, role, agent, model, startedAt, tail: '' })
+  private startLiveLog(
+    runId: string,
+    round: number,
+    role: LoopRole,
+    agent: LoopRun['roles'][LoopRole]['agent'],
+    model: string,
+    startedAt: string,
+    meta?: { promptFile?: string; reportFile?: string; resultFile?: string; engine?: LoopExecutionEngine }
+  ): void {
+    this.liveLogsMap.set(role, {
+      runId,
+      round,
+      role,
+      agent,
+      model,
+      startedAt,
+      tail: '',
+      ...(meta?.promptFile ? { promptFile: meta.promptFile } : {}),
+      ...(meta?.reportFile ? { reportFile: meta.reportFile } : {}),
+      ...(meta?.resultFile ? { resultFile: meta.resultFile } : {}),
+      ...(meta?.engine ? { engine: meta.engine } : {})
+    })
     this.lastLogEmitAt = Date.now()
     this.emitCurrentLiveLogs()
+  }
+
+  private setLiveLogPty(role: LoopRole, ptyId: string): void {
+    const existing = this.liveLogsMap.get(role)
+    if (!existing) return
+    this.liveLogsMap.set(role, { ...existing, ptyId })
+    this.lastLogEmitAt = Date.now()
+    this.emitCurrentLiveLogs()
+  }
+
+  private async ensureMarkdownReport(root: string, relPath: string, fallbackBuilder: () => string): Promise<string | null> {
+    try {
+      const full = join(root, ...relPath.split('/'))
+      assertContained(root, full)
+      try {
+        const existing = await readFileNoFollow(full, 'utf8', { maxBytes: 512 * 1024 })
+        if (existing.trim().length > 0) return relPath
+      } catch { /* 未作成なら生成する */ }
+      const dir = join(root, ...relPath.split('/').slice(0, -1))
+      await mkdirContained(dir, { root })
+      await this.writeTextSafe(full, fallbackBuilder())
+      return relPath
+    } catch {
+      return null
+    }
+  }
+
+  private formatFallbackReviewMarkdown(
+    round: number,
+    agent: string,
+    model: string,
+    summary: string,
+    findings: readonly LoopFinding[],
+    valueProofScore?: number
+  ): string {
+    const lines: string[] = [
+      `# Round ${round} Review Report (${agent}${model ? ` / ${model}` : ''})`,
+      '',
+      ...(valueProofScore !== undefined ? [`- **Value Proof Score**: ${valueProofScore}/100`] : []),
+      `- **Summary**: ${summary}`,
+      '',
+      '## Findings',
+      ''
+    ]
+    if (findings.length === 0) {
+      lines.push('- No findings reported.')
+    } else {
+      for (const f of findings) {
+        lines.push(`### [${f.id}] [${f.severity}/${f.category}] ${f.title}`)
+        lines.push(f.detail)
+        if (f.file) lines.push(`- File: \`${f.file}\``)
+        if (f.benchmarkGap) lines.push(`- Benchmark gap: ${f.benchmarkGap}`)
+        if (f.acceptanceCriteria) lines.push(`- Acceptance criteria: ${f.acceptanceCriteria}`)
+        lines.push('')
+      }
+    }
+    return `${lines.join('\n')}\n`
+  }
+
+  private formatFallbackTriageMarkdown(
+    round: number,
+    agent: string,
+    model: string,
+    parsed: ReturnType<typeof parseMainTriage>
+  ): string {
+    const lines: string[] = [
+      `# Round ${round} Main Agent Triage (${agent}${model ? ` / ${model}` : ''})`,
+      '',
+      `- **Verdict**: ${parsed.verdict}`,
+      `- **All Human Values Satisfied**: ${parsed.allHumanValuesSatisfied ? 'Yes' : 'No'}`,
+      `- **Summary**: ${parsed.summary}`,
+      '',
+      '## Accepted Findings for Implementation',
+      ''
+    ]
+    if (parsed.acceptedFindings.length === 0) {
+      lines.push('- None.')
+    } else {
+      for (const f of parsed.acceptedFindings) {
+        lines.push(`- [${f.id}] [${f.severity}/${f.category}] **${f.title}**: ${f.detail}`)
+      }
+    }
+    if (parsed.dismissedFindings.length > 0) {
+      lines.push('', '## Dismissed / Handled by Main Agent', '')
+      for (const d of parsed.dismissedFindings) {
+        lines.push(`- [${d.id}] **${d.title}** (${d.action ?? 'dismissed'}): ${d.reason}`)
+      }
+    }
+    if (parsed.valueChecks.length > 0) {
+      lines.push('', '## Human Value Requirements Check', '')
+      for (const vc of parsed.valueChecks) {
+        lines.push(`- [${vc.id}] **${vc.status}**: ${vc.note}`)
+      }
+    }
+    return `${lines.join('\n')}\n`
   }
 
   private appendLiveLog(role: LoopRole, chunk: string): void {

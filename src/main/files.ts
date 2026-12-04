@@ -542,6 +542,8 @@ export class ProjectWatcher {
   private progress = new Set<string>()
   /** Agent が書いて返事を待つ文書のフォルダが変わった（.ferret/visual-review/・.ferret/value-usecases/） */
   private reviewDocs = new Set<ReviewDocKind>()
+  /** Agent が .ferret/agent-loop/config.json・lessons.md を書き換えた（ferret-agent-loop skill） */
+  private agentLoopDirty = false
   private timer: NodeJS.Timeout | null = null
   /** このまとまりで届いた通知の数と、最初の通知の時刻（ビルドや npm install の通知の嵐を、main の停止の手がかりに残す） */
   private burst = { events: 0, since: 0 }
@@ -555,7 +557,9 @@ export class ProjectWatcher {
      * Agent が .ferret/visual-review/（ビジュアルレビューの計画）・.ferret/value-usecases/（価値ユースケース）に
      * 文書・画像を書いたとき（その種類のタブを読み直す）
      */
-    private readonly onReviewDocs?: (kind: ReviewDocKind) => void) {}
+    private readonly onReviewDocs?: (kind: ReviewDocKind) => void,
+    /** Agent が .ferret/agent-loop/config.json や lessons.md を書いたとき（Agent Loop UI へ即反映） */
+    private readonly onAgentLoopChanged?: () => void) {}
 
   /** 監視の通知1件（まとめて flush で知らせる） */
   private readonly onFsEvent = (_event: string, filename: string | Buffer | null): void => {
@@ -569,6 +573,10 @@ export class ProjectWatcher {
     const docKind: ReviewDocKind | null = isVisualReviewPath(rel) ? 'visual-review' : isValueUseCasePath(rel) ? 'value-usecases' : null
     if (this.onReviewDocs && docKind) {
       this.reviewDocs.add(docKind)
+      this.timer ??= setTimeout(() => this.flush(), CHANGE_BATCH_MS)
+    }
+    if (this.onAgentLoopChanged && (rel === '.ferret/agent-loop/config.json' || rel === '.ferret/agent-loop/lessons.md')) {
+      this.agentLoopDirty = true
       this.timer ??= setTimeout(() => this.flush(), CHANGE_BATCH_MS)
     }
     if (!shouldIncludePath(rel)) return
@@ -621,6 +629,7 @@ export class ProjectWatcher {
     this.overflow = false
     this.progress.clear()
     this.reviewDocs.clear()
+    this.agentLoopDirty = false
   }
 
   private flush(): void {
@@ -637,6 +646,10 @@ export class ProjectWatcher {
       const kinds = [...this.reviewDocs]
       this.reviewDocs.clear()
       for (const kind of kinds) this.onReviewDocs?.(kind)
+    }
+    if (this.agentLoopDirty) {
+      this.agentLoopDirty = false
+      this.onAgentLoopChanged?.()
     }
     if (this.pending.size === 0 && !this.overflow) return
     const paths = [...this.pending]

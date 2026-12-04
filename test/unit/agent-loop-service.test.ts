@@ -13,6 +13,12 @@ import { DEFAULT_AGENT_PREFERENCES, type Project } from '@shared/types'
 import { summarizeCrossProjectFeedback } from '../../src/main/agentLoop/context'
 import { parseAgyModelsOutput, parseClaudeSettingsModels, parseCodexModelsCache } from '../../src/main/agentLoop/models'
 import { AgentLoopService } from '../../src/main/agentLoop/service'
+import { cleanupObsoleteSkills, syncAgentLoopSkill } from '../../src/main/agentLoop/skill'
+import { createTerminalAgentStepRunner, type LoopTerminalHost } from '../../src/main/agentLoop/terminalRunner'
+import { AGENT_LOOP_SKILL_NAME, isAgentLoopSkill } from '@shared/agentLoopSkill'
+import { VISUAL_REVIEW_SKILL_MARKER, VISUAL_REVIEW_SKILL_NAME } from '@shared/visualReviewSkill'
+import { VALUE_USECASE_SKILL_MARKER, VALUE_USECASE_SKILL_NAME } from '@shared/valueUseCaseSkill'
+import { DESIGN_SYSTEM_SKILL_MARKER, DESIGN_SYSTEM_SKILL_NAME } from '@shared/designSystemSkill'
 import type { AgentStepExecutionInput, AgentStepExecutionResult } from '../../src/main/agentLoop/runner'
 
 const tempDirs: string[] = []
@@ -116,7 +122,7 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
       runner
     })
 
-    await service.start({ goal: 'Prove checkout flow value' })
+    await service.start({ goal: 'Prove checkout flow value', useMainAgentTriage: false, autoCaptureBenchmarks: true, securityMode: 'on-approve' })
     const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
     const run = done.runs[0]!
 
@@ -187,7 +193,7 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
       }
     })
 
-    await service.start({ goal: 'Verify security loop' })
+    await service.start({ goal: 'Verify security loop', useMainAgentTriage: false, securityMode: 'on-approve' })
     const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
     expect(done.runs[0]!.rounds).toHaveLength(2)
     expect(sequence).toEqual([
@@ -227,7 +233,7 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
       }
     })
 
-    await service.start({ goal: 'Supervised check', executionMode: 'supervised', securityMode: 'off' })
+    await service.start({ goal: 'Supervised check', executionMode: 'supervised', securityMode: 'off', useMainAgentTriage: false })
     const paused = await waitForStatus(service, (s) => s.runs[0]?.status === 'awaiting_approval')
     const runId = paused.runs[0]!.id
     expect(paused.runs[0]!.pendingNext).toBe('implement')
@@ -259,7 +265,7 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
       }
     })
 
-    await service.start({ goal: 'Loop cap test', maxRounds: 2, securityMode: 'off' })
+    await service.start({ goal: 'Loop cap test', maxRounds: 2, securityMode: 'off', useMainAgentTriage: false })
     const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'max_rounds')
     expect(done.runs[0]!.rounds).toHaveLength(2)
   })
@@ -325,7 +331,7 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
       }
     })
 
-    await service.start({ goal: '/goal Parallel review & security', securityMode: 'parallel' })
+    await service.start({ goal: '/goal Parallel review & security', securityMode: 'parallel', useMainAgentTriage: false })
     const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
     const run = done.runs[0]!
 
@@ -365,14 +371,14 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
       }
     })
 
-    await service.start({ goal: 'Check feedback', securityMode: 'off', useChrome: true, useGoalCommand: true })
+    await service.start({ goal: 'Check feedback', securityMode: 'off', useChrome: true, useGoalCommand: true, useMainAgentTriage: false })
     await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
 
     expect(seen).toHaveLength(1)
     expect(seen[0]!.useChrome).toBe(true)
     expect(seen[0]!.useGoalCommand).toBe(true)
     expect(seen[0]!.prompt).toContain('余計なデモバナーを消してください')
-    expect(seen[0]!.prompt).toContain('Live Chrome / Browser Verification')
+    expect(seen[0]!.prompt).toContain('Live Chrome Full-Screen & Full-Feature Verification')
   })
 
   it('モデル一覧パーサ（agy / codex / claude）と横断フィードバック要約が正しく動く', () => {
@@ -461,7 +467,7 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
       }
     })
 
-    await service.start({ goal: 'Break stall automatically', securityMode: 'off', maxRounds: 4 })
+    await service.start({ goal: 'Break stall automatically', securityMode: 'off', maxRounds: 4, useMainAgentTriage: false })
     const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
     const run = done.runs[0]!
 
@@ -475,5 +481,224 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
     expect(implRuns[1]!.prompt).toContain('Escalation Notice (Previous Implementer Stalled)')
     expect(run.rounds[1]!.implement?.escalated).toBe(true)
     expect(run.rounds[1]!.implement?.escalationReason).toContain('2 → 2')
+  })
+
+  it('設定の固定プロンプトを自動使用し、Review(MD) → Main Agent 精査(微妙な指摘を却下＋価値要件判定) → Implementer → 全価値達成で完了する', async () => {
+    const { root, project } = await makeWorkspace()
+    const sequence: string[] = []
+    const implPrompts: string[] = []
+    let mainPass = 0
+
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      getDefaultLoopPrompt: () => '設定に保存された固定プロンプトで全画面チェックする',
+      emitState: () => undefined,
+      emitLog: () => undefined,
+      runner: async (input) => {
+        sequence.push(`${input.role}:${input.agent}:${input.model}`)
+        if (input.role === 'reviewer') {
+          return {
+            output: '<ferret_verdict>{"verdict":"needs_changes","valueProofScore":65,"summary":"Found 1 real bug and 1 nitpick","findings":[{"id":"F1","severity":"high","category":"bug","title":"Save button broken","detail":"Does nothing on click"},{"id":"F2","severity":"low","category":"ui","title":"Subtle nitpick","detail":"Maybe change shade of gray"}]}</ferret_verdict>',
+            stderr: '', exitCode: 0, durationMs: 12, aborted: false, timedOut: false
+          }
+        }
+        if (input.role === 'main') {
+          mainPass++
+          if (mainPass === 1) {
+            // 微妙な指摘 F2 は却下し、価値要件 V2 が未達なので継続
+            return {
+              output: '<ferret_triage>{"verdict":"needs_changes","allHumanValuesSatisfied":false,"summary":"Accepted F1, dismissed subtle F2","acceptedFindings":[{"id":"F1","severity":"high","category":"bug","title":"Save button broken","detail":"Fix onClick handler"}],"dismissedFindings":[{"id":"F2","title":"Subtle nitpick","reason":"Current color matches design system","action":"dismissed"}],"valueChecks":[{"id":"V1","status":"verified","note":"Login works"},{"id":"V2","status":"failed","note":"Save button still broken"}]}</ferret_triage>',
+              stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+            }
+          }
+          // Round 2: 全価値要件が達成されたので OK
+          return {
+            output: '<ferret_triage>{"verdict":"ok","allHumanValuesSatisfied":true,"summary":"All human values verified","acceptedFindings":[],"dismissedFindings":[],"valueChecks":[{"id":"V1","status":"verified","note":"Login works"},{"id":"V2","status":"verified","note":"Save works end-to-end"}]}</ferret_triage>',
+            stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+          }
+        }
+        implPrompts.push(input.prompt)
+        return {
+          output: '<ferret_fix>{"summary":"Fixed Save button handler","filesChanged":["src/save.ts"]}</ferret_fix>',
+          stderr: '', exitCode: 0, durationMs: 15, aborted: false, timedOut: false
+        }
+      }
+    })
+
+    // goal を空のまま開始 → 設定の固定プロンプトが自動で呼ばれる
+    await service.start({
+      goal: '',
+      securityMode: 'off',
+      systemValueStatement: 'すべての設定が保存でき、エラーが一切出ないこと',
+      valueRequirements: [
+        { id: 'V1', text: 'ログインできる', status: 'pending' },
+        { id: 'V2', text: '保存ボタンで確実に永続化される', status: 'pending' }
+      ],
+      roles: {
+        main: { agent: 'claude', model: 'opus', extraArgs: '' },
+        reviewer: { agent: 'claude', model: 'fable', extraArgs: '' },
+        implementer: { agent: 'antigravity', model: 'gemini-4-neon-high', extraArgs: '' },
+        security: { agent: 'codex', model: 'gpt-daybreak-blue-latest', extraArgs: '' }
+      }
+    })
+
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
+    const run = done.runs[0]!
+
+    expect(run.goal).toBe('設定に保存された固定プロンプトで全画面チェックする')
+    expect(sequence).toEqual([
+      'reviewer:claude:fable',
+      'main:claude:opus',
+      'implementer:antigravity:gemini-4-neon-high',
+      'reviewer:claude:fable',
+      'main:claude:opus'
+    ])
+    // レビュー MD レポートとトリアージ MD レポートが生成されている
+    expect(run.rounds[0]!.review?.reportFile).toMatch(/review-report\.md$/)
+    expect(run.rounds[0]!.triage?.triageReportFile).toMatch(/triage\.md$/)
+    const reviewMd = await readFile(join(root, ...run.rounds[0]!.review!.reportFile!.split('/')), 'utf8')
+    expect(reviewMd).toContain('Save button broken')
+    const triageMd = await readFile(join(root, ...run.rounds[0]!.triage!.triageReportFile!.split('/')), 'utf8')
+    expect(triageMd).toContain('Subtle nitpick')
+
+    // Implementer には却下理由と review-report.md のパスが渡されている
+    expect(implPrompts).toHaveLength(1)
+    expect(implPrompts[0]).toContain('Save button broken')
+    expect(implPrompts[0]).toContain('Current color matches design system')
+    expect(implPrompts[0]).toContain('review-report.md')
+    expect(implPrompts[0]).toContain('すべての設定が保存でき、エラーが一切出ないこと')
+
+    // 最終的にすべての価値要件が verified になっている
+    expect(run.valueRequirements?.every((v) => v.status === 'verified')).toBe(true)
+  })
+
+  it('実ターミナルランナー（createTerminalAgentStepRunner）は ephemeral PTY を起動し、依頼送信後に結果 JSON ファイルで自動完了して PTY を閉じる', async () => {
+    const { root } = await makeWorkspace()
+    const created: Array<{ agent?: string | null; extraArgs?: readonly string[]; ephemeral?: boolean }> = []
+    const sentTexts: string[] = []
+    const closedIds: string[] = []
+    const readyPtyIds: string[] = []
+
+    const fakeTerminals: LoopTerminalHost = {
+      async create(options, internal) {
+        created.push({ agent: options.agent, extraArgs: internal?.extraArgs, ephemeral: internal?.ephemeral })
+        return { id: 'pty-loop-1', title: options.title ?? 'loop', agent: options.agent ?? null, cwd: options.cwd ?? undefined }
+      },
+      async sendReview(_id, text) {
+        sentTexts.push(text)
+        // Agent が結果 JSON ファイルを書き出した状態をシミュレート
+        const resultAbs = join(root, '.ferret', 'agent-loop', 'r1', 'round-1', 'reviewer-result.json')
+        await writeFile(resultAbs, JSON.stringify({ verdict: 'ok', valueProofScore: 98, summary: 'Verified in Chrome', findings: [] }), 'utf8')
+        return { ok: true, message: 'sent', submitted: true }
+      },
+      async agentState() {
+        return { kind: 'claude-code', state: 'idle', agent: 'claude' }
+      },
+      close(id) {
+        closedIds.push(id)
+      }
+    }
+
+    const runner = createTerminalAgentStepRunner(() => fakeTerminals)
+    const ac = new AbortController()
+    const res = await runner({
+      agent: 'claude',
+      role: 'reviewer',
+      model: 'fable',
+      extraArgs: '',
+      prompt: 'Inspect localhost in Chrome',
+      cwd: root,
+      agentsPrefs: DEFAULT_AGENT_PREFERENCES,
+      useChrome: true,
+      executionEngine: 'terminal',
+      promptFile: '.ferret/agent-loop/r1/round-1/reviewer-prompt.md',
+      resultFile: '.ferret/agent-loop/r1/round-1/reviewer-result.json',
+      reportFile: '.ferret/agent-loop/r1/round-1/review-report.md',
+      signal: ac.signal,
+      onPtyReady: (id) => readyPtyIds.push(id)
+    })
+
+    expect(created).toEqual([{ agent: 'claude', extraArgs: ['--model', 'fable', '--chrome'], ephemeral: true }])
+    expect(readyPtyIds).toEqual(['pty-loop-1'])
+    expect(sentTexts[0]).toContain('reviewer-prompt.md')
+    expect(sentTexts[0]).toContain('review-report.md')
+    expect(sentTexts[0]).toContain('reviewer-result.json')
+    expect(res.output).toContain('Verified in Chrome')
+    expect(closedIds).toEqual(['pty-loop-1'])
+  })
+
+  it('ferret-agent-loop skill を同期し、廃止したブロッキング skill（Ferret 生成印あり）だけを安全に削除する', async () => {
+    const fakeHome = await mkdtemp(join(tmpdir(), 'ferret-skill-home-'))
+    tempDirs.push(fakeHome)
+    const claudeSkills = join(fakeHome, '.claude', 'skills')
+    const agentsSkills = join(fakeHome, '.agents', 'skills')
+    await mkdir(join(claudeSkills, VISUAL_REVIEW_SKILL_NAME), { recursive: true })
+    await mkdir(join(claudeSkills, VALUE_USECASE_SKILL_NAME), { recursive: true })
+    await mkdir(join(claudeSkills, DESIGN_SYSTEM_SKILL_NAME), { recursive: true })
+    await mkdir(agentsSkills, { recursive: true })
+
+    // Ferret が生成した印のある skill と、ユーザー自作（印なし）の skill を混ぜて置く
+    await writeFile(join(claudeSkills, VISUAL_REVIEW_SKILL_NAME, 'SKILL.md'), `${VISUAL_REVIEW_SKILL_MARKER}\nold`, 'utf8')
+    await writeFile(join(claudeSkills, VALUE_USECASE_SKILL_NAME, 'SKILL.md'), `${VALUE_USECASE_SKILL_MARKER}\nold`, 'utf8')
+    await writeFile(join(claudeSkills, DESIGN_SYSTEM_SKILL_NAME, 'SKILL.md'), '# User custom design skill (no marker)', 'utf8')
+
+    const removed = await cleanupObsoleteSkills(fakeHome, {})
+    expect(removed).toBe(2)
+
+    // 印のある 2 つは削除され、印のないユーザー自作 skill は残る
+    await expect(readFile(join(claudeSkills, VISUAL_REVIEW_SKILL_NAME, 'SKILL.md'), 'utf8')).rejects.toThrow()
+    await expect(readFile(join(claudeSkills, VALUE_USECASE_SKILL_NAME, 'SKILL.md'), 'utf8')).rejects.toThrow()
+    const kept = await readFile(join(claudeSkills, DESIGN_SYSTEM_SKILL_NAME, 'SKILL.md'), 'utf8')
+    expect(kept).toContain('User custom design skill')
+
+    // ferret-agent-loop skill が .claude と .agents の両方に同期される
+    const written = await syncAgentLoopSkill('0.8.33', fakeHome, {})
+    expect(written).toBe(2)
+    const claudeLoopSkill = await readFile(join(claudeSkills, AGENT_LOOP_SKILL_NAME, 'SKILL.md'), 'utf8')
+    expect(isAgentLoopSkill(claudeLoopSkill)).toBe(true)
+    expect(claudeLoopSkill).toContain('systemValueStatement')
+    expect(claudeLoopSkill).toContain('valueRequirements')
+  })
+
+  it('長時間実行後の人間フィードバック（startFollowUp）を lessons.md と次ループのステアリングへ踏襲して開始する', async () => {
+    const { root, project } = await makeWorkspace()
+    const seenPrompts: string[] = []
+
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => undefined,
+      emitLog: () => undefined,
+      runner: async (input) => {
+        seenPrompts.push(input.prompt)
+        if (input.role === 'main') {
+          return {
+            output: '<ferret_triage>{"verdict":"ok","allHumanValuesSatisfied":true,"summary":"All done","acceptedFindings":[],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>',
+            stderr: '', exitCode: 0, durationMs: 5, aborted: false, timedOut: false
+          }
+        }
+        return {
+          output: '<ferret_verdict>{"verdict":"ok","valueProofScore":95,"summary":"Looks great","findings":[]}</ferret_verdict>',
+          stderr: '', exitCode: 0, durationMs: 5, aborted: false, timedOut: false
+        }
+      }
+    })
+
+    await service.start({ goal: 'First long run', securityMode: 'off' })
+    const first = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
+    const firstId = first.runs[0]!.id
+
+    seenPrompts.length = 0
+    const next = await service.startFollowUp(firstId, 'サイドバーの余白をさらに詰めて、キーボード操作を最優先にしてください')
+    const secondId = next.activeRunId!
+    await waitForStatus(service, (s) => {
+      const r = s.runs.find((x) => x.id === secondId)
+      return !!r && r.status === 'approved'
+    })
+
+    const lessons = await readFile(join(root, ...AGENT_LOOP_LESSONS_FILE.split('/')), 'utf8')
+    expect(lessons).toContain('サイドバーの余白をさらに詰めて')
+    expect(seenPrompts[0]).toContain('サイドバーの余白をさらに詰めて')
   })
 })

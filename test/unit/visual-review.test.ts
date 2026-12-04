@@ -430,9 +430,9 @@ describe('新しい計画が出たときにタブを開くか', () => {
 
 describe('プロジェクトを開き直したときに戻す中央のタブ', async () => {
   const { decodeCenterTab, encodeCenterTab } = await import('../../src/shared/projectSession')
-  it('ビジュアルレビューのタブも覚えて戻す', () => {
+  it('廃止されたビジュアルレビューのタブは復元しない', () => {
     expect(encodeCenterTab('visual-review', '/p')).toBe('visual-review')
-    expect(decodeCenterTab('visual-review', '/p')).toBe('visual-review')
+    expect(decodeCenterTab('visual-review', '/p')).toBeUndefined()
   })
 })
 

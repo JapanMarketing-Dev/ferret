@@ -124,7 +124,7 @@ function ptyEnv(extra: Record<string, string> = {}): Record<string, string> {
   const env: Record<string, string> = {}
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined) continue
-    if (['ELECTRON_RUN_AS_NODE', 'NODE_OPTIONS', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN'].includes(key)) continue
+    if (['ELECTRON_RUN_AS_NODE', 'NODE_OPTIONS', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'CLAUDE_API_KEY', 'CODEX_API_KEY'].includes(key)) continue
     // 親の Claude Code / Codex のセッションの印は渡さない（新しいターミナルは親のエージェントの子ではない）
     if (isInheritedAgentSessionEnv(key, value)) continue
     // 別の Ferret（親）の判定モデルの中継の URL は古い合言葉なので受け継がない（旧名も）。このアプリの値は extra で渡す
@@ -286,6 +286,11 @@ interface Session {
   paused: boolean
   /** 先に起動しておいた、まだどのタブにも渡していないシェル（出力は履歴にだけためる。TerminalManager.spare） */
   spare?: boolean
+  /** Agent Loop 専用の埋め込み PTY（TerminalPane の一覧・復元・通常送信先から除外する） */
+  ephemeral?: boolean
+  /** 内部購読者向け（Agent Loop のリアルタイム出力監視・終了検知） */
+  onPlainData?: (plain: string) => void
+  onSessionExit?: (exitCode: number) => void
 }
 
 /** 次の素のシェルのタブのために先に起動しておくシェル */
@@ -510,7 +515,15 @@ export class TerminalManager {
    * （Agentを終了するとシェルに戻る。Orcaと同じ）。
    */
   /** extraArgs は main だけが渡す（決まった起動の preset。renderer からは渡せない） */
-  async create(options: TerminalCreateOptions, internal: { extraArgs?: readonly string[] } = {}): Promise<TerminalTabInfo> {
+  async create(
+    options: TerminalCreateOptions,
+    internal: {
+      extraArgs?: readonly string[]
+      ephemeral?: boolean
+      onPlainData?: (plain: string) => void
+      onSessionExit?: (exitCode: number) => void
+    } = {}
+  ): Promise<TerminalTabInfo> {
     const { size, agent } = options
     if (this.disposed) throw new UserFacingError(t('terminal.errors.shuttingDown'))
     this.lastSize = { cols: size.cols, rows: size.rows }
@@ -664,9 +677,12 @@ export class TerminalManager {
     const session: Session = { id, pty, buffer: [], bufferBytes: 0, timer: null,
       tail: '', readiness: new ComposerReadiness(), sending: false,
       info: { id, pid: pty.pid, cwd, title, agent: launched }, history: new TerminalHistory(), unacked: 0, paused: false,
+      ...(internal.ephemeral ? { ephemeral: true } : {}),
+      ...(internal.onPlainData ? { onPlainData: internal.onPlainData } : {}),
+      ...(internal.onSessionExit ? { onSessionExit: internal.onSessionExit } : {}),
       ...(tmux ? { tmux: { host: tmux.host, session: tmux.session }, ...(reattach ? { mouseSeq: 1 } : {}) } : {}) }
     this.sessions.set(id, session)
-    if (agent) this.failover?.launched(id, agent, options.failoverToken ?? null, accountId)
+    if (agent && !internal.ephemeral) this.failover?.launched(id, agent, options.failoverToken ?? null, accountId)
     this.wirePty(session, pendingWrite, launched)
     flow('terminal create', { kind: launched ? 'agent' : 'shell' })
     // 次に開く素のシェルを裏で先に起動しておく（Agent のタブを開いたあとも）
@@ -703,6 +719,7 @@ export class TerminalManager {
       this.awaitingExit.delete(id)
       this.onSessionClosed?.(id)
       this.failover?.closed(id)
+      session.onSessionExit?.(exitCode)
       this.onExit(id, exitCode)
       this.notifyExitWaiters()
     })
@@ -720,7 +737,7 @@ export class TerminalManager {
 
   /** 開いているターミナルの一覧（読み取り専用。CPU・メモリの集計は呼び出し側が pid で行う） */
   list(): TerminalSessionInfo[] {
-    return [...this.sessions.values()].map((session) => ({ ...session.info }))
+    return [...this.sessions.values()].filter((session) => !session.ephemeral).map((session) => ({ ...session.info }))
   }
 
   /**
@@ -772,7 +789,8 @@ export class TerminalManager {
     session.history.push(data)
     // 色などの制御を外すのは1回だけ（どのターミナルの出力も main で毎回通る）
     const plain = stripAnsi(data)
-    this.failover?.output(session.id, plain)
+    if (!session.ephemeral) this.failover?.output(session.id, plain)
+    session.onPlainData?.(plain)
     session.tail = (session.tail + plain).slice(-8000)
     session.title = parseTitle(data) ?? session.title
     session.readiness.push(data)
@@ -1037,7 +1055,7 @@ export class TerminalManager {
 
   /** その Agent が動いている、同じプロジェクトのターミナル（待機中を先に）。無ければ null */
   async findAgentTerminal(agent: TuiAgent, projectDir: string | null, exclude: string | null = null): Promise<string | null> {
-    const candidates = await Promise.all([...this.sessions.values()].filter((session) => session.id !== exclude).map(async (session) => ({
+    const candidates = await Promise.all([...this.sessions.values()].filter((session) => !session.ephemeral && session.id !== exclude).map(async (session) => ({
       id: session.id, cwd: session.info.cwd, ...(await this.agentState(session.id))
     })))
     return chooseSendTarget(null, candidates.filter((c) => c.agent === agent), projectDir)
@@ -1048,7 +1066,7 @@ export class TerminalManager {
    * どこにも居なければ null（agent/sendTarget.ts）
    */
   async resolveSendTarget(preferred: string | null, projectDir: string | null): Promise<string | null> {
-    const candidates = await Promise.all([...this.sessions.values()].map(async (session) => ({
+    const candidates = await Promise.all([...this.sessions.values()].filter((session) => !session.ephemeral).map(async (session) => ({
       id: session.id, cwd: session.info.cwd, ...(await this.agentState(session.id))
     })))
     return chooseSendTarget(preferred, candidates, projectDir)

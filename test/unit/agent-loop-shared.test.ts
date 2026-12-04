@@ -1,14 +1,19 @@
 import { describe, expect, it } from 'vitest'
 import {
   DEFAULT_AGENT_LOOP_CONFIG,
+  DEFAULT_AGENT_LOOP_PROMPT,
   DEFAULT_FALLBACK_IMPLEMENTER,
   DEFAULT_LOOP_ROLES,
   applyGoalCommand,
+  applyValueChecks,
   benchmarksFromProjectTargets,
   buildHeadlessAgentArgv,
   buildImplementerPrompt,
+  buildInteractiveAgentExtraArgs,
+  buildMainTriagePrompt,
   buildReviewerPrompt,
   buildSecurityPrompt,
+  buildTerminalStepRequest,
   computeFindingsTrend,
   defaultModelForAgent,
   detectReviewStagnation,
@@ -19,7 +24,9 @@ import {
   modelsForAgent,
   normalizeGoalInput,
   parseImplementReport,
+  parseMainTriage,
   parseStepVerdict,
+  parseStreamJsonLine,
   pickImplementerForRound,
   sanitizeAgentLoopConfig,
   sanitizeBenchmarkUrl,
@@ -28,14 +35,20 @@ import {
 import { decodeCenterTab, encodeCenterTab } from '@shared/projectSession'
 
 describe('エージェントループの既定値とサニタイズ', () => {
-  it('既定の分類は Reviewer=claude(fable), Implementer=antigravity(gemini-4-neon-high), Security=codex(gpt-daybreak-blue-latest)', () => {
+  it('既定の分類は Main=antigravity(gemini-4-neon-high), Reviewer=claude(fable), Implementer=antigravity(gemini-4-neon-high), Security=codex(gpt-daybreak-blue-latest)', () => {
+    expect(DEFAULT_LOOP_ROLES.main).toEqual({ agent: 'antigravity', model: 'gemini-4-neon-high', extraArgs: '' })
     expect(DEFAULT_LOOP_ROLES.reviewer).toEqual({ agent: 'claude', model: 'fable', extraArgs: '' })
     expect(DEFAULT_LOOP_ROLES.implementer).toEqual({ agent: 'antigravity', model: 'gemini-4-neon-high', extraArgs: '' })
     expect(DEFAULT_LOOP_ROLES.security).toEqual({ agent: 'codex', model: 'gpt-daybreak-blue-latest', extraArgs: '' })
     expect(DEFAULT_AGENT_LOOP_CONFIG.executionMode).toBe('auto')
-    expect(DEFAULT_AGENT_LOOP_CONFIG.securityMode).toBe('on-approve')
+    expect(DEFAULT_AGENT_LOOP_CONFIG.executionEngine).toBe('terminal')
+    expect(DEFAULT_AGENT_LOOP_CONFIG.useMainAgentTriage).toBe(true)
+    expect(DEFAULT_AGENT_LOOP_CONFIG.continueUntilAllValuesMet).toBe(true)
+    expect(DEFAULT_AGENT_LOOP_CONFIG.autoCaptureBenchmarks).toBe(false)
+    expect(DEFAULT_AGENT_LOOP_CONFIG.securityMode).toBe('off')
     expect(DEFAULT_AGENT_LOOP_CONFIG.useGoalCommand).toBe(true)
     expect(DEFAULT_AGENT_LOOP_CONFIG.useChrome).toBe(true)
+    expect(DEFAULT_AGENT_LOOP_PROMPT).toContain('claudechrome')
   })
 
   it('Agent ごとのモデル一覧・バージョン表示・既定モデル切替が正しく動く', () => {
@@ -131,16 +144,18 @@ describe('エージェントループの既定値とサニタイズ', () => {
         implementer: { agent: 'gemini', model: 'gemini-2.5-pro' }
       }
     })
-    expect(cfg.maxRounds).toBe(30)
+    expect(cfg.maxRounds).toBe(50)
     expect(cfg.executionMode).toBe('supervised')
     expect(cfg.securityMode).toBe('parallel')
     expect(cfg.useGoalCommand).toBe(false)
     expect(cfg.useChrome).toBe(false)
+    expect(cfg.roles.main.agent).toBe('antigravity')
     expect(cfg.roles.reviewer.agent).toBe('claude')
     expect(cfg.roles.reviewer.model).toBe('')
     expect(cfg.roles.implementer.agent).toBe('gemini')
     expect(cfg.roles.implementer.model).toBe('gemini-2.5-pro')
     expect(isLoopRunning('reviewing_and_security')).toBe(true)
+    expect(isLoopRunning('triaging')).toBe(true)
   })
 
   it('runId と中央タブ agent-loop の検証', () => {
@@ -237,7 +252,8 @@ describe('判定のパースとプロンプト生成・教訓の蓄積', () => {
     expect(reviewPrompt).toContain('TypeError: x is null')
     expect(reviewPrompt).toContain('Always verify empty states')
     expect(reviewPrompt).toContain('Check dark theme contrast')
-    expect(reviewPrompt).toContain('Live Chrome / Browser Verification')
+    expect(reviewPrompt).toContain('Live Chrome Full-Screen & Full-Feature Verification')
+    expect(reviewPrompt).toContain('DO NOT STOP AT THE TOP/LANDING PAGE')
     expect(reviewPrompt).toContain('ferret-feedback (10 themes)')
     expect(reviewPrompt).toContain('/home/user/.claude/skills/ferret-feedback/feedback.md')
 
@@ -313,5 +329,97 @@ describe('判定のパースとプロンプト生成・教訓の蓄積', () => {
       rounds: []
     })
     expect(second).toBe(first)
+  })
+
+  it('stream-json のリアルタイムイベント・対話ターミナル引数・メイン Agent 精査と価値達成ゲートが正しく動く', () => {
+    // stream-json (Claude tool_use / text_delta / result)
+    const toolEvt = parseStreamJsonLine(JSON.stringify({
+      type: 'stream_event',
+      event: { type: 'content_block_start', content_block: { type: 'tool_use', name: 'mcp__claude-in-chrome__navigate' } }
+    }))
+    expect(toolEvt?.display).toContain('mcp__claude-in-chrome__navigate')
+
+    const deltaEvt = parseStreamJsonLine(JSON.stringify({
+      type: 'stream_event',
+      event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Checking dashboard...' } }
+    }))
+    expect(deltaEvt?.display).toBe('Checking dashboard...')
+    expect(deltaEvt?.assistantDelta).toBe('Checking dashboard...')
+
+    const resultEvt = parseStreamJsonLine(JSON.stringify({ type: 'result', result: 'Final verdict text' }))
+    expect(resultEvt?.finalText).toBe('Final verdict text')
+
+    // 対話ターミナル起動引数と依頼文
+    expect(buildInteractiveAgentExtraArgs({ agent: 'claude', role: 'reviewer', model: 'fable', useChrome: true })).toEqual({
+      ok: true,
+      args: ['--model', 'fable', '--chrome']
+    })
+    expect(buildInteractiveAgentExtraArgs({ agent: 'codex', role: 'security', model: 'gpt-daybreak-blue-latest', useGoalCommand: true })).toEqual({
+      ok: true,
+      args: ['-m', 'gpt-daybreak-blue-latest', '-c', 'features.goals=true']
+    })
+    const reqLine = buildTerminalStepRequest({
+      role: 'implementer',
+      agent: 'antigravity',
+      promptFile: '.ferret/agent-loop/r1/round-1/implementer-prompt.md',
+      resultFile: '.ferret/agent-loop/r1/round-1/implementer-result.json',
+      useGoalCommand: true
+    })
+    expect(reqLine.startsWith('/goal ')).toBe(true)
+    expect(reqLine).toContain('implementer-prompt.md')
+    expect(reqLine).toContain('implementer-result.json')
+
+    // Main Agent Triage: 未達の価値要件が残っていれば verdict="ok" でも強制的に needs_changes にする
+    const valueReqs = [
+      { id: 'V1', text: '全画面でエラー 0', status: 'pending' as const },
+      { id: 'V2', text: 'ログイン後のダッシュボード比較が完了', status: 'pending' as const }
+    ]
+    const blocked = parseMainTriage(
+      '<ferret_triage>{"verdict":"ok","allHumanValuesSatisfied":true,"summary":"Looks okay","acceptedFindings":[],"dismissedFindings":[{"id":"F2","title":"Nitpick","reason":"By design","action":"dismissed"}],"valueChecks":[{"id":"V1","status":"verified","note":"No errors"},{"id":"V2","status":"failed","note":"Dashboard still missing filter"}]}</ferret_triage>',
+      [],
+      valueReqs
+    )
+    expect(blocked.verdict).toBe('needs_changes')
+    expect(blocked.allHumanValuesSatisfied).toBe(false)
+    expect(blocked.dismissedFindings).toHaveLength(1)
+
+    const updated = applyValueChecks(valueReqs, blocked.valueChecks, 1)
+    expect(updated[0]!.status).toBe('verified')
+    expect(updated[0]!.verifiedRound).toBe(1)
+    expect(updated[1]!.status).toBe('failed')
+
+    const triagePrompt = buildMainTriagePrompt({
+      projectName: 'DemoApp',
+      goal: DEFAULT_AGENT_LOOP_PROMPT,
+      round: 1,
+      maxRounds: 15,
+      review: {
+        role: 'reviewer',
+        agent: 'claude',
+        model: 'fable',
+        verdict: 'needs_changes',
+        summary: 'Found 2 issues',
+        findings: [{ id: 'F1', severity: 'high', category: 'bug', title: 'Crash', detail: 'd' }],
+        lessons: [],
+        startedAt: '',
+        finishedAt: '',
+        durationMs: 10,
+        exitCode: 0,
+        reportFile: '.ferret/agent-loop/r1/round-1/review-report.md'
+      },
+      reviewReportFile: '.ferret/agent-loop/r1/round-1/review-report.md',
+      triageReportFile: '.ferret/agent-loop/r1/round-1/triage.md',
+      resultFile: '.ferret/agent-loop/r1/round-1/main-result.json',
+      context: { collectedAt: '', appShots: [], benchmarkShots: [], benchmarkUrls: [], errors: [], previousLessonsCount: 0, previousFeedbackSnippet: '', valueUseCaseSummary: '' },
+      previousRounds: [],
+      steeringNotes: [],
+      lessons: '',
+      systemValueStatement: 'すべての機能が1クリックで完了すること',
+      valueRequirements: valueReqs
+    })
+    expect(triagePrompt).toContain('review-report.md')
+    expect(triagePrompt).toContain('triage.md')
+    expect(triagePrompt).toContain('すべての機能が1クリックで完了すること')
+    expect(triagePrompt).toContain('[V1]')
   })
 })
