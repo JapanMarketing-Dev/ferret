@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { FileCode, FileText, Globe, LayoutDashboard, ListChecks, Palette, ScanEye, Settings, Target, X } from 'lucide-react'
+import { FileCode, FileText, Globe, LayoutDashboard, ListChecks, Palette, RefreshCw, ScanEye, Settings, Target, X } from 'lucide-react'
 import { moveItem } from '@shared/layout'
 import { CountBadge } from '../ui'
 import { useT } from '../lib/i18n'
@@ -16,7 +16,7 @@ import '../styles/editor.css'
 /**
  * settings … 設定のページ（⌘, で開閉。開いている間だけタブを出す）。
  */
-export type CenterTab = 'dashboard' | 'browser' | 'findings' | 'visual-review' | 'value-usecases' | 'design-system' | 'settings' | FileTabId
+export type CenterTab = 'dashboard' | 'browser' | 'findings' | 'visual-review' | 'value-usecases' | 'agent-loop' | 'design-system' | 'settings' | FileTabId
 
 /** タブのドラッグで運ぶデータの種類（ほかの DnD と混ざらないように） */
 const DRAG_TYPE = 'application/x-ade-center-tab'
@@ -45,6 +45,8 @@ export function CenterTabs({
   findingCount,
   visualReviewCount = 0,
   valueUseCaseCount = 0,
+  agentLoopCount = 0,
+  agentLoopRunning = false,
   files = [],
   onChange,
   onCloseFile,
@@ -66,6 +68,10 @@ export function CenterTabs({
   visualReviewCount?: number
   /** 価値ユースケースで返事を待っている文書の数 */
   valueUseCaseCount?: number
+  /** エージェントループで承認待ちの数 */
+  agentLoopCount?: number
+  /** エージェントループが実行中か */
+  agentLoopRunning?: boolean
   /** 開いているファイル（今のプロジェクトの分） */
   files?: OpenFile[]
   onChange: (tab: CenterTab) => void
@@ -187,6 +193,22 @@ export function CenterTabs({
               <Target size={13} strokeWidth={1.75} />
               <span className="cview__label">{t('centerTabs.valueUseCases')}</span>
               <CountBadge count={valueUseCaseCount} tone="warning" />
+            </button>
+          )
+          if (tab === 'agent-loop') return (
+            <button
+              key={tab}
+              type="button"
+              role="tab"
+              className="cview"
+              aria-selected={active === 'agent-loop'}
+              onClick={() => onChange('agent-loop')}
+              data-testid="ctab-agent-loop"
+              title={t('centerTabs.agentLoop')}
+            >
+              <RefreshCw size={13} strokeWidth={1.75} />
+              <span className="cview__label">{t('centerTabs.agentLoop')}</span>
+              <CountBadge count={agentLoopCount > 0 ? agentLoopCount : agentLoopRunning ? 1 : 0} tone={agentLoopCount > 0 ? 'warning' : 'brand'} />
             </button>
           )
           if (tab === 'design-system') return (

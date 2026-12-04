@@ -89,6 +89,7 @@ import type { PlanListing, RecordingNote, VisualPlanReply, VisualPlanReplyResult
 import type { AttachOutcome } from './visualReviewRecording'
 import type { ValueReply, ValueReplyResult, ValueUseCaseListing } from './valueUseCase'
 import type { DesignSystemStatus } from './designSystem'
+import type { AgentLoopConfig, AgentLoopState, LoopLiveLog } from './agentLoop'
 
 /**
  * IPC の全チャネルを1か所で宣言する。
@@ -151,6 +152,18 @@ export interface IpcRequests {
   'valueUseCase:list': () => ValueUseCaseListing
   /** デザインシステムのタブ: 開いているプロジェクトの Storybook があるか・動いているか・起動のコマンド */
   'designSystem:status': () => DesignSystemStatus | null
+  /** 自律マルチエージェント・ループ（レビュー → 実装 → 再レビュー → セキュリティ） */
+  'agentLoop:state': () => AgentLoopState
+  'agentLoop:saveConfig': (config: Partial<AgentLoopConfig>) => AgentLoopState
+  'agentLoop:start': (override?: Partial<AgentLoopConfig>) => AgentLoopState
+  'agentLoop:stop': () => AgentLoopState
+  'agentLoop:continue': (runId: string, steeringNote?: string) => AgentLoopState
+  'agentLoop:approve': (runId: string, note?: string) => AgentLoopState
+  'agentLoop:steer': (runId: string, text: string) => AgentLoopState
+  'agentLoop:deleteRun': (runId: string) => AgentLoopState
+  'agentLoop:clearErrors': () => AgentLoopState
+  'agentLoop:captureUrl': (url: string) => { ok: boolean; message?: string }
+  'agentLoop:readLog': (relPath: string) => string | null
   /** 価値ユースケースに返事する（承認・フィードバック）。文書の JSON を書き換え、書いた Agent のターミナルへ送る。囲みの screen は手順の通しの番号 */
   'valueUseCase:respond': (id: string, reply: ValueReply) => ValueReplyResult
   /** 文書を消す（.ferret/value-usecases/<id>.json）。消せたら true */
@@ -759,6 +772,9 @@ export interface IpcEvents {
   'editor:saveForQuit': (requestId: string) => void
   /** 終了の確認で「プロジェクトを開く」: main がプロジェクトとエディタへ切り替えたので、このファイルのタブを開いて（error なら知らせるだけ） */
   'editor:revealUnsaved': (target: UnsavedReveal) => void
+  /** 自律マルチエージェント・ループの状態・ライブログ更新 */
+  'agentLoop:changed': (state: AgentLoopState) => void
+  'agentLoop:log': (log: LoopLiveLog | null) => void
 }
 
 export type IpcRequestChannel = keyof IpcRequests
@@ -802,6 +818,7 @@ export const IPC_REQUEST_CHANNELS = [
   'app:checkUpdate',
   'app:openUpdate', 'app:openExternal', 'agent:sendText', 'visualReview:list', 'visualReview:image', 'visualReview:respond', 'visualReview:delete', 'visualReview:attachRecording',
   'valueUseCase:list', 'designSystem:status', 'valueUseCase:respond', 'valueUseCase:delete', 'valueUseCase:attachRecording',
+  'agentLoop:state', 'agentLoop:saveConfig', 'agentLoop:start', 'agentLoop:stop', 'agentLoop:continue', 'agentLoop:approve', 'agentLoop:steer', 'agentLoop:deleteRun', 'agentLoop:clearErrors', 'agentLoop:captureUrl', 'agentLoop:readLog',
   'update:status', 'update:download', 'update:install', 'update:setAutoDownload', 'update:versions', 'update:chooseVersion',
   'resources:snapshot',
   'resources:kill',
@@ -936,5 +953,6 @@ export const IPC_EVENT_CHANNELS = [
   'settings:changed', 'settingsFile:error',
   'update:status',
   'remote:changed',
-  'editor:saveForQuit', 'editor:revealUnsaved'
+  'editor:saveForQuit', 'editor:revealUnsaved',
+  'agentLoop:changed', 'agentLoop:log'
 ] as const satisfies readonly IpcEventChannel[]

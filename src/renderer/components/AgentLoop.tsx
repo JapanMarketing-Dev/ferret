@@ -1,0 +1,987 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  AlertTriangle,
+  ArrowRight,
+  BookOpen,
+  Check,
+  Code2,
+  ExternalLink,
+  FileText,
+  Globe,
+  Play,
+  Plus,
+  RefreshCw,
+  Send,
+  ShieldCheck,
+  Sparkles,
+  Square,
+  Trash2,
+  X
+} from 'lucide-react'
+import {
+  DEFAULT_AGENT_LOOP_CONFIG,
+  ROLE_MODEL_SUGGESTIONS,
+  isLoopRunning,
+  mergedBenchmarks,
+  sanitizeBenchmarkUrl,
+  type AgentLoopConfig,
+  type AgentLoopState,
+  type LoopExecutionMode,
+  type LoopFinding,
+  type LoopLiveLog,
+  type LoopRole,
+  type LoopRound,
+  type LoopRun,
+  type LoopSecurityMode,
+  type LoopStatus
+} from '@shared/agentLoop'
+import type { AgentOption, TuiAgent } from '@shared/types'
+import { Badge, Button, EmptyState, IconButton, Spinner, useToast, type BadgeTone } from '../ui'
+import { AgentIcon } from './AgentIcon'
+import { useT } from '../lib/i18n'
+import { errorMessage } from '../lib/errors'
+import '../styles/agentLoop.css'
+
+/**
+ * 中央の「エージェントループ」タブ（T3 Code 着想のマルチエージェント制御パネル）。
+ *
+ * - Reviewer（既定: Claude Code / fable）→ Implementer（既定: Antigravity / gemini-4-neon）→
+ *   Reviewer 再検証 → Security（既定: Codex）を別 Agent として OK までループさせる。
+ * - アプリとベンチマークサイトのスクショ、ブラウザのエラーログ、前回の指摘・教訓を自動で束ねて渡す。
+ * - 実行中のライブログ・ラウンド別差分（Unified Diff）・ステアリング指示・承認制御を1画面に統合。
+ */
+
+const STATUS_TONE: Record<LoopStatus, BadgeTone> = {
+  idle: 'neutral',
+  collecting: 'brand',
+  reviewing: 'brand',
+  implementing: 'brand',
+  security: 'brand',
+  awaiting_approval: 'warning',
+  approved: 'success',
+  max_rounds: 'warning',
+  stopped: 'neutral',
+  error: 'danger'
+}
+
+const ROLE_ICON: Record<LoopRole, typeof Sparkles> = {
+  reviewer: Sparkles,
+  implementer: Code2,
+  security: ShieldCheck
+}
+
+export function AgentLoop({
+  state,
+  liveLog,
+  folderPath,
+  onOpenBrowser
+}: {
+  state: AgentLoopState
+  liveLog: LoopLiveLog | null
+  folderPath: string | null
+  onOpenBrowser?: () => void
+}) {
+  const t = useT()
+  const toast = useToast()
+  const [agents, setAgents] = useState<AgentOption[]>([])
+  const [draft, setDraft] = useState<AgentLoopConfig>(state.config)
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
+  const [creatingNew, setCreatingNew] = useState(false)
+  const [bmLabel, setBmLabel] = useState('')
+  const [bmUrl, setBmUrl] = useState('')
+  const [showErrors, setShowErrors] = useState(false)
+  const [showLessons, setShowLessons] = useState(false)
+  const [steerText, setSteerText] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [lightbox, setLightbox] = useState<string | null>(null)
+  const [logPreview, setLogPreview] = useState<{ title: string; text: string } | null>(null)
+  const livePreRef = useRef<HTMLPreElement>(null)
+
+  useEffect(() => {
+    setDraft(state.config)
+  }, [state.config, state.projectRoot])
+
+  useEffect(() => {
+    void window.ade.invoke('agents:list', false).then(setAgents).catch(() => undefined)
+  }, [])
+
+  // 実行中のランがあれば自動的に選択する
+  useEffect(() => {
+    if (state.activeRunId && !creatingNew) {
+      setSelectedRunId(state.activeRunId)
+    }
+  }, [state.activeRunId, creatingNew])
+
+  useEffect(() => {
+    if (livePreRef.current) {
+      livePreRef.current.scrollTop = livePreRef.current.scrollHeight
+    }
+  }, [liveLog?.tail])
+
+  const selectedRun: LoopRun | null = useMemo(() => {
+    if (creatingNew) return null
+    if (selectedRunId) {
+      const hit = state.runs.find((r) => r.id === selectedRunId)
+      if (hit) return hit
+    }
+    return state.runs[0] ?? null
+  }, [creatingNew, selectedRunId, state.runs])
+
+  const allBenchmarks = useMemo(
+    () => mergedBenchmarks(state.projectBenchmarks, draft.benchmarks),
+    [state.projectBenchmarks, draft.benchmarks]
+  )
+
+  const lessonsCount = useMemo(
+    () => state.lessons.split(/\r?\n/).filter((l) => l.trim().startsWith('- ')).length,
+    [state.lessons]
+  )
+
+  const agentInstalledMap = useMemo(() => {
+    const map = new Map<string, boolean>()
+    for (const opt of agents) map.set(opt.id, opt.installed)
+    return map
+  }, [agents])
+
+  const anyRunning = state.runs.some((r) => isLoopRunning(r.status))
+
+  if (!folderPath) {
+    return (
+      <div className="aloop aloop--empty" data-testid="agent-loop">
+        <EmptyState title={t('agentLoop.noProject.title')} description={t('agentLoop.noProject.description')} />
+      </div>
+    )
+  }
+
+  const persistDraft = (next: AgentLoopConfig) => {
+    setDraft(next)
+    void window.ade.invoke('agentLoop:saveConfig', next).catch(() => undefined)
+  }
+
+  const updateRole = (role: LoopRole, patch: Partial<AgentLoopConfig['roles'][LoopRole]>) => {
+    const next: AgentLoopConfig = {
+      ...draft,
+      roles: {
+        ...draft.roles,
+        [role]: { ...draft.roles[role], ...patch }
+      }
+    }
+    persistDraft(next)
+  }
+
+  const addBenchmark = () => {
+    const url = sanitizeBenchmarkUrl(bmUrl)
+    if (!url) {
+      toast({ tone: 'warning', message: t('agentLoop.benchmarks.invalidUrl') })
+      return
+    }
+    const label = bmLabel.trim() || new URL(url).hostname.replace(/^www\./, '')
+    const next: AgentLoopConfig = {
+      ...draft,
+      benchmarks: [...draft.benchmarks.filter((b) => b.url !== url), { id: `bm-${Date.now().toString(36)}`, label, url }]
+    }
+    persistDraft(next)
+    setBmLabel('')
+    setBmUrl('')
+  }
+
+  const removeBenchmark = (url: string) => {
+    persistDraft({ ...draft, benchmarks: draft.benchmarks.filter((b) => b.url !== url) })
+  }
+
+  const openBenchmarkInBrowser = async (url: string) => {
+    const res = await window.ade.invoke('agentLoop:captureUrl', url).catch((err) => ({ ok: false, message: errorMessage(err) }))
+    if (res.ok) onOpenBrowser?.()
+    else toast({ tone: 'warning', message: res.message || t('agentLoop.benchmarks.invalidUrl') })
+  }
+
+  const startLoop = async () => {
+    setBusy(true)
+    try {
+      const next = await window.ade.invoke('agentLoop:start', draft)
+      setCreatingNew(false)
+      if (next.activeRunId) setSelectedRunId(next.activeRunId)
+      toast({ tone: 'success', message: t('agentLoop.toast.started') })
+    } catch (err) {
+      toast({ tone: 'danger', message: errorMessage(err) })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const stopLoop = async () => {
+    setBusy(true)
+    try {
+      await window.ade.invoke('agentLoop:stop')
+      toast({ tone: 'info', message: t('agentLoop.toast.stopped') })
+    } catch (err) {
+      toast({ tone: 'danger', message: errorMessage(err) })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const continueRun = async (runId: string) => {
+    setBusy(true)
+    try {
+      const note = steerText.trim() || undefined
+      await window.ade.invoke('agentLoop:continue', runId, note)
+      if (note) setSteerText('')
+    } catch (err) {
+      toast({ tone: 'danger', message: errorMessage(err) })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const approveRun = async (runId: string) => {
+    setBusy(true)
+    try {
+      const note = steerText.trim() || undefined
+      await window.ade.invoke('agentLoop:approve', runId, note)
+      if (note) setSteerText('')
+      toast({ tone: 'success', message: t('agentLoop.toast.approved') })
+    } catch (err) {
+      toast({ tone: 'danger', message: errorMessage(err) })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const sendSteer = async () => {
+    if (!selectedRun || !steerText.trim()) return
+    setBusy(true)
+    try {
+      await window.ade.invoke('agentLoop:steer', selectedRun.id, steerText.trim())
+      setSteerText('')
+      toast({ tone: 'success', message: t('agentLoop.toast.steered') })
+    } catch (err) {
+      toast({ tone: 'danger', message: errorMessage(err) })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const deleteRun = async (runId: string) => {
+    try {
+      await window.ade.invoke('agentLoop:deleteRun', runId)
+      if (selectedRunId === runId) setSelectedRunId(null)
+    } catch (err) {
+      toast({ tone: 'danger', message: errorMessage(err) })
+    }
+  }
+
+  const clearErrors = async () => {
+    await window.ade.invoke('agentLoop:clearErrors').catch(() => undefined)
+  }
+
+  const openStepLog = async (title: string, relPath?: string) => {
+    if (!relPath) return
+    const text = await window.ade.invoke('agentLoop:readLog', relPath).catch(() => null)
+    if (!text) {
+      toast({ tone: 'warning', message: t('agentLoop.logUnavailable') })
+      return
+    }
+    setLogPreview({ title, text })
+  }
+
+  const activeRoleNow: LoopRole | null =
+    selectedRun && isLoopRunning(selectedRun.status)
+      ? selectedRun.status === 'reviewing'
+        ? 'reviewer'
+        : selectedRun.status === 'implementing'
+          ? 'implementer'
+          : selectedRun.status === 'security'
+            ? 'security'
+            : null
+      : null
+
+  return (
+    <div className="aloop" data-testid="agent-loop">
+      <aside className="aloop__rail" aria-label={t('agentLoop.history')}>
+        <div className="aloop__rail-head">
+          <span className="aloop__rail-title">{t('agentLoop.history')}</span>
+          <Button
+            variant="default"
+            icon={<Plus size={13} />}
+            onClick={() => setCreatingNew(true)}
+            data-testid="agent-loop-new"
+          >
+            {t('agentLoop.newRun')}
+          </Button>
+        </div>
+        <div className="aloop__rail-list">
+          {state.runs.length === 0 ? (
+            <div className="aloop__rail-empty">{t('agentLoop.noRuns')}</div>
+          ) : (
+            state.runs.map((run) => {
+              const latestScore = [...run.rounds].reverse().find((r) => r.review?.valueProofScore !== undefined)?.review?.valueProofScore
+              return (
+                <button
+                  key={run.id}
+                  type="button"
+                  className="aloop__run-item"
+                  aria-current={!creatingNew && selectedRun?.id === run.id ? 'true' : undefined}
+                  onClick={() => { setCreatingNew(false); setSelectedRunId(run.id) }}
+                  data-testid={`agent-loop-run-${run.id}`}
+                >
+                  <div className="aloop__run-top">
+                    <span className="aloop__run-goal">{run.goal || t('agentLoop.defaultGoalTitle')}</span>
+                    <Badge tone={STATUS_TONE[run.status]}>{t(`agentLoop.status.${run.status}`)}</Badge>
+                  </div>
+                  <div className="aloop__run-meta">
+                    <span>{t('agentLoop.roundProgress', { current: run.currentRound, max: run.maxRounds })}</span>
+                    {latestScore !== undefined && <span>{latestScore}/100</span>}
+                    <span>{formatShortTime(run.createdAt)}</span>
+                  </div>
+                </button>
+              )
+            })
+          )}
+        </div>
+      </aside>
+
+      <div className="aloop__main">
+        <div className="aloop__scroll">
+          {/* ── コントロールプレーン設定カード（新規作成中、またはランが無いときに展開） ── */}
+          {(creatingNew || !selectedRun) && (
+            <section className="aloop__card" data-testid="agent-loop-setup">
+              <div className="aloop__card-head">
+                <h2 className="aloop__card-title">
+                  <RefreshCw size={14} strokeWidth={1.75} />
+                  {t('agentLoop.title')}
+                </h2>
+                <div className="aloop__run-actions">
+                  <Button
+                    variant="primary"
+                    icon={<Play size={14} />}
+                    busy={busy}
+                    disabled={anyRunning}
+                    onClick={() => void startLoop()}
+                    data-testid="agent-loop-start"
+                  >
+                    {t('agentLoop.start')}
+                  </Button>
+                </div>
+              </div>
+
+              <textarea
+                className="aloop__textarea"
+                value={draft.goal}
+                onChange={(e) => persistDraft({ ...draft, goal: e.target.value })}
+                placeholder={t('agentLoop.goalPlaceholder')}
+                aria-label={t('agentLoop.goalLabel')}
+                data-testid="agent-loop-goal"
+              />
+
+              {/* 3役割の分類パイプライン */}
+              <div className="aloop__pipeline" data-testid="agent-loop-pipeline">
+                {(['reviewer', 'implementer', 'security'] as const).map((role, idx) => {
+                  const Icon = ROLE_ICON[role]
+                  const roleCfg = draft.roles[role]
+                  const installed = agentInstalledMap.get(roleCfg.agent)
+                  const listId = `aloop-models-${role}`
+                  return (
+                    <div key={role} style={{ display: 'contents' }}>
+                      {idx > 0 && (
+                        <div className="aloop__pipe-arrow" aria-hidden="true">
+                          <ArrowRight size={15} />
+                        </div>
+                      )}
+                      <div className={`aloop__role${activeRoleNow === role ? ' aloop__role--active' : ''}`} data-testid={`agent-loop-role-${role}`}>
+                        <div className="aloop__role-head">
+                          <span className="aloop__role-name">
+                            <Icon size={13} strokeWidth={1.75} />
+                            {t(`agentLoop.role.${role}`)}
+                          </span>
+                          {installed !== undefined && (
+                            <Badge tone={installed ? 'success' : 'warning'}>
+                              {installed ? t('agentLoop.cliReady') : t('agentLoop.cliMissing')}
+                            </Badge>
+                          )}
+                        </div>
+                        <div className="aloop__role-fields">
+                          <select
+                            className="aloop__select"
+                            value={roleCfg.agent}
+                            aria-label={t('agentLoop.agentLabel')}
+                            onChange={(e) => updateRole(role, { agent: e.target.value as TuiAgent })}
+                            data-testid={`agent-loop-agent-${role}`}
+                          >
+                            {(agents.length ? agents : fallbackAgentOptions()).map((opt) => (
+                              <option key={opt.id} value={opt.id}>
+                                {opt.label}{opt.installed ? '' : ' (!)'}
+                              </option>
+                            ))}
+                          </select>
+                          <input
+                            className="aloop__input"
+                            list={listId}
+                            value={roleCfg.model}
+                            placeholder={t('agentLoop.modelPlaceholder')}
+                            aria-label={t('agentLoop.modelLabel')}
+                            onChange={(e) => updateRole(role, { model: e.target.value })}
+                            data-testid={`agent-loop-model-${role}`}
+                          />
+                          <datalist id={listId}>
+                            {ROLE_MODEL_SUGGESTIONS[role].filter(Boolean).map((m) => <option key={m} value={m} />)}
+                          </datalist>
+                        </div>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+
+              {/* ループ動作オプション */}
+              <div className="aloop__controls">
+                <label className="aloop__control-group">
+                  <span>{t('agentLoop.modeLabel')}</span>
+                  <select
+                    className="aloop__select"
+                    value={draft.executionMode}
+                    onChange={(e) => persistDraft({ ...draft, executionMode: e.target.value as LoopExecutionMode })}
+                    data-testid="agent-loop-mode"
+                  >
+                    <option value="auto">{t('agentLoop.mode.auto')}</option>
+                    <option value="supervised">{t('agentLoop.mode.supervised')}</option>
+                  </select>
+                </label>
+
+                <label className="aloop__control-group">
+                  <span>{t('agentLoop.securityModeLabel')}</span>
+                  <select
+                    className="aloop__select"
+                    value={draft.securityMode}
+                    onChange={(e) => persistDraft({ ...draft, securityMode: e.target.value as LoopSecurityMode })}
+                    data-testid="agent-loop-security-mode"
+                  >
+                    <option value="on-approve">{t('agentLoop.securityMode.onApprove')}</option>
+                    <option value="every-round">{t('agentLoop.securityMode.everyRound')}</option>
+                    <option value="off">{t('agentLoop.securityMode.off')}</option>
+                  </select>
+                </label>
+
+                <label className="aloop__control-group">
+                  <span>{t('agentLoop.maxRoundsLabel')}</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={10}
+                    className="aloop__input"
+                    value={draft.maxRounds}
+                    onChange={(e) => persistDraft({ ...draft, maxRounds: Math.max(1, Math.min(10, Number(e.target.value) || 5)) })}
+                    data-testid="agent-loop-max-rounds"
+                  />
+                </label>
+
+                <label className="aloop__check">
+                  <input
+                    type="checkbox"
+                    checked={draft.autoCaptureBenchmarks}
+                    onChange={(e) => persistDraft({ ...draft, autoCaptureBenchmarks: e.target.checked })}
+                  />
+                  {t('agentLoop.optAutoBenchmarks')}
+                </label>
+
+                <label className="aloop__check">
+                  <input
+                    type="checkbox"
+                    checked={draft.includeErrorLogs}
+                    onChange={(e) => persistDraft({ ...draft, includeErrorLogs: e.target.checked })}
+                  />
+                  {t('agentLoop.optErrorLogs')}
+                </label>
+
+                <label className="aloop__check">
+                  <input
+                    type="checkbox"
+                    checked={draft.includePreviousFeedback}
+                    onChange={(e) => persistDraft({ ...draft, includePreviousFeedback: e.target.checked })}
+                  />
+                  {t('agentLoop.optPrevFeedback')}
+                </label>
+              </div>
+
+              {/* ベンチマークサイト設定 */}
+              <div className="aloop__benchmarks">
+                <div className="aloop__card-head">
+                  <span className="aloop__role-name">
+                    <Globe size={13} strokeWidth={1.75} />
+                    {t('agentLoop.benchmarks.title')}
+                  </span>
+                  <span className="aloop__muted">{t('agentLoop.benchmarks.hint')}</span>
+                </div>
+                {allBenchmarks.length > 0 && (
+                  <div className="aloop__bm-list">
+                    {allBenchmarks.map((bm) => (
+                      <span key={bm.url} className="aloop__bm-chip">
+                        <span>{bm.label}</span>
+                        <span className="aloop__muted">{shortHost(bm.url)}</span>
+                        <IconButton
+                          size="sm"
+                          icon={<ExternalLink size={12} />}
+                          label={t('agentLoop.benchmarks.open')}
+                          title={bm.url}
+                          onClick={() => void openBenchmarkInBrowser(bm.url)}
+                        />
+                        {!bm.fromTarget && (
+                          <IconButton
+                            size="sm"
+                            icon={<X size={12} />}
+                            label={t('common.delete')}
+                            onClick={() => removeBenchmark(bm.url)}
+                          />
+                        )}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <div className="aloop__bm-add">
+                  <input
+                    className="aloop__input"
+                    value={bmLabel}
+                    onChange={(e) => setBmLabel(e.target.value)}
+                    placeholder={t('agentLoop.benchmarks.labelPlaceholder')}
+                  />
+                  <input
+                    className="aloop__input"
+                    value={bmUrl}
+                    onChange={(e) => setBmUrl(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === 'Enter') addBenchmark() }}
+                    placeholder="https://benchmark-site.example.com"
+                    data-testid="agent-loop-benchmark-url"
+                  />
+                  <Button variant="default" icon={<Plus size={13} />} onClick={addBenchmark} data-testid="agent-loop-benchmark-add">
+                    {t('agentLoop.benchmarks.add')}
+                  </Button>
+                </div>
+              </div>
+            </section>
+          )}
+
+          {/* ── 収集済みコンテキスト帯（エラーログ・前回教訓） ── */}
+          <div className="aloop__context-bar">
+            <button
+              type="button"
+              className={`aloop__pill-btn${state.browserErrors.length > 0 ? ' aloop__pill-btn--error' : ''}`}
+              onClick={() => setShowErrors((v) => !v)}
+              data-testid="agent-loop-errors-toggle"
+            >
+              <AlertTriangle size={13} />
+              {t('agentLoop.context.errors', { count: state.browserErrors.length })}
+            </button>
+            <button
+              type="button"
+              className="aloop__pill-btn"
+              onClick={() => setShowLessons((v) => !v)}
+              data-testid="agent-loop-lessons-toggle"
+            >
+              <BookOpen size={13} />
+              {t('agentLoop.context.lessons', { count: lessonsCount })}
+            </button>
+            <span className="aloop__muted">
+              {t('agentLoop.context.benchmarks', { count: allBenchmarks.length })}
+            </span>
+          </div>
+
+          {showErrors && (
+            <section className="aloop__drawer" data-testid="agent-loop-errors-drawer">
+              <div className="aloop__card-head">
+                <strong>{t('agentLoop.context.errorsTitle')}</strong>
+                {state.browserErrors.length > 0 && (
+                  <Button variant="ghost" onClick={() => void clearErrors()}>
+                    {t('agentLoop.context.clearErrors')}
+                  </Button>
+                )}
+              </div>
+              {state.browserErrors.length === 0 ? (
+                <span className="aloop__muted">{t('agentLoop.context.noErrors')}</span>
+              ) : (
+                state.browserErrors.slice(0, 30).map((err) => (
+                  <div key={err.id} className="aloop__err-row">
+                    <Badge tone={err.kind === 'console-warn' ? 'warning' : 'danger'}>{err.kind}</Badge>{' '}
+                    <span>{err.message}</span>
+                    {err.url && <span className="aloop__muted"> ({err.url})</span>}
+                  </div>
+                ))
+              )}
+            </section>
+          )}
+
+          {showLessons && (
+            <section className="aloop__drawer" data-testid="agent-loop-lessons-drawer">
+              <div className="aloop__card-head">
+                <strong>{t('agentLoop.context.lessonsTitle')}</strong>
+              </div>
+              {state.lessons.trim() ? (
+                <pre className="aloop__lessons-pre">{state.lessons}</pre>
+              ) : (
+                <span className="aloop__muted">{t('agentLoop.context.noLessons')}</span>
+              )}
+            </section>
+          )}
+
+          {/* ── 選択中のランの詳細 ── */}
+          {selectedRun && (
+            <>
+              <section className="aloop__card" data-testid="agent-loop-run-detail">
+                <div className="aloop__run-header">
+                  <div>
+                    <h2 className="aloop__run-heading">{selectedRun.goal || t('agentLoop.defaultGoalTitle')}</h2>
+                    <div className="aloop__run-meta" style={{ marginTop: 4 }}>
+                      <Badge tone={STATUS_TONE[selectedRun.status]}>{t(`agentLoop.status.${selectedRun.status}`)}</Badge>
+                      <span>{t('agentLoop.roundProgress', { current: selectedRun.currentRound, max: selectedRun.maxRounds })}</span>
+                      <span>
+                        {selectedRun.roles.reviewer.agent}{selectedRun.roles.reviewer.model ? `:${selectedRun.roles.reviewer.model}` : ''}
+                        {' → '}
+                        {selectedRun.roles.implementer.agent}{selectedRun.roles.implementer.model ? `:${selectedRun.roles.implementer.model}` : ''}
+                        {selectedRun.securityMode !== 'off' ? ` → ${selectedRun.roles.security.agent}${selectedRun.roles.security.model ? `:${selectedRun.roles.security.model}` : ''}` : ''}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="aloop__run-actions">
+                    {isLoopRunning(selectedRun.status) && (
+                      <Button variant="danger" icon={<Square size={13} />} busy={busy} onClick={() => void stopLoop()} data-testid="agent-loop-stop">
+                        {t('agentLoop.stop')}
+                      </Button>
+                    )}
+                    {selectedRun.status === 'awaiting_approval' && (
+                      <>
+                        <Button variant="primary" icon={<Play size={13} />} busy={busy} onClick={() => void continueRun(selectedRun.id)} data-testid="agent-loop-continue">
+                          {selectedRun.pendingNext === 'security' ? t('agentLoop.runSecurity') : t('agentLoop.continueFix')}
+                        </Button>
+                        <Button variant="default" icon={<Check size={13} />} busy={busy} onClick={() => void approveRun(selectedRun.id)} data-testid="agent-loop-approve">
+                          {t('agentLoop.approveNow')}
+                        </Button>
+                      </>
+                    )}
+                    {!isLoopRunning(selectedRun.status) && (
+                      <>
+                        <Button variant="default" icon={<RefreshCw size={13} />} disabled={anyRunning} onClick={() => setCreatingNew(true)}>
+                          {t('agentLoop.newRun')}
+                        </Button>
+                        <IconButton
+                          size="sm"
+                          icon={<Trash2 size={14} />}
+                          label={t('common.delete')}
+                          onClick={() => void deleteRun(selectedRun.id)}
+                        />
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {selectedRun.error && (
+                  <div className="aloop__error-banner" role="alert">{selectedRun.error}</div>
+                )}
+                {selectedRun.finalSummary && (
+                  <p className="aloop__step-summary">{selectedRun.finalSummary}</p>
+                )}
+              </section>
+
+              {/* 実行中 Agent のリアルタイムストリーム出力 */}
+              {liveLog && liveLog.runId === selectedRun.id && (
+                <section className="aloop__live" data-testid="agent-loop-live-log">
+                  <div className="aloop__live-head">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      <Spinner size={12} />
+                      <AgentIcon agent={liveLog.agent} size={13} />
+                      {t('agentLoop.liveRunning', {
+                        round: liveLog.round,
+                        role: t(`agentLoop.role.${liveLog.role}`),
+                        agent: liveLog.agent,
+                        model: liveLog.model || 'default'
+                      })}
+                    </span>
+                  </div>
+                  <pre ref={livePreRef} className="aloop__live-pre">
+                    {liveLog.tail || t('agentLoop.liveWaiting')}
+                  </pre>
+                </section>
+              )}
+
+              {/* ラウンドごとの履歴（新しいラウンドを上に表示） */}
+              {[...selectedRun.rounds].reverse().map((round) => (
+                <RoundCard
+                  key={round.round}
+                  round={round}
+                  onZoom={setLightbox}
+                  onOpenLog={openStepLog}
+                />
+              ))}
+            </>
+          )}
+        </div>
+
+        {/* ── 下部ステアリング入力（T3 Code 風） ── */}
+        {selectedRun && (
+          <div className="aloop__steer">
+            <input
+              className="aloop__input aloop__steer-input"
+              value={steerText}
+              onChange={(e) => setSteerText(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void sendSteer() } }}
+              placeholder={t('agentLoop.steerPlaceholder')}
+              aria-label={t('agentLoop.steerPlaceholder')}
+              data-testid="agent-loop-steer-input"
+            />
+            <Button
+              variant="default"
+              icon={<Send size={13} />}
+              disabled={!steerText.trim() || busy}
+              onClick={() => void sendSteer()}
+              data-testid="agent-loop-steer-send"
+            >
+              {t('agentLoop.steerSend')}
+            </Button>
+          </div>
+        )}
+      </div>
+
+      {lightbox && (
+        <div className="aloop__lightbox" onClick={() => setLightbox(null)} role="dialog" aria-modal="true">
+          <img src={lightbox} alt="Screenshot preview" />
+        </div>
+      )}
+
+      {logPreview && (
+        <div className="aloop__lightbox" onClick={() => setLogPreview(null)} role="dialog" aria-modal="true">
+          <div className="aloop__card" style={{ maxWidth: 820, width: '90vw', maxHeight: '80vh', cursor: 'default' }} onClick={(e) => e.stopPropagation()}>
+            <div className="aloop__card-head">
+              <h3 className="aloop__card-title">{logPreview.title}</h3>
+              <IconButton size="sm" icon={<X size={14} />} label={t('common.cancel')} onClick={() => setLogPreview(null)} />
+            </div>
+            <pre className="aloop__diff" style={{ maxHeight: '65vh' }}>{logPreview.text}</pre>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function RoundCard({
+  round,
+  onZoom,
+  onOpenLog
+}: {
+  round: LoopRound
+  onZoom: (src: string) => void
+  onOpenLog: (title: string, relPath?: string) => void
+}) {
+  const t = useT()
+  const [shots, setShots] = useState<Record<string, string>>({})
+  const [showDiff, setShowDiff] = useState(false)
+
+  const allShots = useMemo(
+    () => [...round.context.appShots, ...round.context.benchmarkShots],
+    [round.context.appShots, round.context.benchmarkShots]
+  )
+
+  useEffect(() => {
+    let cancelled = false
+    for (const s of allShots) {
+      if (shots[s.image]) continue
+      void window.ade.invoke('visualReview:image', s.image).then((url) => {
+        if (!cancelled && url) setShots((prev) => ({ ...prev, [s.image]: url }))
+      }).catch(() => undefined)
+    }
+    return () => { cancelled = true }
+  }, [allShots])
+
+  return (
+    <section className="aloop__round" data-testid={`agent-loop-round-${round.round}`}>
+      <div className="aloop__round-head">
+        <strong>{t('agentLoop.roundLabel', { n: round.round })}</strong>
+        <div className="aloop__run-meta">
+          {round.review?.valueProofScore !== undefined && (
+            <span className="aloop__score">
+              {t('agentLoop.valueScore', { score: round.review.valueProofScore })}
+              <span className="aloop__score-bar">
+                <span
+                  className={`aloop__score-fill${round.review.valueProofScore >= 85 ? ' aloop__score-fill--ok' : ''}`}
+                  style={{ width: `${round.review.valueProofScore}%` }}
+                />
+              </span>
+            </span>
+          )}
+          {round.context.errors.length > 0 && (
+            <Badge tone="danger">{t('agentLoop.context.errors', { count: round.context.errors.length })}</Badge>
+          )}
+          {round.context.gitBranch && <span>{round.context.gitBranch}</span>}
+        </div>
+      </div>
+
+      <div className="aloop__round-body">
+        {/* アプリ & ベンチマークのスクショ */}
+        {allShots.length > 0 && (
+          <div className="aloop__shots">
+            {allShots.map((s) => (
+              <div key={s.image} className="aloop__shot">
+                {shots[s.image] ? (
+                  <img src={shots[s.image]} alt={s.label} onClick={() => onZoom(shots[s.image]!)} />
+                ) : (
+                  <div style={{ height: 130, display: 'flex', alignItems: 'center', justifyContent: 'center' }} className="aloop__muted">…</div>
+                )}
+                <div className="aloop__shot-cap">
+                  <Badge tone={s.kind === 'benchmark' ? 'warning' : 'neutral'}>
+                    {s.kind === 'benchmark' ? t('agentLoop.shotBenchmark') : t('agentLoop.shotApp')}
+                  </Badge>
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.label}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* 1. Reviewer (Fable) */}
+        {round.review && (
+          <div className="aloop__step" data-testid={`agent-loop-review-${round.round}`}>
+            <div className="aloop__step-head">
+              <span className="aloop__role-name">
+                <AgentIcon agent={round.review.agent} size={14} />
+                {t('agentLoop.role.reviewer')} ({round.review.agent}{round.review.model ? ` / ${round.review.model}` : ''})
+              </span>
+              <div className="aloop__run-meta">
+                <Badge tone={round.review.verdict === 'ok' ? 'success' : 'warning'}>
+                  {round.review.verdict === 'ok' ? t('agentLoop.verdict.ok') : t('agentLoop.verdict.needsChanges')}
+                </Badge>
+                <span>{(round.review.durationMs / 1000).toFixed(1)}s</span>
+                {round.review.logFile && (
+                  <Button variant="ghost" icon={<FileText size={12} />} onClick={() => onOpenLog(`Round ${round.round} Review`, round.review?.logFile)}>
+                    {t('agentLoop.viewLog')}
+                  </Button>
+                )}
+              </div>
+            </div>
+            <p className="aloop__step-summary">{round.review.summary}</p>
+            {round.review.findings.length > 0 && <FindingsListView findings={round.review.findings} />}
+          </div>
+        )}
+
+        {/* 2. Implementer (Gemini 4 Neon) */}
+        {round.implement && (
+          <div className="aloop__step" data-testid={`agent-loop-implement-${round.round}`}>
+            <div className="aloop__step-head">
+              <span className="aloop__role-name">
+                <AgentIcon agent={round.implement.agent} size={14} />
+                {t('agentLoop.role.implementer')} ({round.implement.agent}{round.implement.model ? ` / ${round.implement.model}` : ''})
+              </span>
+              <div className="aloop__run-meta">
+                <span>{(round.implement.durationMs / 1000).toFixed(1)}s</span>
+                {round.implement.gitDiffSnippet && (
+                  <Button variant="ghost" onClick={() => setShowDiff((v) => !v)}>
+                    {showDiff ? t('agentLoop.hideDiff') : t('agentLoop.showDiff')}
+                  </Button>
+                )}
+                {round.implement.logFile && (
+                  <Button variant="ghost" icon={<FileText size={12} />} onClick={() => onOpenLog(`Round ${round.round} Implement`, round.implement?.logFile)}>
+                    {t('agentLoop.viewLog')}
+                  </Button>
+                )}
+              </div>
+            </div>
+            <p className="aloop__step-summary">{round.implement.summary}</p>
+            {round.implement.testsRun && (
+              <div className="aloop__muted">{t('agentLoop.testsRun')}: {round.implement.testsRun}</div>
+            )}
+            {round.implement.filesChanged.length > 0 && (
+              <div className="aloop__bm-list">
+                {round.implement.filesChanged.map((f) => <Badge key={f} tone="neutral">{f}</Badge>)}
+              </div>
+            )}
+            {showDiff && round.implement.gitDiffSnippet && (
+              <UnifiedDiffView diff={round.implement.gitDiffSnippet} />
+            )}
+          </div>
+        )}
+
+        {/* 3. Security (Codex) */}
+        {round.security && (
+          <div className="aloop__step" data-testid={`agent-loop-security-${round.round}`}>
+            <div className="aloop__step-head">
+              <span className="aloop__role-name">
+                <AgentIcon agent={round.security.agent} size={14} />
+                {t('agentLoop.role.security')} ({round.security.agent}{round.security.model ? ` / ${round.security.model}` : ''})
+              </span>
+              <div className="aloop__run-meta">
+                <Badge tone={round.security.verdict === 'ok' ? 'success' : 'danger'}>
+                  {round.security.verdict === 'ok' ? t('agentLoop.verdict.ok') : t('agentLoop.verdict.needsChanges')}
+                </Badge>
+                <span>{(round.security.durationMs / 1000).toFixed(1)}s</span>
+                {round.security.logFile && (
+                  <Button variant="ghost" icon={<FileText size={12} />} onClick={() => onOpenLog(`Round ${round.round} Security`, round.security?.logFile)}>
+                    {t('agentLoop.viewLog')}
+                  </Button>
+                )}
+              </div>
+            </div>
+            <p className="aloop__step-summary">{round.security.summary}</p>
+            {round.security.findings.length > 0 && <FindingsListView findings={round.security.findings} />}
+          </div>
+        )}
+      </div>
+    </section>
+  )
+}
+
+function FindingsListView({ findings }: { findings: readonly LoopFinding[] }) {
+  return (
+    <div className="aloop__findings">
+      {findings.map((f) => (
+        <div key={f.id} className={`aloop__finding aloop__finding--${f.severity}`}>
+          <div className="aloop__finding-head">
+            <Badge tone={f.severity === 'critical' || f.severity === 'high' ? 'danger' : f.severity === 'medium' ? 'warning' : 'neutral'}>
+              {f.severity}
+            </Badge>
+            <Badge tone="neutral">{f.category}</Badge>
+            <span>{f.title}</span>
+            {f.file && <code className="aloop__muted">{f.file}</code>}
+          </div>
+          <p className="aloop__finding-detail">{f.detail}</p>
+          {f.benchmarkGap && <div className="aloop__finding-extra">Benchmark gap: {f.benchmarkGap}</div>}
+          {f.acceptanceCriteria && <div className="aloop__finding-extra">OK when: {f.acceptanceCriteria}</div>}
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function UnifiedDiffView({ diff }: { diff: string }) {
+  return (
+    <pre className="aloop__diff">
+      {diff.split('\n').map((line, i) => {
+        const cls = line.startsWith('+') && !line.startsWith('+++')
+          ? 'aloop__diff-add'
+          : line.startsWith('-') && !line.startsWith('---')
+            ? 'aloop__diff-del'
+            : line.startsWith('@@')
+              ? 'aloop__diff-hunk'
+              : undefined
+        return <div key={i} className={cls}>{line}</div>
+      })}
+    </pre>
+  )
+}
+
+function fallbackAgentOptions(): Array<Pick<AgentOption, 'id' | 'label' | 'installed'>> {
+  return [
+    { id: 'claude', label: 'Claude Code', installed: true },
+    { id: 'antigravity', label: 'Antigravity', installed: true },
+    { id: 'codex', label: 'Codex', installed: true },
+    { id: 'gemini', label: 'Gemini CLI', installed: false }
+  ]
+}
+
+function formatShortTime(iso: string): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  return d.toLocaleString(undefined, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+}
+
+function shortHost(url: string): string {
+  try { return new URL(url).hostname.replace(/^www\./, '') } catch { return url }
+}
+
+export { DEFAULT_AGENT_LOOP_CONFIG }

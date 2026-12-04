@@ -122,6 +122,10 @@ import { TerminalRestoreStore } from './terminalRestore'
 import { systemAudioFeatures } from '@shared/systemAudio'
 import { allowFrameInApp, isLocalStorybookUrl } from '@shared/designSystem'
 import { acceptsDuringShutdown, replyAfterShutdown } from './ipcShutdown'
+import { BrowserErrorCollector } from './browserErrors'
+import { AgentLoopService } from './agentLoop/service'
+import { AGENT_LOOP_DIR, sanitizeBenchmarkUrl } from '@shared/agentLoop'
+import { SCREEN_JPEG_QUALITY } from '@shared/screenCache'
 
 /*
  * クラッシュの受け口（Crashpad / Sentry）は、OSの既定のクラッシュ処理より前に入れたいので、他の初期化より先に呼ぶ。
@@ -1374,6 +1378,7 @@ function openProject(project: Project): WorkspaceState {
   if (!project.editorWorkspace) syncEditorWorkspace()
   send('workspace:changed', next)
   send('projects:changed', projectsState())
+  void agentLoopService?.publish().catch(() => undefined)
   // 内蔵ブラウザもそのプロジェクトのタブに入れ替える（ターミナルと同じく、プロジェクトごとに分ける）。
   // 前のプロジェクトのタブは閉じずに隠して残す（そのプロジェクトのターミナルの browser-use は動かし続けられる）。
   // この起動で開いていたならそのタブ → 前に開いていたタブの URL → 登録 URL の先頭 → 空の画面。
@@ -1827,6 +1832,91 @@ function syncVisualReviewSkillNow(): void {
 
 /** 内蔵ブラウザの最新の画面の控え（プロジェクトの .ferret/screens/。src/main/screenCache.ts）。E2E では書かない */
 let screenCache: ScreenCache | null = null
+/** 内蔵ブラウザのランタイムエラー（console error/warn・読み込み失敗・クラッシュ）の収集 */
+const browserErrors = new BrowserErrorCollector()
+let browserErrorPublishTimer: ReturnType<typeof setTimeout> | null = null
+let agentLoopService: AgentLoopService | null = null
+
+function getAgentLoop(): AgentLoopService {
+  if (!agentLoopService) {
+    agentLoopService = new AgentLoopService({
+      getWorkspace: () => {
+        const project = workspace.projectId
+          ? currentSettings().projects.find((p) => p.id === workspace.projectId) ?? null
+          : null
+        return { root: workspace.folderPath, project }
+      },
+      getAgentPrefs: () => currentSettings().agents,
+      getBrowserEnv: async (projectId) => {
+        try {
+          return await (await browserAutomation()).env(cdpScopeOf(projectId ?? workspace.projectId) ?? undefined)
+        } catch {
+          return {}
+        }
+      },
+      captureActiveBrowser: async () => {
+        if (!browser) return null
+        const shot = await browser.captureVisibleTab()
+        if (!shot) return null
+        return { jpeg: shot.image.toJPEG(SCREEN_JPEG_QUALITY), url: shot.url, title: shot.title }
+      },
+      captureBenchmarkUrl: async (rawUrl) => {
+        const safeUrl = sanitizeBenchmarkUrl(rawUrl)
+        if (!browser || !safeUrl) return null
+        const embedded = browser
+        const group = browserTabsOwner ?? workspace.projectId ?? 'default'
+        // 既に開いているタブに同じ URL があればそれを使う（画面を切り替えずに撮る）
+        const existing = embedded.automationTabs(group).find((tab) => {
+          try { return !tab.contents.isDestroyed() && tab.contents.getURL().replace(/\/+$/, '') === safeUrl.replace(/\/+$/, '') } catch { return false }
+        })
+        if (existing) {
+          const b64 = await embedded.captureTab(existing.id, { format: 'jpeg', quality: SCREEN_JPEG_QUALITY }).catch(() => null)
+          if (b64) return { jpeg: Buffer.from(b64, 'base64'), title: existing.contents.isDestroyed() ? '' : existing.contents.getTitle() }
+        }
+        // 開いていなければ専用の隠しグループで一時タブを開き、読み込み完了後に撮影して閉じる
+        const captureGroup = '__agent_loop_benchmark__'
+        const tabId = await embedded.newTabIn(captureGroup, safeUrl, browserPartition(undefined)).catch(() => null)
+        if (!tabId) return null
+        try {
+          embedded.holdForAutomation(tabId, true)
+          const tab = embedded.automationTabs(captureGroup).find((t) => t.id === tabId)
+          if (tab && !tab.contents.isDestroyed()) {
+            await new Promise<void>((resolve) => {
+              let settled = false
+              const done = () => { if (!settled) { settled = true; resolve() } }
+              const timer = setTimeout(done, 8000)
+              timer.unref?.()
+              tab.contents.once('did-stop-loading', () => { clearTimeout(timer); setTimeout(done, 300) })
+              tab.contents.once('did-fail-load', () => { clearTimeout(timer); done() })
+              if (!tab.contents.isLoading()) { clearTimeout(timer); setTimeout(done, 300) }
+            })
+          }
+          const b64 = await embedded.captureTab(tabId, { format: 'jpeg', quality: SCREEN_JPEG_QUALITY }).catch(() => null)
+          if (!b64) return null
+          const title = tab && !tab.contents.isDestroyed() ? tab.contents.getTitle() : ''
+          return { jpeg: Buffer.from(b64, 'base64'), title }
+        } finally {
+          embedded.holdForAutomation(tabId, false)
+          embedded.closeTab(tabId)
+        }
+      },
+      getBrowserErrors: (projectId) => browserErrors.list({ projectId }),
+      clearBrowserErrors: (projectId) => browserErrors.clear(projectId),
+      orchestraFolderOf: (projectId) => currentOrchestra(currentSettings().projects, projectId)?.folderPath ?? null,
+      emitState: (state) => send('agentLoop:changed', state),
+      emitLog: (log) => send('agentLoop:log', log)
+    })
+    browserErrors.onChange(() => {
+      if (browserErrorPublishTimer) return
+      browserErrorPublishTimer = setTimeout(() => {
+        browserErrorPublishTimer = null
+        void agentLoopService?.publish().catch(() => undefined)
+      }, 400)
+      browserErrorPublishTimer.unref?.()
+    })
+  }
+  return agentLoopService
+}
 function startScreenCache(): void {
   if (screenCache) return
   void import('./screenCache').then(({ ScreenCache }) => {
@@ -2773,6 +2863,35 @@ function registerIpc(): void {
       const root = workspace.folderPath
       if (!root) return null
       return (await import('./designSystem')).designSystemStatus(root)
+    },
+    'agentLoop:state': async () => getAgentLoop().getState(),
+    'agentLoop:saveConfig': async (config) => getAgentLoop().saveConfig(config),
+    'agentLoop:start': async (override) => getAgentLoop().start(override),
+    'agentLoop:stop': async () => getAgentLoop().stop(),
+    'agentLoop:continue': async (runId, steeringNote) => getAgentLoop().continueRun(runId, steeringNote),
+    'agentLoop:approve': async (runId, note) => getAgentLoop().approveRun(runId, note),
+    'agentLoop:steer': async (runId, text) => getAgentLoop().steer(runId, text),
+    'agentLoop:deleteRun': async (runId) => getAgentLoop().deleteRun(runId),
+    'agentLoop:clearErrors': async () => getAgentLoop().clearBrowserErrors(),
+    'agentLoop:captureUrl': async (rawUrl) => {
+      const safeUrl = sanitizeBenchmarkUrl(rawUrl)
+      if (!safeUrl || !browser) return { ok: false, message: 'Invalid URL or browser unavailable.' }
+      await browser.navigate(safeUrl)
+      return { ok: true }
+    },
+    'agentLoop:readLog': async (relPath) => {
+      const root = workspace.folderPath
+      if (!root || typeof relPath !== 'string') return null
+      const normalized = relPath.trim().replace(/\\/g, '/')
+      if (!normalized.startsWith(`${AGENT_LOOP_DIR}/`) || !normalized.endsWith('.log') || normalized.includes('..')) return null
+      const { assertContained, readFileNoFollow } = await import('./sessions/containment')
+      const full = join(root, ...normalized.split('/'))
+      try {
+        assertContained(root, full)
+        return await readFileNoFollow(full, 'utf8', { maxBytes: 256 * 1024 })
+      } catch {
+        return null
+      }
     },
     'valueUseCase:list': async () => {
       const root = workspace.folderPath
@@ -4482,6 +4601,7 @@ async function main(): Promise<void> {
   // タブ（@shared/browserTabs）。どのタブも録画に結びつけ、前に出ているタブを録る（recording/controller.ts の selectBrowserTab）
   browser.onTabCreated = (contents) => {
     recording?.attach(contents)
+    browserErrors.attach(contents, () => browserTabsOwner ?? workspace.projectId ?? null)
     // ページを押したら、拡張機能のポップアップは閉じる（Chrome と同じ）。書き込みの最中は閉じない
     contents.on('input-event', (_event, input) => { if (input.type === 'mouseDown') dismissExtensionPopup('page') })
   }
@@ -4723,6 +4843,7 @@ app.on('before-quit', (event) => {
 
 // 準備のできた更新は、閉じたときに入れる（起動し直さない。次に開いたとき新しい版）。落ちたとき（0 以外）は入れない
 app.on('quit', (_event, exitCode) => {
+  agentLoopService?.shutdown()
   void mobileRemote?.stop()
   if (exitCode === 0) autoUpdates?.installOnQuit()
 })

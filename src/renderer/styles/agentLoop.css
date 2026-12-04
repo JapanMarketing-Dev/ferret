@@ -1,0 +1,661 @@
+/*
+ * 自律マルチエージェント・ループ（T3 Code 着想のコントロールプレーン）。
+ * tokens.css の変数だけを使い、ライト・ダーク両テーマに追従する。
+ */
+
+.aloop {
+  display: grid;
+  grid-template-columns: 236px minmax(0, 1fr);
+  height: 100%;
+  min-height: 0;
+  background: var(--color-bg-app);
+  color: var(--color-text);
+  font-size: var(--text-sm);
+}
+
+.aloop--empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-6);
+}
+
+/* ── 左レール（実行履歴） ─────────────────────────────── */
+
+.aloop__rail {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: var(--size-border) solid var(--color-border);
+  background: var(--color-bg-sidebar);
+}
+
+.aloop__rail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-bottom: var(--size-border) solid var(--color-border);
+}
+
+.aloop__rail-title {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--color-text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.aloop__rail-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: var(--space-2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.aloop__run-item {
+  width: 100%;
+  text-align: left;
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  border: var(--size-border) solid transparent;
+  background: transparent;
+  color: var(--color-text);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.aloop__run-item:hover {
+  background: var(--color-surface-hover);
+}
+
+.aloop__run-item[aria-current='true'] {
+  background: var(--color-surface-selected);
+  border-color: var(--color-border-strong);
+}
+
+.aloop__run-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-1);
+}
+
+.aloop__run-goal {
+  font-size: var(--text-sm);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aloop__run-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: var(--text-xs);
+  color: var(--color-text-muted);
+}
+
+.aloop__rail-empty {
+  padding: var(--space-4) var(--space-2);
+  font-size: var(--text-xs);
+  color: var(--color-text-muted);
+  text-align: center;
+}
+
+/* ── 右メイン領域 ──────────────────────────────────────── */
+
+.aloop__main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.aloop__scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+/* ── カード共通 ────────────────────────────────────────── */
+
+.aloop__card {
+  background: var(--color-bg-panel);
+  border: var(--size-border) solid var(--color-border);
+  border-radius: var(--radius-md);
+  padding: var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.aloop__card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.aloop__card-title {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* ── 3役割パイプライン（T3 Code コントロールプレーン） ──── */
+
+.aloop__pipeline {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: stretch;
+  gap: var(--space-2);
+}
+
+@media (max-width: 860px) {
+  .aloop__pipeline {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .aloop__pipe-arrow {
+    display: none;
+  }
+}
+
+.aloop__pipe-arrow {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--color-text-muted);
+}
+
+.aloop__role {
+  background: var(--color-bg-elevated);
+  border: var(--size-border) solid var(--color-border);
+  border-radius: var(--radius-sm);
+  padding: var(--space-2);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.aloop__role--active {
+  border-color: var(--color-accent);
+  background: var(--color-accent-wash);
+}
+
+.aloop__role-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.aloop__role-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+
+.aloop__role-fields {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.aloop__input,
+.aloop__select,
+.aloop__textarea {
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--color-bg-app);
+  color: var(--color-text);
+  border: var(--size-border) solid var(--color-border-strong);
+  border-radius: var(--radius-sm);
+  padding: 5px 8px;
+  font-family: inherit;
+  font-size: var(--text-xs);
+}
+
+.aloop__textarea {
+  font-size: var(--text-sm);
+  min-height: 68px;
+  resize: vertical;
+  line-height: 1.45;
+}
+
+.aloop__input:focus,
+.aloop__select:focus,
+.aloop__textarea:focus {
+  outline: none;
+  border-color: var(--color-accent);
+}
+
+/* ── 設定・オプション行 ────────────────────────────────── */
+
+.aloop__controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.aloop__control-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-xs);
+  color: var(--color-text-muted);
+}
+
+.aloop__control-group select,
+.aloop__control-group input[type='number'] {
+  width: auto;
+  min-width: 72px;
+}
+
+.aloop__check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--text-xs);
+  color: var(--color-text);
+  cursor: pointer;
+}
+
+/* ── ベンチマーク＆コンテキスト帯 ──────────────────────── */
+
+.aloop__benchmarks {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.aloop__bm-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.aloop__bm-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  border: var(--size-border) solid var(--color-border-strong);
+  background: var(--color-bg-elevated);
+  font-size: var(--text-xs);
+}
+
+.aloop__bm-add {
+  display: grid;
+  grid-template-columns: 140px minmax(0, 1fr) auto;
+  gap: 6px;
+}
+
+.aloop__context-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.aloop__pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  border: var(--size-border) solid var(--color-border-strong);
+  background: var(--color-bg-elevated);
+  color: var(--color-text);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+
+.aloop__pill-btn:hover {
+  background: var(--color-surface-hover);
+}
+
+.aloop__pill-btn--error {
+  border-color: var(--color-danger);
+  background: var(--color-danger-quiet);
+}
+
+/* ── 実行ヘッダー＆スコア ─────────────────────────────── */
+
+.aloop__run-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.aloop__run-heading {
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: 600;
+}
+
+.aloop__run-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.aloop__score {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+
+.aloop__score-bar {
+  width: 72px;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--color-surface-hover);
+  overflow: hidden;
+}
+
+.aloop__score-fill {
+  height: 100%;
+  background: var(--color-accent);
+}
+
+.aloop__score-fill--ok {
+  background: var(--color-success);
+}
+
+/* ── ライブログ ────────────────────────────────────────── */
+
+.aloop__live {
+  background: var(--color-bg-terminal);
+  border: var(--size-border) solid var(--color-accent);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.aloop__live-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  background: var(--color-accent-wash);
+  border-bottom: var(--size-border) solid var(--color-border);
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+
+.aloop__live-pre {
+  margin: 0;
+  padding: 10px;
+  max-height: 220px;
+  overflow-y: auto;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--color-text);
+}
+
+/* ── ラウンドカード ────────────────────────────────────── */
+
+.aloop__round {
+  border: var(--size-border) solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-panel);
+  overflow: hidden;
+}
+
+.aloop__round-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  background: var(--color-bg-elevated);
+  border-bottom: var(--size-border) solid var(--color-border);
+}
+
+.aloop__round-body {
+  padding: var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.aloop__shots {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: var(--space-2);
+}
+
+.aloop__shot {
+  border: var(--size-border) solid var(--color-border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--color-bg-app);
+  display: flex;
+  flex-direction: column;
+}
+
+.aloop__shot img {
+  width: 100%;
+  height: 130px;
+  object-fit: cover;
+  display: block;
+  cursor: zoom-in;
+}
+
+.aloop__shot-cap {
+  padding: 4px 6px;
+  font-size: 11px;
+  color: var(--color-text-muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.aloop__step {
+  border: var(--size-border) solid var(--color-border);
+  border-radius: var(--radius-sm);
+  padding: var(--space-2) var(--space-3);
+  background: var(--color-bg-app);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.aloop__step-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.aloop__step-summary {
+  margin: 0;
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+.aloop__findings {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.aloop__finding {
+  border: var(--size-border) solid var(--color-border);
+  border-left: 3px solid var(--color-warning);
+  border-radius: var(--radius-sm);
+  padding: 6px 8px;
+  background: var(--color-bg-panel);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.aloop__finding--critical,
+.aloop__finding--high {
+  border-left-color: var(--color-danger);
+}
+
+.aloop__finding--low {
+  border-left-color: var(--color-text-muted);
+}
+
+.aloop__finding-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-weight: 600;
+  font-size: var(--text-xs);
+}
+
+.aloop__finding-detail {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--color-text-muted);
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+
+.aloop__finding-extra {
+  font-size: 11px;
+  color: var(--color-text-faint);
+}
+
+.aloop__diff {
+  margin: 0;
+  padding: 8px;
+  border-radius: var(--radius-sm);
+  border: var(--size-border) solid var(--color-border);
+  background: var(--color-bg-terminal);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.4;
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre;
+}
+
+.aloop__diff-add {
+  color: var(--color-success);
+}
+
+.aloop__diff-del {
+  color: var(--color-danger);
+}
+
+.aloop__diff-hunk {
+  color: var(--color-accent);
+}
+
+/* ── エラー・教訓ドロワー ──────────────────────────────── */
+
+.aloop__drawer {
+  border: var(--size-border) solid var(--color-border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-app);
+  padding: var(--space-2) var(--space-3);
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.aloop__err-row {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.4;
+  padding-bottom: 4px;
+  border-bottom: var(--size-border) solid var(--color-border);
+}
+
+.aloop__lessons-pre {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  color: var(--color-text-muted);
+}
+
+/* ── 下部ステアリングバー（T3 Code 風） ────────────────── */
+
+.aloop__steer {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  border-top: var(--size-border) solid var(--color-border);
+  background: var(--color-bg-chrome);
+}
+
+.aloop__steer-input {
+  flex: 1;
+}
+
+/* ── 画像拡大モーダル ─────────────────────────────────── */
+
+.aloop__lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 900;
+  background: rgba(0, 0, 0, 0.8);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-6);
+  cursor: zoom-out;
+}
+
+.aloop__lightbox img {
+  max-width: 92vw;
+  max-height: 88vh;
+  border-radius: var(--radius-md);
+  border: var(--size-border) solid var(--color-border-strong);
+}
+
+.aloop__muted {
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+}
+
+.aloop__error-banner {
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: var(--size-border) solid var(--color-danger);
+  background: var(--color-danger-quiet);
+  color: var(--color-danger);
+  font-size: var(--text-xs);
+}

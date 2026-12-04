@@ -56,6 +56,7 @@ import { useViewBounds } from './hooks/useViewBounds'
 import { useAnyModalOpen } from './lib/openModals'
 import { useProjectSession } from './hooks/useProjectSession'
 import { useValueUseCases, useVisualReviews } from './hooks/useVisualReviews'
+import { useAgentLoop } from './hooks/useAgentLoop'
 import { useVisualReviewRecording } from './hooks/useVisualReviewRecording'
 import { shouldAutoOpenVisualReview } from '@shared/visualReview'
 import { matchWindowSource } from '@shared/projectTargets'
@@ -112,6 +113,7 @@ const { Component: MeetingImportDialog } = preloadable<PropsOf<typeof import('./
 const { Component: DesignSystem } = preloadable<PropsOf<typeof import('./components/DesignSystem').DesignSystem>>(() => import('./components/DesignSystem').then((m) => ({ default: m.DesignSystem })))
 const { Component: ValueUseCases } = preloadable<PropsOf<typeof import('./components/ValueUseCases').ValueUseCases>>(() => import('./components/ValueUseCases').then((m) => ({ default: m.ValueUseCases })))
 const { Component: VisualReview } = preloadable<PropsOf<typeof import('./components/VisualReview').VisualReview>>(() => import('./components/VisualReview').then((m) => ({ default: m.VisualReview })))
+const { Component: AgentLoop } = preloadable<PropsOf<typeof import('./components/AgentLoop').AgentLoop>>(() => import('./components/AgentLoop').then((m) => ({ default: m.AgentLoop })))
 const { Component: Gallery } = preloadable<PropsOf<typeof import('./gallery/Gallery').Gallery>>(() => import('./gallery/Gallery').then((m) => ({ default: m.Gallery })))
 /** 内蔵ブラウザの状態をそのまま読む部品（読み込み中の印・タブの一覧は App を描き直さずにここだけ描き直す。lib/browserStore.ts） */
 function LiveBrowserTabs(props: Omit<ComponentProps<typeof BrowserTabs>, 'state'>) {
@@ -830,6 +832,7 @@ function Workspace({ onOnboardingSettled }: { onOnboardingSettled: () => void })
     openProposed('visual-review')
   })
   /* 価値ユースケース（.ferret/value-usecases/）。ビジュアルレビューと同じく、新しい文書が出たら知らせ、同じ決まりでタブを開く */
+  const agentLoop = useAgentLoop(workspace.folderPath)
   const valueUseCases = useValueUseCases(workspace.folderPath, (fresh) => {
     toast({ tone: 'info', message: t('valueUseCase.newDoc', { title: fresh[0]!.title }) })
     openProposed('value-usecases')
@@ -1265,6 +1268,8 @@ function Workspace({ onOnboardingSettled }: { onOnboardingSettled: () => void })
                 findingCount={review?.document.items.length ?? findings.length}
                 visualReviewCount={visualReviews.pending}
                 valueUseCaseCount={valueUseCases.pending}
+                agentLoopCount={agentLoop.awaiting}
+                agentLoopRunning={agentLoop.running}
                 onChange={setCenterTab}
                 files={files.files}
                 onCloseFile={files.requestClose}
@@ -1322,6 +1327,15 @@ function Workspace({ onOnboardingSettled }: { onOnboardingSettled: () => void })
                   <ValueUseCases listing={valueUseCases.listing} onChanged={valueUseCases.reload} folderPath={workspace.folderPath}
                     recording={{ pending: planRecording.pending?.kind === 'value-usecases' ? planRecording.pending : null, busy: recording || recordBusy || (!!planRecording.pending && planRecording.pending.kind !== 'value-usecases'), live,
                       onStart: (doc, note) => { if (planRecording.begin('value-usecases', doc, note)) recordWith('plan') }, onNote: (id, note) => planRecording.updateNote('value-usecases', id, note), onStop: toggleRecording }} />
+                </Suspense></ErrorBoundary>
+              ) : centerTab === 'agent-loop' ? (
+                <ErrorBoundary name="agent-loop"><Suspense fallback={<div className="editor-area" />}>
+                  <AgentLoop
+                    state={agentLoop.state}
+                    liveLog={agentLoop.liveLog}
+                    folderPath={workspace.folderPath}
+                    onOpenBrowser={() => setCenterTab('browser')}
+                  />
                 </Suspense></ErrorBoundary>
               ) : centerTab === 'design-system' ? (
                 <ErrorBoundary name="design-system"><Suspense fallback={<div className="editor-area" />}>

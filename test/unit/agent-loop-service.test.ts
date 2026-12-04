@@ -1,0 +1,259 @@
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import {
+  AGENT_LOOP_LESSONS_FILE,
+  isLoopRunning,
+  type AgentLoopState,
+  type LoopRole
+} from '@shared/agentLoop'
+import { DEFAULT_AGENT_PREFERENCES, type Project } from '@shared/types'
+import { AgentLoopService } from '../../src/main/agentLoop/service'
+import type { AgentStepExecutionInput, AgentStepExecutionResult } from '../../src/main/agentLoop/runner'
+
+const tempDirs: string[] = []
+
+async function makeWorkspace(): Promise<{ root: string; project: Project }> {
+  const root = await mkdtemp(join(tmpdir(), 'ferret-agent-loop-test-'))
+  tempDirs.push(root)
+  const project: Project = {
+    id: 'proj-1',
+    name: 'DemoProduct',
+    folderPath: root,
+    urls: [
+      { id: 'u1', label: 'local', url: 'http://localhost:3000' },
+      { id: 'u2', label: 'T3 Code', url: 'https://t3.codes/', purpose: 'reference' }
+    ]
+  }
+  return { root, project }
+}
+
+async function waitForStatus(
+  service: AgentLoopService,
+  predicate: (state: AgentLoopState) => boolean,
+  timeoutMs = 5000
+): Promise<AgentLoopState> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const state = await service.getState()
+    if (predicate(state)) return state
+    await new Promise((r) => setTimeout(r, 15))
+  }
+  throw new Error('Timed out waiting for AgentLoopService state')
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+  }
+})
+
+describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再レビュー → セキュリティの自律ループ）', () => {
+  it('Fable レビュー(要修正) → Gemini 4 Neon 実装 → Fable 再レビュー(OK) → Codex セキュリティ(OK) で完了し、スクショと教訓が残る', async () => {
+    const { root, project } = await makeWorkspace()
+    const calls: Array<{ role: LoopRole; agent: string; model: string; prompt: string }> = []
+
+    const runner = async (input: AgentStepExecutionInput): Promise<AgentStepExecutionResult> => {
+      calls.push({ role: input.role, agent: input.agent, model: input.model, prompt: input.prompt })
+      if (input.role === 'reviewer') {
+        const reviewCount = calls.filter((c) => c.role === 'reviewer').length
+        if (reviewCount === 1) {
+          return {
+            output: '<ferret_verdict>{"verdict":"needs_changes","valueProofScore":62,"summary":"Console error on checkout","findings":[{"id":"F1","severity":"high","category":"error","title":"Fix checkout TypeError","detail":"Null reference","acceptanceCriteria":"Zero console errors"}],"lessons":["Always guard null checkout state"]}</ferret_verdict>',
+            stderr: '',
+            exitCode: 0,
+            durationMs: 25,
+            aborted: false,
+            timedOut: false
+          }
+        }
+        return {
+          output: '<ferret_verdict>{"verdict":"ok","valueProofScore":95,"summary":"All value criteria proven","findings":[],"lessons":[]}</ferret_verdict>',
+          stderr: '',
+          exitCode: 0,
+          durationMs: 20,
+          aborted: false,
+          timedOut: false
+        }
+      }
+      if (input.role === 'implementer') {
+        return {
+          output: '<ferret_fix>{"summary":"Fixed null checkout guard","filesChanged":["src/checkout.ts"],"testsRun":"pnpm test:unit passed"}</ferret_fix>',
+          stderr: '',
+          exitCode: 0,
+          durationMs: 30,
+          aborted: false,
+          timedOut: false
+        }
+      }
+      return {
+        output: '<ferret_verdict>{"verdict":"ok","summary":"No security issues found","findings":[],"lessons":[]}</ferret_verdict>',
+        stderr: '',
+        exitCode: 0,
+        durationMs: 15,
+        aborted: false,
+        timedOut: false
+      }
+    }
+
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      captureActiveBrowser: async () => ({ jpeg: Buffer.from([0xff, 0xd8, 0xff]), url: 'http://localhost:3000', title: 'Demo App' }),
+      captureBenchmarkUrl: async () => ({ jpeg: Buffer.from([0xff, 0xd8, 0xfe]), title: 'T3 Code' }),
+      getBrowserErrors: () => [{ id: 'err-1', at: '2026-12-04T09:00:00Z', kind: 'console-error', message: 'TypeError: checkout is null' }],
+      emitState: () => undefined,
+      emitLog: () => undefined,
+      runner
+    })
+
+    await service.start({ goal: 'Prove checkout flow value' })
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
+    const run = done.runs[0]!
+
+    expect(calls.map((c) => `${c.role}:${c.agent}:${c.model}`)).toEqual([
+      'reviewer:claude:fable',
+      'implementer:antigravity:gemini-4-neon',
+      'reviewer:claude:fable',
+      'security:codex:'
+    ])
+    expect(run.rounds).toHaveLength(2)
+    expect(run.rounds[0]!.context.appShots).toHaveLength(1)
+    expect(run.rounds[0]!.context.benchmarkShots).toHaveLength(1)
+    expect(run.rounds[0]!.context.errors).toHaveLength(1)
+    expect(run.rounds[1]!.review?.valueProofScore).toBe(95)
+    expect(run.rounds[1]!.security?.verdict).toBe('ok')
+
+    // 教訓が lessons.md に保存され、次のループに引き継がれる
+    const lessons = await readFile(join(root, ...AGENT_LOOP_LESSONS_FILE.split('/')), 'utf8')
+    expect(lessons).toContain('Always guard null checkout state')
+    expect(lessons).toContain('Fix checkout TypeError')
+
+    // 2回目のループを実行すると、前回の教訓が Reviewer プロンプトに自動で入る
+    calls.length = 0
+    const started2 = await service.start({ goal: 'Second pass' })
+    const secondId = started2.activeRunId!
+    await waitForStatus(service, (s) => {
+      const r = s.runs.find((x) => x.id === secondId)
+      return !!r && !isLoopRunning(r.status)
+    })
+    expect(calls[0]!.prompt).toContain('Always guard null checkout state')
+  })
+
+  it('セキュリティ監査(Codex)で指摘が出たら Implementer に戻して再レビュー→再監査までループする', async () => {
+    const { root, project } = await makeWorkspace()
+    const sequence: string[] = []
+    let secPasses = 0
+
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => undefined,
+      emitLog: () => undefined,
+      runner: async (input) => {
+        sequence.push(`${input.role}:${input.agent}`)
+        if (input.role === 'reviewer') {
+          return {
+            output: '<ferret_verdict>{"verdict":"ok","valueProofScore":90,"summary":"Value OK","findings":[]}</ferret_verdict>',
+            stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+          }
+        }
+        if (input.role === 'security') {
+          secPasses++
+          if (secPasses === 1) {
+            return {
+              output: '<ferret_verdict>{"verdict":"needs_changes","summary":"XSS found","findings":[{"id":"S1","severity":"critical","category":"security","title":"Escape user HTML","detail":"innerHTML used"}]}</ferret_verdict>',
+              stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+            }
+          }
+          return {
+            output: '<ferret_verdict>{"verdict":"ok","summary":"XSS fixed","findings":[]}</ferret_verdict>',
+            stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+          }
+        }
+        return {
+          output: '<ferret_fix>{"summary":"Replaced innerHTML with textContent","filesChanged":["src/view.ts"]}</ferret_fix>',
+          stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+        }
+      }
+    })
+
+    await service.start({ goal: 'Verify security loop' })
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
+    expect(done.runs[0]!.rounds).toHaveLength(2)
+    expect(sequence).toEqual([
+      'reviewer:claude',
+      'security:codex',
+      'implementer:antigravity',
+      'reviewer:claude',
+      'security:codex'
+    ])
+  })
+
+  it('supervised モードではレビュー後に確認待ちで止まり、ステアリング指示を添えて続行・完了できる', async () => {
+    const { root, project } = await makeWorkspace()
+    const prompts: string[] = []
+    let reviewStep = 0
+
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => undefined,
+      emitLog: () => undefined,
+      runner: async (input) => {
+        prompts.push(input.prompt)
+        if (input.role === 'reviewer') {
+          reviewStep++
+          return {
+            output: reviewStep === 1
+              ? '<ferret_verdict>{"verdict":"needs_changes","valueProofScore":55,"summary":"Needs polish","findings":[{"id":"F1","severity":"medium","category":"ui","title":"Spacing","detail":"Tighten spacing"}]}</ferret_verdict>'
+              : '<ferret_verdict>{"verdict":"ok","valueProofScore":96,"summary":"Looks great","findings":[]}</ferret_verdict>',
+            stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+          }
+        }
+        return {
+          output: '<ferret_fix>{"summary":"Tightened spacing","filesChanged":["src/ui.css"]}</ferret_fix>',
+          stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+        }
+      }
+    })
+
+    await service.start({ goal: 'Supervised check', executionMode: 'supervised', securityMode: 'off' })
+    const paused = await waitForStatus(service, (s) => s.runs[0]?.status === 'awaiting_approval')
+    const runId = paused.runs[0]!.id
+    expect(paused.runs[0]!.pendingNext).toBe('implement')
+
+    await service.continueRun(runId, 'Also align the primary button right')
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
+    expect(done.runs[0]!.steeringNotes[0]?.text).toBe('Also align the primary button right')
+    expect(prompts[1]).toContain('Also align the primary button right')
+  })
+
+  it('上限ラウンド（maxRounds）に達したら max_rounds で終了する', async () => {
+    const { root, project } = await makeWorkspace()
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => undefined,
+      emitLog: () => undefined,
+      runner: async (input) => {
+        if (input.role === 'reviewer') {
+          return {
+            output: '<ferret_verdict>{"verdict":"needs_changes","valueProofScore":40,"summary":"Still broken","findings":[{"id":"F1","severity":"high","category":"bug","title":"Bug","detail":"Still fails"}]}</ferret_verdict>',
+            stderr: '', exitCode: 0, durationMs: 5, aborted: false, timedOut: false
+          }
+        }
+        return {
+          output: '<ferret_fix>{"summary":"Tried fix","filesChanged":[]}</ferret_fix>',
+          stderr: '', exitCode: 0, durationMs: 5, aborted: false, timedOut: false
+        }
+      }
+    })
+
+    await service.start({ goal: 'Loop cap test', maxRounds: 2, securityMode: 'off' })
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'max_rounds')
+    expect(done.runs[0]!.rounds).toHaveLength(2)
+  })
+})
