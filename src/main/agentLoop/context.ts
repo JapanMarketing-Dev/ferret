@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
-import { readdir } from 'node:fs/promises'
+import { lstat, readdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import {
   AGENT_LOOP_DIR,
@@ -32,8 +32,24 @@ export interface LoopContextCollectorDeps {
   orchestraFolderOf?: (projectId: string | null) => string | null
 }
 
+/** root またはその親フォルダに .git があるか（git リポジトリ外で不要な git サブプロセスを起動しない） */
+async function hasGitMarker(root: string): Promise<boolean> {
+  let dir = resolve(root)
+  for (let i = 0; i < 32; i++) {
+    try {
+      await lstat(join(dir, '.git'))
+      return true
+    } catch { /* 無ければ親へ */ }
+    const parent = dirname(dir)
+    if (parent === dir) return false
+    dir = parent
+  }
+  return false
+}
+
 /** プロジェクトの git 状態（ブランチ・diff stat・diff 本文）を安全に取得する */
 export async function readGitSnapshot(root: string): Promise<{ branch?: string; diffStat?: string; diffSnippet?: string }> {
+  if (!(await hasGitMarker(root))) return {}
   const git = await trustedGit(root).catch(() => null)
   if (!git) return {}
   const run = async (args: string[]): Promise<string> => {

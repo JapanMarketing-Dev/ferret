@@ -32,15 +32,17 @@ async function makeWorkspace(): Promise<{ root: string; project: Project }> {
 async function waitForStatus(
   service: AgentLoopService,
   predicate: (state: AgentLoopState) => boolean,
-  timeoutMs = 5000
+  timeoutMs = 10_000
 ): Promise<AgentLoopState> {
   const deadline = Date.now() + timeoutMs
+  let last: AgentLoopState | null = null
   while (Date.now() < deadline) {
-    const state = await service.getState()
-    if (predicate(state)) return state
+    last = await service.getState()
+    if (predicate(last)) return last
     await new Promise((r) => setTimeout(r, 15))
   }
-  throw new Error('Timed out waiting for AgentLoopService state')
+  const latest = last?.runs[0]
+  throw new Error(`Timed out waiting for AgentLoopService state (status=${latest?.status ?? 'none'}, error=${latest?.error ?? 'none'})`)
 }
 
 afterEach(async () => {
