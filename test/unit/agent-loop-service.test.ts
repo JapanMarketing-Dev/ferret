@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -6,9 +6,12 @@ import {
   AGENT_LOOP_LESSONS_FILE,
   isLoopRunning,
   type AgentLoopState,
+  type LoopLiveLog,
   type LoopRole
 } from '@shared/agentLoop'
 import { DEFAULT_AGENT_PREFERENCES, type Project } from '@shared/types'
+import { summarizeCrossProjectFeedback } from '../../src/main/agentLoop/context'
+import { parseAgyModelsOutput, parseClaudeSettingsModels, parseCodexModelsCache } from '../../src/main/agentLoop/models'
 import { AgentLoopService } from '../../src/main/agentLoop/service'
 import type { AgentStepExecutionInput, AgentStepExecutionResult } from '../../src/main/agentLoop/runner'
 
@@ -119,9 +122,9 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
 
     expect(calls.map((c) => `${c.role}:${c.agent}:${c.model}`)).toEqual([
       'reviewer:claude:fable',
-      'implementer:antigravity:gemini-4-neon',
+      'implementer:antigravity:gemini-4-neon-high',
       'reviewer:claude:fable',
-      'security:codex:'
+      'security:codex:gpt-daybreak-blue-latest'
     ])
     expect(run.rounds).toHaveLength(2)
     expect(run.rounds[0]!.context.appShots).toHaveLength(1)
@@ -259,5 +262,218 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
     await service.start({ goal: 'Loop cap test', maxRounds: 2, securityMode: 'off' })
     const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'max_rounds')
     expect(done.runs[0]!.rounds).toHaveLength(2)
+  })
+
+  it('parallel モードでは 1.レビュー と 3.セキュリティ を同時並列実行し、両方の指摘をまとめて 2.実装 へ渡す', async () => {
+    const { root, project } = await makeWorkspace()
+    let inflight = 0
+    let maxInflight = 0
+    let maxConcurrentLogs = 0
+    const implPrompts: string[] = []
+    let reviewCount = 0
+    let secCount = 0
+    let seenReviewAndSecStatus = false
+
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: (s) => {
+        if (s.runs[0]?.status === 'reviewing_and_security') seenReviewAndSecStatus = true
+      },
+      emitLog: () => undefined,
+      emitLogs: (logs: LoopLiveLog[]) => {
+        if (logs.length > maxConcurrentLogs) maxConcurrentLogs = logs.length
+      },
+      runner: async (input) => {
+        if (input.role === 'reviewer' || input.role === 'security') {
+          inflight++
+          if (inflight > maxInflight) maxInflight = inflight
+          input.onChunk?.(`running ${input.role}\n`)
+          await new Promise((r) => setTimeout(r, 35))
+          inflight--
+          if (input.role === 'reviewer') {
+            reviewCount++
+            if (reviewCount === 1) {
+              return {
+                output: '<ferret_verdict>{"verdict":"needs_changes","valueProofScore":65,"summary":"UI gap","findings":[{"id":"F1","severity":"high","category":"ui","title":"Fix header spacing","detail":"Misaligned"}]}</ferret_verdict>',
+                stderr: '', exitCode: 0, durationMs: 35, aborted: false, timedOut: false
+              }
+            }
+            return {
+              output: '<ferret_verdict>{"verdict":"ok","valueProofScore":96,"summary":"UI fixed","findings":[]}</ferret_verdict>',
+              stderr: '', exitCode: 0, durationMs: 20, aborted: false, timedOut: false
+            }
+          }
+          // security
+          secCount++
+          if (secCount === 1) {
+            return {
+              output: '<ferret_verdict>{"verdict":"needs_changes","summary":"SQLi risk","findings":[{"id":"S1","severity":"critical","category":"security","title":"Parameterize query","detail":"Raw string concat"}]}</ferret_verdict>',
+              stderr: '', exitCode: 0, durationMs: 35, aborted: false, timedOut: false
+            }
+          }
+          return {
+            output: '<ferret_verdict>{"verdict":"ok","summary":"Secure","findings":[]}</ferret_verdict>',
+            stderr: '', exitCode: 0, durationMs: 20, aborted: false, timedOut: false
+          }
+        }
+        implPrompts.push(input.prompt)
+        return {
+          output: '<ferret_fix>{"summary":"Fixed UI and SQLi","filesChanged":["src/header.tsx","src/db.ts"]}</ferret_fix>',
+          stderr: '', exitCode: 0, durationMs: 15, aborted: false, timedOut: false
+        }
+      }
+    })
+
+    await service.start({ goal: '/goal Parallel review & security', securityMode: 'parallel' })
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
+    const run = done.runs[0]!
+
+    expect(maxInflight).toBe(2)
+    expect(maxConcurrentLogs).toBe(2)
+    expect(seenReviewAndSecStatus).toBe(true)
+    expect(run.goal).toBe('Parallel review & security')
+    expect(run.useGoalCommand).toBe(true)
+    expect(run.rounds).toHaveLength(2)
+    expect(implPrompts).toHaveLength(1)
+    expect(implPrompts[0]).toContain('Fix header spacing')
+    expect(implPrompts[0]).toContain('Parameterize query')
+  })
+
+  it('プロジェクトの visual-review フィードバックと useChrome / useGoalCommand が Reviewer に渡される', async () => {
+    const { root, project } = await makeWorkspace()
+    const vrDir = join(root, '.ferret', 'visual-review')
+    await mkdir(vrDir, { recursive: true })
+    await writeFile(join(vrDir, 'plan-1.json'), JSON.stringify({
+      title: 'Header review',
+      createdAt: '2026-12-01T00:00:00Z',
+      responses: [{ action: 'feedback', at: '2026-12-01T00:00:00Z', text: '余計なデモバナーを消してください' }]
+    }), 'utf8')
+
+    const seen: Array<{ role: LoopRole; useChrome?: boolean; useGoalCommand?: boolean; prompt: string }> = []
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => undefined,
+      emitLog: () => undefined,
+      runner: async (input) => {
+        seen.push({ role: input.role, useChrome: input.useChrome, useGoalCommand: input.useGoalCommand, prompt: input.prompt })
+        return {
+          output: '<ferret_verdict>{"verdict":"ok","valueProofScore":95,"summary":"All good","findings":[]}</ferret_verdict>',
+          stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+        }
+      }
+    })
+
+    await service.start({ goal: 'Check feedback', securityMode: 'off', useChrome: true, useGoalCommand: true })
+    await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
+
+    expect(seen).toHaveLength(1)
+    expect(seen[0]!.useChrome).toBe(true)
+    expect(seen[0]!.useGoalCommand).toBe(true)
+    expect(seen[0]!.prompt).toContain('余計なデモバナーを消してください')
+    expect(seen[0]!.prompt).toContain('Live Chrome / Browser Verification')
+  })
+
+  it('モデル一覧パーサ（agy / codex / claude）と横断フィードバック要約が正しく動く', () => {
+    const agy = parseAgyModelsOutput('gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n')
+    expect(agy).toEqual([
+      { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' },
+      { id: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)' },
+      { id: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 (High)' }
+    ])
+
+    const codex = parseCodexModelsCache(
+      JSON.stringify({
+        models: [
+          { slug: 'gpt-6.2-sol', display_name: 'GPT-6.2-Sol', visibility: 'list' },
+          { slug: 'gpt-daybreak-blue-latest', display_name: 'Daybreak Blue', visibility: 'list' },
+          { slug: 'gpt-hidden', display_name: 'Hidden', visibility: 'hide' }
+        ]
+      }),
+      'model = "gpt-daybreak-blue-latest"\nreview_model = "gpt-6-astra"\n'
+    )
+    expect(codex[0]).toEqual({ id: 'gpt-daybreak-blue-latest', label: 'Daybreak Blue' })
+    expect(codex.some((m) => m.id === 'gpt-6-astra')).toBe(true)
+    expect(codex.some((m) => m.id === 'gpt-6.2-sol')).toBe(true)
+    expect(codex.some((m) => m.id === 'gpt-hidden')).toBe(false)
+
+    const claude = parseClaudeSettingsModels(JSON.stringify({
+      model: 'fable',
+      env: {
+        ANTHROPIC_DEFAULT_FABLE_MODEL: 'claude-fable-5-2',
+        ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-5-5'
+      }
+    }))
+    expect(claude).toContainEqual({ id: 'fable', label: 'Claude Fable', version: 'claude-fable-5-2' })
+    expect(claude).toContainEqual({ id: 'claude-fable-5-2', label: 'Claude Fable (claude-fable-5-2)' })
+    expect(claude).toContainEqual({ id: 'claude-opus-5-5', label: 'Claude Opus (claude-opus-5-5)' })
+
+    const fb = summarizeCrossProjectFeedback([
+      '# Feedback',
+      '## Recurring themes — treat these as the person\'s defaults',
+      '- **Remove what is not needed** (100 times): Start minimal.',
+      '  - e.g. huge quote that should be omitted',
+      '- **Plain, clear labels** (50 times): Use plain words.',
+      '## What people approved with a comment — keep doing this',
+      '- 2026-11-14 · App · visual review — Keep it simple',
+      '## All feedback',
+      '- 2026-12-01 · OtherProj · visual review — Fix overlap'
+    ].join('\n'))
+    expect(fb.themesCount).toBe(2)
+    expect(fb.summary).toContain('Remove what is not needed')
+    expect(fb.summary).toContain('Plain, clear labels')
+    expect(fb.summary).toContain('Keep it simple')
+    expect(fb.summary).toContain('Fix overlap')
+  })
+
+  it('Fable の指摘が減らないラウンドを検出すると自動で別 Agent（代替 Implementer）へ切り替えて修正する', async () => {
+    const { root, project } = await makeWorkspace()
+    const implRuns: Array<{ agent: string; model: string; prompt: string }> = []
+    let reviewCalls = 0
+
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => undefined,
+      emitLog: () => undefined,
+      runner: async (input) => {
+        if (input.role === 'reviewer') {
+          reviewCalls++
+          if (reviewCalls === 1 || reviewCalls === 2) {
+            // Round 1: 2件 → Round 2: 2件のまま（減っていないので停滞検出！）
+            return {
+              output: '<ferret_verdict>{"verdict":"needs_changes","valueProofScore":50,"summary":"Still 2 issues","findings":[{"id":"F1","severity":"high","category":"bug","title":"Crash A","detail":"d"},{"id":"F2","severity":"high","category":"bug","title":"Crash B","detail":"d"}]}</ferret_verdict>',
+              stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+            }
+          }
+          // Round 3: 代替 Agent の修正後に 0 件で OK
+          return {
+            output: '<ferret_verdict>{"verdict":"ok","valueProofScore":96,"summary":"All fixed","findings":[]}</ferret_verdict>',
+            stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+          }
+        }
+        implRuns.push({ agent: input.agent, model: input.model, prompt: input.prompt })
+        return {
+          output: '<ferret_fix>{"summary":"Applied fix","filesChanged":["src/app.ts"]}</ferret_fix>',
+          stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+        }
+      }
+    })
+
+    await service.start({ goal: 'Break stall automatically', securityMode: 'off', maxRounds: 4 })
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
+    const run = done.runs[0]!
+
+    expect(implRuns).toHaveLength(2)
+    // Round 1 は主 Implementer（antigravity / gemini-4-neon-high）
+    expect(implRuns[0]!.agent).toBe('antigravity')
+    expect(implRuns[0]!.model).toBe('gemini-4-neon-high')
+    // Round 2 は指摘が減らなかった（2 → 2）ので自動で代替 Agent（codex / gpt-daybreak-blue-latest）へ切替！
+    expect(implRuns[1]!.agent).toBe('codex')
+    expect(implRuns[1]!.model).toBe('gpt-daybreak-blue-latest')
+    expect(implRuns[1]!.prompt).toContain('Escalation Notice (Previous Implementer Stalled)')
+    expect(run.rounds[1]!.implement?.escalated).toBe(true)
+    expect(run.rounds[1]!.implement?.escalationReason).toContain('2 → 2')
   })
 })

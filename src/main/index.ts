@@ -1903,8 +1903,11 @@ function getAgentLoop(): AgentLoopService {
       getBrowserErrors: (projectId) => browserErrors.list({ projectId }),
       clearBrowserErrors: (projectId) => browserErrors.clear(projectId),
       orchestraFolderOf: (projectId) => currentOrchestra(currentSettings().projects, projectId)?.folderPath ?? null,
+      globalOrchestraFolder: () => globalOrchestraFolder(),
+      getProjects: () => currentSettings().projects,
       emitState: (state) => send('agentLoop:changed', state),
-      emitLog: (log) => send('agentLoop:log', log)
+      emitLog: (log) => send('agentLoop:log', log),
+      emitLogs: (logs) => send('agentLoop:logs', logs)
     })
     browserErrors.onChange(() => {
       if (browserErrorPublishTimer) return
@@ -2893,6 +2896,7 @@ function registerIpc(): void {
         return null
       }
     },
+    'agentLoop:refreshModels': async () => getAgentLoop().refreshModels(),
     'valueUseCase:list': async () => {
       const root = workspace.folderPath
       if (!root) return { docs: [], invalid: [] }

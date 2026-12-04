@@ -199,11 +199,21 @@
   background: var(--color-accent-wash);
 }
 
+.aloop__role--muted {
+  opacity: 0.55;
+}
+
 .aloop__role-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+}
+
+.aloop__role-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .aloop__role-name {
@@ -215,9 +225,18 @@
 }
 
 .aloop__role-fields {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
+  display: flex;
+  flex-direction: column;
   gap: 6px;
+}
+
+.aloop__model-version {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--color-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .aloop__input,
@@ -255,6 +274,24 @@
   align-items: center;
   flex-wrap: wrap;
   gap: var(--space-3);
+}
+
+.aloop__fallback-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: var(--size-border) solid var(--color-border);
+  background: var(--color-bg-elevated);
+  font-size: var(--text-xs);
+}
+
+.aloop__fallback-row select,
+.aloop__fallback-row input {
+  width: auto;
+  min-width: 150px;
 }
 
 .aloop__control-group {
@@ -389,6 +426,12 @@
 }
 
 /* ── ライブログ ────────────────────────────────────────── */
+
+.aloop__live-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: var(--space-3);
+}
 
 .aloop__live {
   background: var(--color-bg-terminal);

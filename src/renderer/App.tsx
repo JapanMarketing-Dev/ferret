@@ -1333,6 +1333,7 @@ function Workspace({ onOnboardingSettled }: { onOnboardingSettled: () => void })
                   <AgentLoop
                     state={agentLoop.state}
                     liveLog={agentLoop.liveLog}
+                    liveLogs={agentLoop.liveLogs}
                     folderPath={workspace.folderPath}
                     onOpenBrowser={() => setCenterTab('browser')}
                   />

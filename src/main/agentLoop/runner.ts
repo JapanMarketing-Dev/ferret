@@ -6,6 +6,7 @@ import { promisify } from 'node:util'
 import { defaultLaunchConfig, findCustomAgent, isBuiltinAgent } from '@shared/agentCatalog'
 import {
   AGENT_LOOP_LIMITS,
+  applyGoalCommand,
   buildHeadlessAgentArgv,
   type LoopRole
 } from '@shared/agentLoop'
@@ -23,8 +24,9 @@ import { defaultLocaleEnv, isHostTerminalEnv, stripAppImagePaths } from '../term
 
 const execFileAsync = promisify(execFile)
 
-/** 1ステップ（1つの Agent 実行）の上限時間（既定 15 分） */
-export const DEFAULT_STEP_TIMEOUT_MS = 15 * 60 * 1000
+/** 1ステップ（1つの Agent 実行）の上限時間（既定 20 分。/goal 有効時は 45 分） */
+export const DEFAULT_STEP_TIMEOUT_MS = 20 * 60 * 1000
+export const GOAL_STEP_TIMEOUT_MS = 45 * 60 * 1000
 /** stdout+stderr をメモリに保持する上限（文字数） */
 const MAX_CAPTURE_CHARS = 200_000
 
@@ -37,6 +39,8 @@ export interface AgentStepExecutionInput {
   cwd: string
   agentsPrefs: AgentPreferences
   extraEnv?: Record<string, string>
+  useChrome?: boolean
+  useGoalCommand?: boolean
   timeoutMs?: number
   signal: AbortSignal
   onChunk?: (chunk: string) => void
@@ -147,7 +151,9 @@ export const runHeadlessAgentStep: AgentStepRunner = async (input) => {
       extraArgs: input.extraArgs,
       skipPermissions: !!input.agentsPrefs.skipPermissions,
       commandTail: cmd.tail,
-      outputLastMessageFile: lastMessageFile
+      outputLastMessageFile: lastMessageFile,
+      useChrome: !!input.useChrome,
+      useGoalCommand: !!input.useGoalCommand
     })
     if (!built.ok) throw new Error(built.error)
 
@@ -188,16 +194,17 @@ export const runHeadlessAgentStep: AgentStepRunner = async (input) => {
     }
     input.signal.addEventListener('abort', onAbort, { once: true })
 
-    const timeoutMs = input.timeoutMs ?? DEFAULT_STEP_TIMEOUT_MS
+    const timeoutMs = input.timeoutMs ?? (input.useGoalCommand ? GOAL_STEP_TIMEOUT_MS : DEFAULT_STEP_TIMEOUT_MS)
     const timer = setTimeout(() => {
       timedOut = true
       killChildTree(child.pid)
     }, timeoutMs)
     timer.unref?.()
 
-    // stdin 経由でプロンプトを送って EOF
+    // stdin 経由でプロンプトを送って EOF（/goal 対応 Agent には先頭に /goal を付ける）
+    const finalPrompt = applyGoalCommand(input.prompt, input.agent, !!input.useGoalCommand)
     child.stdin?.on('error', () => { /* 子が先に終了したときの EPIPE は無視 */ })
-    child.stdin?.end(input.prompt, 'utf8')
+    child.stdin?.end(finalPrompt, 'utf8')
 
     const exitCode = await new Promise<number | null>((resolve, reject) => {
       child.once('error', reject)

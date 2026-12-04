@@ -19,16 +19,21 @@ import {
   X
 } from 'lucide-react'
 import {
+  AGENT_LOOP_LIMITS,
   DEFAULT_AGENT_LOOP_CONFIG,
-  ROLE_MODEL_SUGGESTIONS,
+  computeFindingsTrend,
+  defaultModelForAgent,
+  formatModelDisplay,
   isLoopRunning,
   mergedBenchmarks,
+  modelsForAgent,
   sanitizeBenchmarkUrl,
   type AgentLoopConfig,
   type AgentLoopState,
   type LoopExecutionMode,
   type LoopFinding,
   type LoopLiveLog,
+  type LoopModelOption,
   type LoopRole,
   type LoopRound,
   type LoopRun,
@@ -55,6 +60,7 @@ const STATUS_TONE: Record<LoopStatus, BadgeTone> = {
   idle: 'neutral',
   collecting: 'brand',
   reviewing: 'brand',
+  reviewing_and_security: 'brand',
   implementing: 'brand',
   security: 'brand',
   awaiting_approval: 'warning',
@@ -63,6 +69,8 @@ const STATUS_TONE: Record<LoopStatus, BadgeTone> = {
   stopped: 'neutral',
   error: 'danger'
 }
+
+const CUSTOM_MODEL_SENTINEL = '__custom__'
 
 const ROLE_ICON: Record<LoopRole, typeof Sparkles> = {
   reviewer: Sparkles,
@@ -73,11 +81,13 @@ const ROLE_ICON: Record<LoopRole, typeof Sparkles> = {
 export function AgentLoop({
   state,
   liveLog,
+  liveLogs,
   folderPath,
   onOpenBrowser
 }: {
   state: AgentLoopState
   liveLog: LoopLiveLog | null
+  liveLogs?: LoopLiveLog[]
   folderPath: string | null
   onOpenBrowser?: () => void
 }) {
@@ -91,11 +101,13 @@ export function AgentLoop({
   const [bmUrl, setBmUrl] = useState('')
   const [showErrors, setShowErrors] = useState(false)
   const [showLessons, setShowLessons] = useState(false)
+  const [showFerretFeedback, setShowFerretFeedback] = useState(false)
+  const [customModelRoles, setCustomModelRoles] = useState<Partial<Record<LoopRole | 'fallback', boolean>>>({})
+  const [refreshingModels, setRefreshingModels] = useState(false)
   const [steerText, setSteerText] = useState('')
   const [busy, setBusy] = useState(false)
   const [lightbox, setLightbox] = useState<string | null>(null)
   const [logPreview, setLogPreview] = useState<{ title: string; text: string } | null>(null)
-  const livePreRef = useRef<HTMLPreElement>(null)
 
   useEffect(() => {
     setDraft(state.config)
@@ -111,12 +123,6 @@ export function AgentLoop({
       setSelectedRunId(state.activeRunId)
     }
   }, [state.activeRunId, creatingNew])
-
-  useEffect(() => {
-    if (livePreRef.current) {
-      livePreRef.current.scrollTop = livePreRef.current.scrollHeight
-    }
-  }, [liveLog?.tail])
 
   const selectedRun: LoopRun | null = useMemo(() => {
     if (creatingNew) return null
@@ -167,6 +173,25 @@ export function AgentLoop({
       }
     }
     persistDraft(next)
+  }
+
+  const changeRoleAgent = (role: LoopRole, nextAgent: TuiAgent) => {
+    setCustomModelRoles((prev) => ({ ...prev, [role]: false }))
+    updateRole(role, {
+      agent: nextAgent,
+      model: defaultModelForAgent(nextAgent, state.agentModels)
+    })
+  }
+
+  const refreshModels = async () => {
+    setRefreshingModels(true)
+    try {
+      await window.ade.invoke('agentLoop:refreshModels')
+    } catch {
+      // 既知カタログをそのまま使う
+    } finally {
+      setRefreshingModels(false)
+    }
   }
 
   const addBenchmark = () => {
@@ -285,16 +310,20 @@ export function AgentLoop({
     setLogPreview({ title, text })
   }
 
-  const activeRoleNow: LoopRole | null =
-    selectedRun && isLoopRunning(selectedRun.status)
-      ? selectedRun.status === 'reviewing'
-        ? 'reviewer'
-        : selectedRun.status === 'implementing'
-          ? 'implementer'
-          : selectedRun.status === 'security'
-            ? 'security'
-            : null
-      : null
+  const activeRolesNow = new Set<LoopRole>()
+  if (selectedRun && isLoopRunning(selectedRun.status)) {
+    if (selectedRun.status === 'reviewing') activeRolesNow.add('reviewer')
+    else if (selectedRun.status === 'reviewing_and_security') {
+      activeRolesNow.add('reviewer')
+      activeRolesNow.add('security')
+    } else if (selectedRun.status === 'implementing') activeRolesNow.add('implementer')
+    else if (selectedRun.status === 'security') activeRolesNow.add('security')
+  }
+
+  const resolvedLiveLogs: LoopLiveLog[] = useMemo(() => {
+    const source = liveLogs && liveLogs.length > 0 ? liveLogs : liveLog ? [liveLog] : []
+    return selectedRun ? source.filter((l) => l.runId === selectedRun.id) : []
+  }, [liveLogs, liveLog, selectedRun])
 
   return (
     <div className="aloop" data-testid="agent-loop">
@@ -352,6 +381,15 @@ export function AgentLoop({
                   {t('agentLoop.title')}
                 </h2>
                 <div className="aloop__run-actions">
+                  <IconButton
+                    size="sm"
+                    icon={<RefreshCw size={13} />}
+                    label={t('agentLoop.refreshModels')}
+                    title={t('agentLoop.refreshModels')}
+                    disabled={refreshingModels}
+                    onClick={() => void refreshModels()}
+                    data-testid="agent-loop-refresh-models"
+                  />
                   <Button
                     variant="primary"
                     icon={<Play size={14} />}
@@ -380,7 +418,25 @@ export function AgentLoop({
                   const Icon = ROLE_ICON[role]
                   const roleCfg = draft.roles[role]
                   const installed = agentInstalledMap.get(roleCfg.agent)
-                  const listId = `aloop-models-${role}`
+                  const modelOptions = modelsForAgent(roleCfg.agent, state.agentModels)
+                  const knownModel = modelOptions.find((m) => m.id === roleCfg.model)
+                  const isCustomMode = !!customModelRoles[role] || (!!roleCfg.model && !knownModel)
+                  const selectValue = isCustomMode ? CUSTOM_MODEL_SENTINEL : roleCfg.model
+                  const isSecurityOff = role === 'security' && draft.securityMode === 'off'
+                  const securityBadge =
+                    role === 'security'
+                      ? draft.securityMode === 'parallel'
+                        ? t('agentLoop.securityBadge.parallel')
+                        : draft.securityMode === 'on-approve'
+                          ? t('agentLoop.securityBadge.onApprove')
+                          : draft.securityMode === 'off'
+                            ? t('agentLoop.securityBadge.off')
+                            : null
+                      : null
+                  const versionReadout = knownModel?.version && knownModel.version !== knownModel.id
+                    ? `${knownModel.id} → ${knownModel.version}`
+                    : roleCfg.model || t('agentLoop.modelDefault')
+
                   return (
                     <div key={role} style={{ display: 'contents' }}>
                       {idx > 0 && (
@@ -388,24 +444,34 @@ export function AgentLoop({
                           <ArrowRight size={15} />
                         </div>
                       )}
-                      <div className={`aloop__role${activeRoleNow === role ? ' aloop__role--active' : ''}`} data-testid={`agent-loop-role-${role}`}>
+                      <div
+                        className={`aloop__role${activeRolesNow.has(role) ? ' aloop__role--active' : ''}${isSecurityOff ? ' aloop__role--muted' : ''}`}
+                        data-testid={`agent-loop-role-${role}`}
+                      >
                         <div className="aloop__role-head">
                           <span className="aloop__role-name">
                             <Icon size={13} strokeWidth={1.75} />
                             {t(`agentLoop.role.${role}`)}
                           </span>
-                          {installed !== undefined && (
-                            <Badge tone={installed ? 'success' : 'warning'}>
-                              {installed ? t('agentLoop.cliReady') : t('agentLoop.cliMissing')}
-                            </Badge>
-                          )}
+                          <span className="aloop__role-badges">
+                            {securityBadge && (
+                              <Badge tone={draft.securityMode === 'parallel' ? 'brand' : 'neutral'}>
+                                {securityBadge}
+                              </Badge>
+                            )}
+                            {installed !== undefined && (
+                              <Badge tone={installed ? 'success' : 'warning'}>
+                                {installed ? t('agentLoop.cliReady') : t('agentLoop.cliMissing')}
+                              </Badge>
+                            )}
+                          </span>
                         </div>
                         <div className="aloop__role-fields">
                           <select
                             className="aloop__select"
                             value={roleCfg.agent}
                             aria-label={t('agentLoop.agentLabel')}
-                            onChange={(e) => updateRole(role, { agent: e.target.value as TuiAgent })}
+                            onChange={(e) => changeRoleAgent(role, e.target.value as TuiAgent)}
                             data-testid={`agent-loop-agent-${role}`}
                           >
                             {(agents.length ? agents : fallbackAgentOptions()).map((opt) => (
@@ -414,18 +480,43 @@ export function AgentLoop({
                               </option>
                             ))}
                           </select>
-                          <input
-                            className="aloop__input"
-                            list={listId}
-                            value={roleCfg.model}
-                            placeholder={t('agentLoop.modelPlaceholder')}
+                          <select
+                            className="aloop__select"
+                            value={selectValue}
                             aria-label={t('agentLoop.modelLabel')}
-                            onChange={(e) => updateRole(role, { model: e.target.value })}
-                            data-testid={`agent-loop-model-${role}`}
-                          />
-                          <datalist id={listId}>
-                            {ROLE_MODEL_SUGGESTIONS[role].filter(Boolean).map((m) => <option key={m} value={m} />)}
-                          </datalist>
+                            onChange={(e) => {
+                              const val = e.target.value
+                              if (val === CUSTOM_MODEL_SENTINEL) {
+                                setCustomModelRoles((prev) => ({ ...prev, [role]: true }))
+                              } else {
+                                setCustomModelRoles((prev) => ({ ...prev, [role]: false }))
+                                updateRole(role, { model: val })
+                              }
+                            }}
+                            data-testid={`agent-loop-model-select-${role}`}
+                          >
+                            <option value="">{t('agentLoop.modelDefault')}</option>
+                            {modelOptions.map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {formatModelOptionLabel(m)}
+                              </option>
+                            ))}
+                            <option value={CUSTOM_MODEL_SENTINEL}>{t('agentLoop.modelCustom')}</option>
+                          </select>
+                          {isCustomMode ? (
+                            <input
+                              className="aloop__input"
+                              value={roleCfg.model}
+                              placeholder={t('agentLoop.modelCustomPlaceholder')}
+                              aria-label={t('agentLoop.modelLabel')}
+                              onChange={(e) => updateRole(role, { model: e.target.value })}
+                              data-testid={`agent-loop-model-${role}`}
+                            />
+                          ) : (
+                            <div className="aloop__model-version" title={versionReadout} data-testid={`agent-loop-model-version-${role}`}>
+                              {versionReadout}
+                            </div>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -457,8 +548,9 @@ export function AgentLoop({
                     data-testid="agent-loop-security-mode"
                   >
                     <option value="on-approve">{t('agentLoop.securityMode.onApprove')}</option>
-                    <option value="every-round">{t('agentLoop.securityMode.everyRound')}</option>
+                    <option value="parallel">{t('agentLoop.securityMode.parallel')}</option>
                     <option value="off">{t('agentLoop.securityMode.off')}</option>
+                    <option value="every-round">{t('agentLoop.securityMode.everyRound')}</option>
                   </select>
                 </label>
 
@@ -466,13 +558,46 @@ export function AgentLoop({
                   <span>{t('agentLoop.maxRoundsLabel')}</span>
                   <input
                     type="number"
-                    min={1}
-                    max={10}
+                    min={AGENT_LOOP_LIMITS.minRounds}
+                    max={AGENT_LOOP_LIMITS.maxRounds}
                     className="aloop__input"
                     value={draft.maxRounds}
-                    onChange={(e) => persistDraft({ ...draft, maxRounds: Math.max(1, Math.min(10, Number(e.target.value) || 5)) })}
+                    onChange={(e) => persistDraft({
+                      ...draft,
+                      maxRounds: Math.max(AGENT_LOOP_LIMITS.minRounds, Math.min(AGENT_LOOP_LIMITS.maxRounds, Number(e.target.value) || 5))
+                    })}
                     data-testid="agent-loop-max-rounds"
                   />
+                </label>
+
+                <label className="aloop__check">
+                  <input
+                    type="checkbox"
+                    checked={draft.useGoalCommand}
+                    onChange={(e) => persistDraft({ ...draft, useGoalCommand: e.target.checked })}
+                    data-testid="agent-loop-opt-goal"
+                  />
+                  {t('agentLoop.optGoalCommand')}
+                </label>
+
+                <label className="aloop__check">
+                  <input
+                    type="checkbox"
+                    checked={draft.useChrome}
+                    onChange={(e) => persistDraft({ ...draft, useChrome: e.target.checked })}
+                    data-testid="agent-loop-opt-chrome"
+                  />
+                  {t('agentLoop.optChrome')}
+                </label>
+
+                <label className="aloop__check">
+                  <input
+                    type="checkbox"
+                    checked={draft.autoFallbackOnStall}
+                    onChange={(e) => persistDraft({ ...draft, autoFallbackOnStall: e.target.checked })}
+                    data-testid="agent-loop-opt-fallback"
+                  />
+                  {t('agentLoop.optAutoFallback')}
                 </label>
 
                 <label className="aloop__check">
@@ -502,6 +627,79 @@ export function AgentLoop({
                   {t('agentLoop.optPrevFeedback')}
                 </label>
               </div>
+
+              {draft.autoFallbackOnStall && (() => {
+                const fb = draft.fallbackImplementer
+                const fbModels = modelsForAgent(fb.agent, state.agentModels)
+                const fbKnown = fbModels.find((m) => m.id === fb.model)
+                const fbCustom = !!customModelRoles.fallback || (!!fb.model && !fbKnown)
+                const fbSelectValue = fbCustom ? CUSTOM_MODEL_SENTINEL : fb.model
+                return (
+                  <div className="aloop__fallback-row" data-testid="agent-loop-fallback-config">
+                    <span className="aloop__role-name">{t('agentLoop.fallbackLabel')}</span>
+                    <select
+                      className="aloop__select"
+                      value={fb.agent}
+                      aria-label={t('agentLoop.fallbackLabel')}
+                      onChange={(e) => {
+                        const nextAgent = e.target.value as TuiAgent
+                        setCustomModelRoles((prev) => ({ ...prev, fallback: false }))
+                        persistDraft({
+                          ...draft,
+                          fallbackImplementer: {
+                            ...fb,
+                            agent: nextAgent,
+                            model: defaultModelForAgent(nextAgent, state.agentModels)
+                          }
+                        })
+                      }}
+                      data-testid="agent-loop-fallback-agent"
+                    >
+                      {(agents.length ? agents : fallbackAgentOptions()).map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label}{opt.installed ? '' : ' (!)'}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      className="aloop__select"
+                      value={fbSelectValue}
+                      aria-label={t('agentLoop.modelLabel')}
+                      onChange={(e) => {
+                        const val = e.target.value
+                        if (val === CUSTOM_MODEL_SENTINEL) {
+                          setCustomModelRoles((prev) => ({ ...prev, fallback: true }))
+                        } else {
+                          setCustomModelRoles((prev) => ({ ...prev, fallback: false }))
+                          persistDraft({ ...draft, fallbackImplementer: { ...fb, model: val } })
+                        }
+                      }}
+                      data-testid="agent-loop-fallback-model-select"
+                    >
+                      <option value="">{t('agentLoop.modelDefault')}</option>
+                      {fbModels.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {formatModelOptionLabel(m)}
+                        </option>
+                      ))}
+                      <option value={CUSTOM_MODEL_SENTINEL}>{t('agentLoop.modelCustom')}</option>
+                    </select>
+                    {fbCustom ? (
+                      <input
+                        className="aloop__input"
+                        value={fb.model}
+                        placeholder={t('agentLoop.modelCustomPlaceholder')}
+                        onChange={(e) => persistDraft({ ...draft, fallbackImplementer: { ...fb, model: e.target.value } })}
+                        data-testid="agent-loop-fallback-model"
+                      />
+                    ) : (
+                      <span className="aloop__model-version">
+                        {formatModelDisplay(fb.model, fb.agent, state.agentModels)}
+                      </span>
+                    )}
+                  </div>
+                )
+              })()}
 
               {/* ベンチマークサイト設定 */}
               <div className="aloop__benchmarks">
@@ -560,7 +758,7 @@ export function AgentLoop({
             </section>
           )}
 
-          {/* ── 収集済みコンテキスト帯（エラーログ・前回教訓） ── */}
+          {/* ── 収集済みコンテキスト帯（エラーログ・前回教訓・Ferret他フィードバック） ── */}
           <div className="aloop__context-bar">
             <button
               type="button"
@@ -579,6 +777,15 @@ export function AgentLoop({
             >
               <BookOpen size={13} />
               {t('agentLoop.context.lessons', { count: lessonsCount })}
+            </button>
+            <button
+              type="button"
+              className="aloop__pill-btn"
+              onClick={() => setShowFerretFeedback((v) => !v)}
+              data-testid="agent-loop-feedback-toggle"
+            >
+              <Sparkles size={13} />
+              {t('agentLoop.context.ferretFeedback', { count: state.ferretFeedback?.themesCount ?? 0 })}
             </button>
             <span className="aloop__muted">
               {t('agentLoop.context.benchmarks', { count: allBenchmarks.length })}
@@ -622,6 +829,22 @@ export function AgentLoop({
             </section>
           )}
 
+          {showFerretFeedback && (
+            <section className="aloop__drawer" data-testid="agent-loop-feedback-drawer">
+              <div className="aloop__card-head">
+                <strong>{t('agentLoop.context.ferretFeedbackTitle')}</strong>
+                {state.ferretFeedback?.path && (
+                  <code className="aloop__muted">{state.ferretFeedback.path}</code>
+                )}
+              </div>
+              {state.ferretFeedback?.preview ? (
+                <pre className="aloop__lessons-pre">{state.ferretFeedback.preview}</pre>
+              ) : (
+                <span className="aloop__muted">{t('agentLoop.context.noFerretFeedback')}</span>
+              )}
+            </section>
+          )}
+
           {/* ── 選択中のランの詳細 ── */}
           {selectedRun && (
             <>
@@ -632,11 +855,26 @@ export function AgentLoop({
                     <div className="aloop__run-meta" style={{ marginTop: 4 }}>
                       <Badge tone={STATUS_TONE[selectedRun.status]}>{t(`agentLoop.status.${selectedRun.status}`)}</Badge>
                       <span>{t('agentLoop.roundProgress', { current: selectedRun.currentRound, max: selectedRun.maxRounds })}</span>
+                      {selectedRun.useGoalCommand && <Badge tone="brand">/goal</Badge>}
+                      {selectedRun.useChrome && <Badge tone="neutral">Chrome</Badge>}
+                      {selectedRun.securityMode === 'parallel' && <Badge tone="brand">{t('agentLoop.securityBadge.parallel')}</Badge>}
+                      {(() => {
+                        const trend = computeFindingsTrend(selectedRun.rounds)
+                        if (trend.length === 0) return null
+                        const last = trend[trend.length - 1]!
+                        const prev = trend.length >= 2 ? trend[trend.length - 2]! : null
+                        const tone: BadgeTone = last === 0 ? 'success' : prev !== null && last >= prev ? 'warning' : 'neutral'
+                        return (
+                          <Badge tone={tone} data-testid="agent-loop-findings-trend">
+                            {t('agentLoop.findingsTrend', { trend: trend.join(' → ') })}
+                          </Badge>
+                        )
+                      })()}
                       <span>
-                        {selectedRun.roles.reviewer.agent}{selectedRun.roles.reviewer.model ? `:${selectedRun.roles.reviewer.model}` : ''}
-                        {' → '}
-                        {selectedRun.roles.implementer.agent}{selectedRun.roles.implementer.model ? `:${selectedRun.roles.implementer.model}` : ''}
-                        {selectedRun.securityMode !== 'off' ? ` → ${selectedRun.roles.security.agent}${selectedRun.roles.security.model ? `:${selectedRun.roles.security.model}` : ''}` : ''}
+                        {selectedRun.roles.reviewer.agent}:{formatModelDisplay(selectedRun.roles.reviewer.model, selectedRun.roles.reviewer.agent, state.agentModels)}
+                        {selectedRun.securityMode === 'parallel'
+                          ? ` + ${selectedRun.roles.security.agent}:${formatModelDisplay(selectedRun.roles.security.model, selectedRun.roles.security.agent, state.agentModels)} → ${selectedRun.roles.implementer.agent}:${formatModelDisplay(selectedRun.roles.implementer.model, selectedRun.roles.implementer.agent, state.agentModels)}`
+                          : ` → ${selectedRun.roles.implementer.agent}:${formatModelDisplay(selectedRun.roles.implementer.model, selectedRun.roles.implementer.agent, state.agentModels)}${selectedRun.securityMode !== 'off' ? ` → ${selectedRun.roles.security.agent}:${formatModelDisplay(selectedRun.roles.security.model, selectedRun.roles.security.agent, state.agentModels)}` : ''}`}
                       </span>
                     </div>
                   </div>
@@ -681,25 +919,13 @@ export function AgentLoop({
                 )}
               </section>
 
-              {/* 実行中 Agent のリアルタイムストリーム出力 */}
-              {liveLog && liveLog.runId === selectedRun.id && (
-                <section className="aloop__live" data-testid="agent-loop-live-log">
-                  <div className="aloop__live-head">
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                      <Spinner size={12} />
-                      <AgentIcon agent={liveLog.agent} size={13} />
-                      {t('agentLoop.liveRunning', {
-                        round: liveLog.round,
-                        role: t(`agentLoop.role.${liveLog.role}`),
-                        agent: liveLog.agent,
-                        model: liveLog.model || 'default'
-                      })}
-                    </span>
-                  </div>
-                  <pre ref={livePreRef} className="aloop__live-pre">
-                    {liveLog.tail || t('agentLoop.liveWaiting')}
-                  </pre>
-                </section>
+              {/* 実行中 Agent のリアルタイムストリーム出力（並列実行時は 2 画面同時表示） */}
+              {resolvedLiveLogs.length > 0 && (
+                <div className="aloop__live-grid" data-testid="agent-loop-live-log">
+                  {resolvedLiveLogs.map((log) => (
+                    <LiveLogPanel key={`${log.runId}-${log.round}-${log.role}`} log={log} agentModels={state.agentModels} />
+                  ))}
+                </div>
               )}
 
               {/* ラウンドごとの履歴（新しいラウンドを上に表示） */}
@@ -707,6 +933,7 @@ export function AgentLoop({
                 <RoundCard
                   key={round.round}
                   round={round}
+                  agentModels={state.agentModels}
                   onZoom={setLightbox}
                   onOpenLog={openStepLog}
                 />
@@ -761,12 +988,51 @@ export function AgentLoop({
   )
 }
 
+function LiveLogPanel({
+  log,
+  agentModels
+}: {
+  log: LoopLiveLog
+  agentModels?: Record<string, LoopModelOption[]>
+}) {
+  const t = useT()
+  const preRef = useRef<HTMLPreElement>(null)
+
+  useEffect(() => {
+    if (preRef.current) {
+      preRef.current.scrollTop = preRef.current.scrollHeight
+    }
+  }, [log.tail])
+
+  return (
+    <section className="aloop__live" data-testid={`agent-loop-live-${log.role}`}>
+      <div className="aloop__live-head">
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <Spinner size={12} />
+          <AgentIcon agent={log.agent} size={13} />
+          {t('agentLoop.liveRunning', {
+            round: log.round,
+            role: t(`agentLoop.role.${log.role}`),
+            agent: log.agent,
+            model: formatModelDisplay(log.model, log.agent, agentModels)
+          })}
+        </span>
+      </div>
+      <pre ref={preRef} className="aloop__live-pre">
+        {log.tail || t('agentLoop.liveWaiting')}
+      </pre>
+    </section>
+  )
+}
+
 function RoundCard({
   round,
+  agentModels,
   onZoom,
   onOpenLog
 }: {
   round: LoopRound
+  agentModels?: Record<string, LoopModelOption[]>
   onZoom: (src: string) => void
   onOpenLog: (title: string, relPath?: string) => void
 }) {
@@ -841,7 +1107,7 @@ function RoundCard({
             <div className="aloop__step-head">
               <span className="aloop__role-name">
                 <AgentIcon agent={round.review.agent} size={14} />
-                {t('agentLoop.role.reviewer')} ({round.review.agent}{round.review.model ? ` / ${round.review.model}` : ''})
+                {t('agentLoop.role.reviewer')} ({round.review.agent} / {formatModelDisplay(round.review.model, round.review.agent, agentModels)})
               </span>
               <div className="aloop__run-meta">
                 <Badge tone={round.review.verdict === 'ok' ? 'success' : 'warning'}>
@@ -866,7 +1132,14 @@ function RoundCard({
             <div className="aloop__step-head">
               <span className="aloop__role-name">
                 <AgentIcon agent={round.implement.agent} size={14} />
-                {t('agentLoop.role.implementer')} ({round.implement.agent}{round.implement.model ? ` / ${round.implement.model}` : ''})
+                {t('agentLoop.role.implementer')} ({round.implement.agent} / {formatModelDisplay(round.implement.model, round.implement.agent, agentModels)})
+                {round.implement.escalated && (
+                  <span title={round.implement.escalationReason}>
+                    <Badge tone="warning">
+                      {t('agentLoop.escalatedBadge')}
+                    </Badge>
+                  </span>
+                )}
               </span>
               <div className="aloop__run-meta">
                 <span>{(round.implement.durationMs / 1000).toFixed(1)}s</span>
@@ -903,7 +1176,7 @@ function RoundCard({
             <div className="aloop__step-head">
               <span className="aloop__role-name">
                 <AgentIcon agent={round.security.agent} size={14} />
-                {t('agentLoop.role.security')} ({round.security.agent}{round.security.model ? ` / ${round.security.model}` : ''})
+                {t('agentLoop.role.security')} ({round.security.agent} / {formatModelDisplay(round.security.model, round.security.agent, agentModels)})
               </span>
               <div className="aloop__run-meta">
                 <Badge tone={round.security.verdict === 'ok' ? 'success' : 'danger'}>
@@ -963,6 +1236,12 @@ function UnifiedDiffView({ diff }: { diff: string }) {
       })}
     </pre>
   )
+}
+
+function formatModelOptionLabel(opt: LoopModelOption): string {
+  if (opt.version && opt.version !== opt.id) return `${opt.label} (${opt.id} → ${opt.version})`
+  if (opt.label !== opt.id) return `${opt.label} (${opt.id})`
+  return opt.id
 }
 
 function fallbackAgentOptions(): Array<Pick<AgentOption, 'id' | 'label' | 'installed'>> {

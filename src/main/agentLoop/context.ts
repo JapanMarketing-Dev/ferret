@@ -6,15 +6,25 @@ import { promisify } from 'node:util'
 import {
   AGENT_LOOP_DIR,
   AGENT_LOOP_LIMITS,
+  type FerretFeedbackOverview,
   type LoopBenchmarkSite,
   type LoopCapturedShot,
   type LoopRoundContext
 } from '@shared/agentLoop'
 import type { BrowserErrorEntry } from '@shared/browserErrors'
-import { FEEDBACK_LIST_FILE, FEEDBACK_SKILL_NAME } from '@shared/feedbackSkill'
+import { AGENT_SKILL_AGENTS, agentConfigDir } from '@shared/agentSkill'
+import { devPlaybookBody, devPlaybookPaths } from '@shared/devPlaybook'
+import {
+  FEEDBACK_LIST_FILE,
+  FEEDBACK_SKILL_NAME,
+  extractPlanApprovals,
+  extractPlanFeedback
+} from '@shared/feedbackSkill'
 import { FEEDBACK_LOG_PATH, PLAYBOOK_PATH } from '@shared/feedbackLog'
 import { SCREENS_DIR, SCREENS_INDEX, SCREENS_LATEST, parseScreenIndex } from '@shared/screenCache'
+import type { Project } from '@shared/types'
 import { VALUE_USECASE_DIR, parseValueUseCase, summarizeValues } from '@shared/valueUseCase'
+import { VISUAL_REVIEW_DIR } from '@shared/visualReview'
 import { AUTOMATIC_GIT_CONFIG, trustedGit } from '../github/gitSync'
 import { assertContained, mkdirContained, readFileNoFollow, writeFileNoFollow } from '../sessions/containment'
 import { ensureGitExclude } from '../sessions/gitexclude'
@@ -30,6 +40,10 @@ export interface LoopContextCollectorDeps {
   getBrowserErrors?: (projectId: string | null) => BrowserErrorEntry[]
   /** オーケストラのフォルダ（あれば feedback/playbook.md も読む） */
   orchestraFolderOf?: (projectId: string | null) => string | null
+  /** グローバルの開発方針（dev-playbook/playbook.md）のフォルダ（任意） */
+  globalOrchestraFolder?: () => string | null
+  /** 登録されている他プロジェクトの一覧（feedback.md がまだ無いときのフォールバック収集用） */
+  getProjects?: () => readonly Project[]
 }
 
 /** root またはその親フォルダに .git があるか（git リポジトリ外で不要な git サブプロセスを起動しない） */
@@ -116,37 +130,217 @@ async function readValueUseCaseSummary(root: string): Promise<string> {
   }
 }
 
-/** 前回のフィードバック・プレイブック・グローバル指摘を読みまとめる */
-async function readPreviousFeedback(root: string, orchestraFolder: string | null): Promise<string> {
-  const sections: string[] = []
+/**
+ * 横断の `ferret-feedback/feedback.md`（最大数百 KB）から、
+ * すべての繰り返しテーマ・承認コメント・繰り返し指示・直近の他プロジェクト指摘・チーム指摘を
+ * バランス良く抽出して要約する（先頭だけ切って後ろのテーマを落とさない）。
+ */
+export function summarizeCrossProjectFeedback(
+  markdown: string,
+  maxChars = 5200
+): { summary: string; themesCount: number } {
+  const lines = markdown.split(/\r?\n/)
+  const recurring: string[] = []
+  const approvals: string[] = []
+  const instructions: string[] = []
+  const allFeedback: string[] = []
+  const team: string[] = []
 
-  // 1. オーケストラのプレイブック（繰り返し指摘の要約）
-  if (orchestraFolder) {
-    const playbook = await safeReadText(join(orchestraFolder, ...PLAYBOOK_PATH.split('/')), 32 * 1024)
-    if (playbook.trim()) sections.push(`### Orchestra Playbook\n${playbook.trim().slice(0, 1800)}`)
-    const log = await safeReadText(join(orchestraFolder, ...FEEDBACK_LOG_PATH.split('/')), 32 * 1024)
-    if (log.trim()) sections.push(`### Recent Feedback Log\n${log.trim().slice(-1200)}`)
+  type Section = 'none' | 'recurring' | 'approvals' | 'instructions' | 'all' | 'team'
+  let section: Section = 'none'
+  let subHeading = ''
+
+  for (const raw of lines) {
+    const line = raw.trimEnd()
+    if (line.startsWith('## ')) {
+      subHeading = ''
+      const h = line.toLowerCase()
+      if (h.includes('recurring themes')) section = 'recurring'
+      else if (h.includes('approved with a comment')) section = 'approvals'
+      else if (h.includes('keeps asking agents')) section = 'instructions'
+      else if (h.includes('all feedback')) section = 'all'
+      else if (h.includes("team's feedback") || h.includes('team feedback')) section = 'team'
+      else section = 'none'
+      continue
+    }
+    if (line.startsWith('### ')) {
+      subHeading = line.toLowerCase()
+      continue
+    }
+
+    // トップレベルの箇条書きのみ採用（インデントされた長文 e.g. 例文は省いてテーマ全体を収める）
+    if (section === 'recurring' && line.startsWith('- ')) {
+      recurring.push(line.slice(0, 220))
+    } else if (section === 'approvals' && line.startsWith('- ') && approvals.length < 8) {
+      approvals.push(line.slice(0, 220))
+    } else if (section === 'instructions' && line.startsWith('- ')) {
+      if ((subHeading.includes('recurring') || subHeading.includes('more than once')) && instructions.length < 10) {
+        instructions.push(line.slice(0, 200))
+      }
+    } else if (section === 'all' && line.startsWith('- ') && allFeedback.length < 15) {
+      allFeedback.push(line.slice(0, 220))
+    } else if (section === 'team' && line.startsWith('- ') && team.length < 10) {
+      team.push(line.slice(0, 220))
+    }
   }
 
-  // 2. プロジェクトの直近の録画レビュー（.ferret/reviews/<latest>/feedback.md）
+  const blocks: string[] = []
+  if (recurring.length) blocks.push(`#### Recurring themes across Ferret projects\n${recurring.join('\n')}`)
+  if (approvals.length) blocks.push(`#### Approved patterns (keep doing)\n${approvals.join('\n')}`)
+  if (instructions.length) blocks.push(`#### Repeated instructions to agents\n${instructions.join('\n')}`)
+  if (allFeedback.length) blocks.push(`#### Recent feedback across Ferret projects\n${allFeedback.join('\n')}`)
+  if (team.length) blocks.push(`#### Team feedback\n${team.join('\n')}`)
+
+  const summary = (blocks.length ? blocks.join('\n\n') : markdown.trim()).slice(0, maxChars)
+  return { summary, themesCount: recurring.length }
+}
+
+async function findCrossProjectFeedbackFile(
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = homedir()
+): Promise<{ path: string; text: string } | null> {
+  const seen = new Set<string>()
+  for (const agent of AGENT_SKILL_AGENTS) {
+    const path = join(agentConfigDir(agent, env, home, join), 'skills', FEEDBACK_SKILL_NAME, FEEDBACK_LIST_FILE)
+    if (seen.has(path)) continue
+    seen.add(path)
+    const text = await safeReadText(path, 512 * 1024)
+    if (text.trim()) return { path, text }
+  }
+  return null
+}
+
+/** UI のコンテキスト帯で「Ferret の他フィードバック」を表示するための概要を返す */
+export async function readFerretFeedbackOverview(
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = homedir()
+): Promise<FerretFeedbackOverview> {
+  const found = await findCrossProjectFeedbackFile(env, home)
+  if (!found) return { path: null, themesCount: 0, preview: '' }
+  const { summary, themesCount } = summarizeCrossProjectFeedback(found.text, 4000)
+  return { path: found.path, themesCount, preview: summary }
+}
+
+/** 現プロジェクトの visual-review / value-usecases JSON から人の指摘と承認コメントを読む */
+async function readCurrentProjectPlanFeedback(root: string, projectName: string): Promise<{ lines: string[]; count: number }> {
+  const lines: string[] = []
+  let count = 0
+  for (const [dir, source] of [[VISUAL_REVIEW_DIR, 'visual-review'], [VALUE_USECASE_DIR, 'value-usecases']] as const) {
+    const absDir = join(root, ...dir.split('/'))
+    try {
+      assertContained(root, absDir)
+      const names = (await readdir(absDir)).filter((n) => n.endsWith('.json')).sort().reverse().slice(0, 12)
+      for (const name of names) {
+        const file = join(absDir, name)
+        const text = await safeReadText(file, 256 * 1024)
+        if (!text) continue
+        const entries = extractPlanFeedback(text, projectName, source, file, root)
+        for (const e of entries) {
+          if (lines.length < 20) lines.push(`- [${source}] ${e.title}: ${e.text.slice(0, 220)}`)
+          count++
+        }
+        const approvals = extractPlanApprovals(text, projectName, source, file)
+        for (const a of approvals) {
+          if (lines.length < 24) lines.push(`- [${source}/approved] ${a.title}: ${a.text.slice(0, 200)}`)
+          count++
+        }
+      }
+    } catch { /* フォルダ無し（想定内） */ }
+  }
+  return { lines, count }
+}
+
+/** 前回のフィードバック・プレイブック・Ferret 全体の横断フィードバックを読みまとめる */
+async function readPreviousFeedback(input: {
+  root: string
+  projectName: string
+  orchestraFolder: string | null
+  globalOrchestraFolder: string | null
+  projects?: readonly Project[]
+}): Promise<{ snippet: string; sources: string[]; feedbackFilePath?: string }> {
+  const { root, projectName, orchestraFolder, globalOrchestraFolder, projects } = input
+  const sections: string[] = []
+  const sources: string[] = []
+
+  // 1. 現プロジェクトの visual-review / value-usecases の指摘・承認コメント
+  const planFb = await readCurrentProjectPlanFeedback(root, projectName)
+  if (planFb.lines.length > 0) {
+    sections.push(`### Current Project Ferret Feedback (Visual Review / Value Use Cases)\n${planFb.lines.join('\n')}`)
+    sources.push(`project plans (${planFb.count})`)
+  }
+
+  // 2. 現プロジェクトの直近の録画レビュー（.ferret/reviews/<latest>/feedback.md、最大 5 件）
   try {
     const reviewsDir = join(root, '.ferret', 'reviews')
     assertContained(root, reviewsDir)
-    const ids = (await readdir(reviewsDir)).filter((n) => !n.startsWith('.')).sort().reverse().slice(0, 2)
+    const ids = (await readdir(reviewsDir)).filter((n) => !n.startsWith('.')).sort().reverse().slice(0, 5)
+    let reviewCount = 0
     for (const id of ids) {
       const fb = await safeReadText(join(reviewsDir, id, 'feedback.md'), 24 * 1024)
-      if (fb.trim()) sections.push(`### Project Review (${id})\n${fb.trim().slice(0, 1200)}`)
+      if (fb.trim()) {
+        sections.push(`### Project Recorded Review (${id})\n${fb.trim().slice(0, 1000)}`)
+        reviewCount++
+      }
     }
+    if (reviewCount > 0) sources.push(`recorded reviews (${reviewCount})`)
   } catch { /* レビューなし（想定内） */ }
 
-  // 3. 横断の ferret-feedback skill の feedback.md（~/.claude/skills/ferret-feedback/feedback.md）
-  const globalFeedbackPath = join(homedir(), '.claude', 'skills', FEEDBACK_SKILL_NAME, FEEDBACK_LIST_FILE)
-  const globalFb = await safeReadText(globalFeedbackPath, 32 * 1024)
-  if (globalFb.trim()) {
-    sections.push(`### Cross-Project Human Feedback\n${globalFb.trim().slice(0, 1500)}`)
+  // 3. オーケストラのプレイブック（繰り返し指摘の要約）とフィードバックログ
+  if (orchestraFolder) {
+    const playbook = await safeReadText(join(orchestraFolder, ...PLAYBOOK_PATH.split('/')), 32 * 1024)
+    if (playbook.trim()) {
+      sections.push(`### Orchestra Playbook\n${playbook.trim().slice(0, 1800)}`)
+      sources.push('orchestra playbook')
+    }
+    const log = await safeReadText(join(orchestraFolder, ...FEEDBACK_LOG_PATH.split('/')), 32 * 1024)
+    if (log.trim()) {
+      sections.push(`### Recent Orchestra Feedback Log\n${log.trim().slice(-1200)}`)
+      sources.push('orchestra feedback log')
+    }
   }
 
-  return sections.join('\n\n').slice(0, 4500)
+  // 4. グローバル開発方針（dev-playbook/playbook.md）
+  if (globalOrchestraFolder) {
+    const paths = devPlaybookPaths(globalOrchestraFolder, join)
+    const rawDev = await safeReadText(paths.playbook, 32 * 1024)
+    const body = devPlaybookBody(rawDev)
+    if (body) {
+      sections.push(`### Global Dev Playbook\n${body.slice(0, 1400)}`)
+      sources.push('dev playbook')
+    }
+  }
+
+  // 5. 横断の ferret-feedback skill の feedback.md（全登録プロジェクト＋他 PC＋チームの指摘）
+  let feedbackFilePath: string | undefined
+  const crossFile = await findCrossProjectFeedbackFile()
+  if (crossFile) {
+    feedbackFilePath = crossFile.path
+    const { summary, themesCount } = summarizeCrossProjectFeedback(crossFile.text, 5200)
+    if (summary) {
+      sections.push(`### Cross-Project Ferret Feedback\n${summary}`)
+      sources.push(themesCount > 0 ? `ferret-feedback (${themesCount} themes)` : 'ferret-feedback')
+    }
+  } else if (projects && projects.length > 0) {
+    // feedback.md がまだ未生成の環境でも、登録済みの他プロジェクトの .ferret/ から直接拾う
+    const otherLines: string[] = []
+    for (const proj of projects.slice(0, 8)) {
+      if (!proj.folderPath || proj.folderPath === root) continue
+      const other = await readCurrentProjectPlanFeedback(proj.folderPath, proj.name)
+      for (const line of other.lines.slice(0, 3)) {
+        if (otherLines.length < 15) otherLines.push(`${line} (${proj.name})`)
+      }
+    }
+    if (otherLines.length > 0) {
+      sections.push(`### Other Registered Ferret Projects Feedback\n${otherLines.join('\n')}`)
+      sources.push(`other projects (${otherLines.length})`)
+    }
+  }
+
+  return {
+    snippet: sections.join('\n\n').slice(0, 8000),
+    sources,
+    ...(feedbackFilePath ? { feedbackFilePath } : {})
+  }
 }
 
 function safeFileSlug(text: string): string {
@@ -160,6 +354,7 @@ function safeFileSlug(text: string): string {
 export async function collectLoopRoundContext(input: {
   root: string
   projectId: string | null
+  projectName?: string
   runId: string
   round: number
   benchmarks: readonly LoopBenchmarkSite[]
@@ -169,7 +364,7 @@ export async function collectLoopRoundContext(input: {
   lessonsCount: number
   deps: LoopContextCollectorDeps
 }): Promise<LoopRoundContext> {
-  const { root, projectId, runId, round, benchmarks, autoCaptureBenchmarks, includeErrorLogs, includePreviousFeedback, lessonsCount, deps } = input
+  const { root, projectId, projectName, runId, round, benchmarks, autoCaptureBenchmarks, includeErrorLogs, includePreviousFeedback, lessonsCount, deps } = input
   const collectedAt = new Date().toISOString()
   const roundDirRel = `${AGENT_LOOP_DIR}/${runId}/round-${round}`
   const shotsDirRel = `${roundDirRel}/screens`
@@ -265,12 +460,21 @@ export async function collectLoopRoundContext(input: {
     }
   }
 
-  // 4. ブラウザのエラーログ・価値ユースケース・前回フィードバック・git 差分を並列取得
+  // 4. ブラウザのエラーログ・価値ユースケース・前回/他フィードバック・git 差分を並列取得
   const errors = includeErrorLogs && deps.getBrowserErrors ? deps.getBrowserErrors(projectId).slice(0, 40) : []
   const orchestraFolder = deps.orchestraFolderOf?.(projectId) ?? null
-  const [valueUseCaseSummary, previousFeedbackSnippet, git] = await Promise.all([
+  const globalOrchestraFolder = deps.globalOrchestraFolder?.() ?? null
+  const [valueUseCaseSummary, feedbackBundle, git] = await Promise.all([
     readValueUseCaseSummary(root),
-    includePreviousFeedback ? readPreviousFeedback(root, orchestraFolder) : Promise.resolve(''),
+    includePreviousFeedback
+      ? readPreviousFeedback({
+          root,
+          projectName: projectName || 'project',
+          orchestraFolder,
+          globalOrchestraFolder,
+          projects: deps.getProjects?.()
+        })
+      : Promise.resolve<{ snippet: string; sources: string[]; feedbackFilePath?: string }>({ snippet: '', sources: [] }),
     readGitSnapshot(root)
   ])
 
@@ -287,7 +491,9 @@ export async function collectLoopRoundContext(input: {
     benchmarkUrls: benchmarks.map((b) => ({ label: b.label, url: b.url })),
     errors,
     previousLessonsCount: lessonsCount,
-    previousFeedbackSnippet,
+    previousFeedbackSnippet: feedbackBundle.snippet,
+    ...(feedbackBundle.sources.length ? { feedbackSources: feedbackBundle.sources } : {}),
+    ...(feedbackBundle.feedbackFilePath ? { feedbackFilePath: feedbackBundle.feedbackFilePath } : {}),
     valueUseCaseSummary,
     ...(git.branch ? { gitBranch: git.branch } : {}),
     ...(git.diffStat ? { gitDiffStat: git.diffStat } : {})

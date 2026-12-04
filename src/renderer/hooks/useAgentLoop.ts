@@ -16,7 +16,8 @@ const EMPTY_STATE: AgentLoopState = {
   lessons: '',
   browserErrors: [],
   projectBenchmarks: [],
-  liveLog: null
+  liveLog: null,
+  liveLogs: []
 }
 
 /**
@@ -25,12 +26,13 @@ const EMPTY_STATE: AgentLoopState = {
 export function useAgentLoop(folderPath: string | null): {
   state: AgentLoopState
   liveLog: LoopLiveLog | null
+  liveLogs: LoopLiveLog[]
   running: boolean
   awaiting: number
   reload: () => void
 } {
   const [state, setState] = useState<AgentLoopState>(EMPTY_STATE)
-  const [liveLog, setLiveLog] = useState<LoopLiveLog | null>(null)
+  const [liveLogs, setLiveLogs] = useState<LoopLiveLog[]>([])
   const seq = useRef(0)
 
   const reload = useCallback(() => {
@@ -38,28 +40,32 @@ export function useAgentLoop(folderPath: string | null): {
     void window.ade.invoke('agentLoop:state').then((next) => {
       if (at !== seq.current) return
       setState(next)
-      setLiveLog(next.liveLog)
+      setLiveLogs(next.liveLogs ?? (next.liveLog ? [next.liveLog] : []))
     }).catch(() => undefined)
   }, [])
 
   useEffect(() => {
     setState(EMPTY_STATE)
-    setLiveLog(null)
+    setLiveLogs([])
     if (!folderPath) return
     reload()
   }, [folderPath, reload])
 
   useEffect(() => subscribeIpc('agentLoop:changed', (next) => {
     setState(next)
-    setLiveLog(next.liveLog)
+    setLiveLogs(next.liveLogs ?? (next.liveLog ? [next.liveLog] : []))
+  }, 'review'), [])
+
+  useEffect(() => subscribeIpc('agentLoop:logs', (logs) => {
+    setLiveLogs(logs)
   }, 'review'), [])
 
   useEffect(() => subscribeIpc('agentLoop:log', (log) => {
-    setLiveLog(log)
+    setLiveLogs((prev) => (prev.length > 1 ? prev : log ? [log] : []))
   }, 'review'), [])
 
   const running = state.runs.some((r) => isLoopRunning(r.status))
   const awaiting = state.runs.filter((r) => r.status === 'awaiting_approval').length
 
-  return { state, liveLog, running, awaiting, reload }
+  return { state, liveLog: liveLogs[0] ?? null, liveLogs, running, awaiting, reload }
 }
