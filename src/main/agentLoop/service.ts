@@ -69,6 +69,8 @@ export class AgentLoopService {
   private liveLog: LoopLiveLog | null = null
   private lastLogEmitAt = 0
   private logTimer: ReturnType<typeof setTimeout> | null = null
+  /** 同一プロジェクトの JSON 読み書きを直列化する（Windows の rename と open の EPERM/EBUSY 衝突を防ぐ） */
+  private readonly ioQueues = new Map<string, Promise<unknown>>()
 
   constructor(private readonly deps: AgentLoopServiceDeps) {
     this.runner = deps.runner ?? runHeadlessAgentStep
@@ -776,45 +778,83 @@ export class AgentLoopService {
   }
 
   private async readConfig(root: string): Promise<AgentLoopConfig> {
-    const file = join(root, ...AGENT_LOOP_CONFIG_FILE.split('/'))
-    try {
-      assertContained(root, file)
-      const text = await readFileNoFollow(file, 'utf8', { maxBytes: 128 * 1024 })
-      return sanitizeAgentLoopConfig(JSON.parse(text))
-    } catch {
-      return sanitizeAgentLoopConfig(DEFAULT_AGENT_LOOP_CONFIG)
+    return this.withIoLock(root, async () => {
+      const file = join(root, ...AGENT_LOOP_CONFIG_FILE.split('/'))
+      try {
+        assertContained(root, file)
+        const text = await readFileNoFollow(file, 'utf8', { maxBytes: 128 * 1024 })
+        return sanitizeAgentLoopConfig(JSON.parse(text))
+      } catch {
+        return sanitizeAgentLoopConfig(DEFAULT_AGENT_LOOP_CONFIG)
+      }
+    })
+  }
+
+  private withIoLock<T>(root: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.ioQueues.get(root) ?? Promise.resolve()
+    const next = prev.then(fn, fn)
+    const tail = next.catch(() => undefined)
+    this.ioQueues.set(root, tail)
+    void tail.then(() => { if (this.ioQueues.get(root) === tail) this.ioQueues.delete(root) })
+    return next
+  }
+
+  /** Windows の Defender / 一時的なロックによる rename の EPERM・EBUSY を短くリトライして吸収する */
+  private async writeTextSafe(file: string, text: string): Promise<void> {
+    let lastErr: unknown
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        await writeFileNoFollow(file, text)
+        return
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code
+        if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') throw err
+        lastErr = err
+        await new Promise((r) => setTimeout(r, 25 * (attempt + 1)))
+      }
     }
+    throw lastErr
   }
 
   private async writeConfig(root: string, config: AgentLoopConfig): Promise<void> {
-    const dir = join(root, ...AGENT_LOOP_DIR.split('/'))
-    const file = join(root, ...AGENT_LOOP_CONFIG_FILE.split('/'))
-    await ensureGitExclude(root).catch(() => undefined)
-    await mkdirContained(dir, { root })
-    assertContained(root, file)
-    await writeFileNoFollow(file, `${JSON.stringify(config, null, 2)}\n`)
+    return this.withIoLock(root, async () => {
+      const dir = join(root, ...AGENT_LOOP_DIR.split('/'))
+      const file = join(root, ...AGENT_LOOP_CONFIG_FILE.split('/'))
+      await ensureGitExclude(root).catch(() => undefined)
+      await mkdirContained(dir, { root })
+      assertContained(root, file)
+      await this.writeTextSafe(file, `${JSON.stringify(config, null, 2)}\n`)
+    })
   }
 
   private async readLessons(root: string): Promise<string> {
-    const file = join(root, ...AGENT_LOOP_LESSONS_FILE.split('/'))
-    try {
-      assertContained(root, file)
-      return await readFileNoFollow(file, 'utf8', { maxBytes: 64 * 1024 })
-    } catch {
-      return ''
-    }
+    return this.withIoLock(root, async () => {
+      const file = join(root, ...AGENT_LOOP_LESSONS_FILE.split('/'))
+      try {
+        assertContained(root, file)
+        return await readFileNoFollow(file, 'utf8', { maxBytes: 64 * 1024 })
+      } catch {
+        return ''
+      }
+    })
   }
 
   private async persistLessons(root: string, run: LoopRun): Promise<void> {
-    const existing = await this.readLessons(root)
-    const next = mergeLoopLessons(existing, run)
-    if (next === existing || !next.trim()) return
-    const dir = join(root, ...AGENT_LOOP_DIR.split('/'))
-    const file = join(root, ...AGENT_LOOP_LESSONS_FILE.split('/'))
-    await ensureGitExclude(root).catch(() => undefined)
-    await mkdirContained(dir, { root })
-    assertContained(root, file)
-    await writeFileNoFollow(file, next)
+    return this.withIoLock(root, async () => {
+      const file = join(root, ...AGENT_LOOP_LESSONS_FILE.split('/'))
+      let existing = ''
+      try {
+        assertContained(root, file)
+        existing = await readFileNoFollow(file, 'utf8', { maxBytes: 64 * 1024 })
+      } catch { /* 初回 */ }
+      const next = mergeLoopLessons(existing, run)
+      if (next === existing || !next.trim()) return
+      const dir = join(root, ...AGENT_LOOP_DIR.split('/'))
+      await ensureGitExclude(root).catch(() => undefined)
+      await mkdirContained(dir, { root })
+      assertContained(root, file)
+      await this.writeTextSafe(file, next)
+    })
   }
 
   private async writeStepLog(root: string, runId: string, round: number, role: LoopRole, stdout: string, stderr: string): Promise<string | null> {
@@ -825,7 +865,7 @@ export class AgentLoopService {
       await mkdirContained(dir, { root })
       assertContained(root, file)
       const content = [stdout, stderr ? `\n--- stderr ---\n${stderr}` : ''].filter(Boolean).join('\n')
-      await writeFileNoFollow(file, content.slice(0, 512 * 1024))
+      await this.writeTextSafe(file, content.slice(0, 512 * 1024))
       return rel
     } catch {
       return null
@@ -834,16 +874,22 @@ export class AgentLoopService {
 
   private async writeRun(root: string, run: LoopRun): Promise<void> {
     if (!isValidLoopRunId(run.id)) throw new Error('Invalid loop run id')
-    const dir = join(root, ...AGENT_LOOP_RUNS_DIR.split('/'))
-    const file = join(dir, `${run.id}.json`)
-    await ensureGitExclude(root).catch(() => undefined)
-    await mkdirContained(dir, { root })
-    assertContained(root, file)
-    await writeFileNoFollow(file, `${JSON.stringify(run, null, 2)}\n`)
+    return this.withIoLock(root, async () => {
+      const dir = join(root, ...AGENT_LOOP_RUNS_DIR.split('/'))
+      const file = join(dir, `${run.id}.json`)
+      await ensureGitExclude(root).catch(() => undefined)
+      await mkdirContained(dir, { root })
+      assertContained(root, file)
+      await this.writeTextSafe(file, `${JSON.stringify(run, null, 2)}\n`)
+    })
   }
 
   private async readRun(root: string, runId: string): Promise<LoopRun | null> {
     if (!isValidLoopRunId(runId)) return null
+    return this.withIoLock(root, async () => this.readRunUnlocked(root, runId))
+  }
+
+  private async readRunUnlocked(root: string, runId: string): Promise<LoopRun | null> {
     const file = join(root, ...AGENT_LOOP_RUNS_DIR.split('/'), `${runId}.json`)
     try {
       assertContained(root, file)
@@ -856,21 +902,23 @@ export class AgentLoopService {
   }
 
   private async listRuns(root: string): Promise<LoopRun[]> {
-    const dir = join(root, ...AGENT_LOOP_RUNS_DIR.split('/'))
-    try {
-      assertContained(root, dir)
-      const names = (await readdir(dir, { withFileTypes: true }))
-        .filter((d) => d.isFile() && d.name.endsWith('.json'))
-        .map((d) => d.name)
-        .sort()
-        .reverse()
-        .slice(0, AGENT_LOOP_LIMITS.maxRunsStored)
-      const runs = await Promise.all(names.map((name) => this.readRun(root, name.replace(/\.json$/, ''))))
-      return runs
-        .filter((r): r is LoopRun => r !== null)
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    } catch {
-      return []
-    }
+    return this.withIoLock(root, async () => {
+      const dir = join(root, ...AGENT_LOOP_RUNS_DIR.split('/'))
+      try {
+        assertContained(root, dir)
+        const names = (await readdir(dir, { withFileTypes: true }))
+          .filter((d) => d.isFile() && d.name.endsWith('.json'))
+          .map((d) => d.name)
+          .sort()
+          .reverse()
+          .slice(0, AGENT_LOOP_LIMITS.maxRunsStored)
+        const runs = await Promise.all(names.map((name) => this.readRunUnlocked(root, name.replace(/\.json$/, ''))))
+        return runs
+          .filter((r): r is LoopRun => r !== null)
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      } catch {
+        return []
+      }
+    })
   }
 }
