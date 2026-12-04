@@ -327,11 +327,7 @@ export class AgentLoopService {
             const sec = await this.runSecurityStep(root, run, latest, extraEnv, signal)
             if (signal.aborted) return
             if (sec.verdict === 'needs_changes' && run.executionMode === 'supervised') {
-              run.status = 'awaiting_approval'
-              run.pendingNext = 'implement'
-              run.updatedAt = this.now().toISOString()
-              await this.writeRun(root, run)
-              await this.publish()
+              await this.pauseForApproval(root, run, 'implement')
               return
             }
           }
@@ -350,11 +346,7 @@ export class AgentLoopService {
             return
           }
           if (run.executionMode === 'supervised') {
-            run.status = 'awaiting_approval'
-            run.pendingNext = 'implement'
-            run.updatedAt = this.now().toISOString()
-            await this.writeRun(root, run)
-            await this.publish()
+            await this.pauseForApproval(root, run, 'implement')
             return
           }
           await this.runImplementStep(root, run, latest, 'security', sec.findings, sec.summary, extraEnv, signal)
@@ -412,11 +404,7 @@ export class AgentLoopService {
           // レビュー OK → セキュリティチェックへ（on-approve または every-round）
           if (run.securityMode !== 'off') {
             if (run.executionMode === 'supervised') {
-              run.status = 'awaiting_approval'
-              run.pendingNext = 'security'
-              run.updatedAt = this.now().toISOString()
-              await this.writeRun(root, run)
-              await this.publish()
+              await this.pauseForApproval(root, run, 'security')
               return
             }
             const sec = await this.runSecurityStep(root, run, roundObj, extraEnv, signal)
@@ -452,11 +440,7 @@ export class AgentLoopService {
         }
 
         if (run.executionMode === 'supervised') {
-          run.status = 'awaiting_approval'
-          run.pendingNext = 'implement'
-          run.updatedAt = this.now().toISOString()
-          await this.writeRun(root, run)
-          await this.publish()
+          await this.pauseForApproval(root, run, 'implement')
           return
         }
 
@@ -718,7 +702,19 @@ export class AgentLoopService {
     return sec
   }
 
+  private async pauseForApproval(root: string, run: LoopRun, next: 'implement' | 'security' | 'review'): Promise<void> {
+    if (this.active?.runId === run.id) this.active = null
+    this.setLiveLog(null)
+    run.status = 'awaiting_approval'
+    run.pendingNext = next
+    run.updatedAt = this.now().toISOString()
+    await this.writeRun(root, run)
+    await this.publish()
+  }
+
   private async finishRun(root: string, run: LoopRun, status: 'approved' | 'max_rounds', summary: string): Promise<void> {
+    if (this.active?.runId === run.id) this.active = null
+    this.setLiveLog(null)
     run.status = status
     run.pendingNext = null
     run.finalSummary = summary
@@ -726,8 +722,6 @@ export class AgentLoopService {
     run.updatedAt = run.finishedAt
     await this.persistLessons(root, run)
     await this.writeRun(root, run)
-    if (this.active?.runId === run.id) this.active = null
-    this.setLiveLog(null)
     await this.publish()
   }
 
