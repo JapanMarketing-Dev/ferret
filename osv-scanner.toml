@@ -5,3 +5,98 @@
 id = "GHSA-fc5q-39xc-vjpf"
 ignoreUntil = 2026-12-18
 reason = "picomatch の ReDoS（すべての版が対象で、直した版がまだ無い）。vite・vitest・electron-builder などビルドとテストのときだけの依存で、配布するアプリには入らない（pnpm why picomatch --prod が空）。パターンは自分たちが書いたものだけを渡す"
+
+[[IgnoredVulns]]
+id = "GHSA-25mm-r35j-6hgm"
+ignoreUntil = 2026-12-18
+reason = "tar 7.5.24 の脆弱性（tar 8.x で修正されたが、electron-builder / node-gyp 12.4.0 が tar 7 の API に依存し tar 8 ではビルドが落ちる）。ビルド専用の依存で配布アプリには入らない（pnpm why tar --prod が空）"
+
+[[IgnoredVulns]]
+id = "GHSA-3wwj-8j6r-q339"
+ignoreUntil = 2026-12-18
+reason = "tar 7.5.24 のビルド専用依存（pnpm why tar --prod が空）。electron-builder / node-gyp が tar 8 対応するまで期限付きで除外"
+
+[[IgnoredVulns]]
+id = "GHSA-4pf9-5fpx-xmr6"
+ignoreUntil = 2026-12-18
+reason = "tar 7.5.24 のビルド専用依存（pnpm why tar --prod が空）。electron-builder / node-gyp が tar 8 対応するまで期限付きで除外"
+
+[[IgnoredVulns]]
+id = "GHSA-6wwr-g865-f46r"
+ignoreUntil = 2026-12-18
+reason = "tar 7.5.24 のビルド専用依存（pnpm why tar --prod が空）。electron-builder / node-gyp が tar 8 対応するまで期限付きで除外"
+
+[[IgnoredVulns]]
+id = "GHSA-72fp-85cc-g945"
+ignoreUntil = 2026-12-18
+reason = "tar 7.5.24 のビルド専用依存（pnpm why tar --prod が空）。electron-builder / node-gyp が tar 8 対応するまで期限付きで除外"
+
+[[IgnoredVulns]]
+id = "GHSA-7c32-79xj-j3jp"
+ignoreUntil = 2026-12-18
+reason = "tar 7.5.24 のビルド専用依存（pnpm why tar --prod が空）。electron-builder / node-gyp が tar 8 対応するまで期限付きで除外"
+
+[[IgnoredVulns]]
+id = "GHSA-98v3-7xjr-fg83"
+ignoreUntil = 2026-12-18
+reason = "tar 7.5.24 のビルド専用依存（pnpm why tar --prod が空）。electron-builder / node-gyp が tar 8 対応するまで期限付きで除外"
+
+[[IgnoredVulns]]
+id = "GHSA-9hmx-4f52-v64x"
+ignoreUntil = 2026-12-18
+reason = "tar 7.5.24 のビルド専用依存（pnpm why tar --prod が空）。electron-builder / node-gyp が tar 8 対応するまで期限付きで除外"
+
+[[IgnoredVulns]]
+id = "GHSA-ffhw-4r4q-5cwv"
+ignoreUntil = 2026-12-18
+reason = "tar 7.5.24 のビルド専用依存（pnpm why tar --prod が空）。electron-builder / node-gyp が tar 8 対応するまで期限付きで除外"
+
+[[IgnoredVulns]]
+id = "GHSA-gvrf-jx37-rjv5"
+ignoreUntil = 2026-12-18
+reason = "tar 7.5.24 のビルド専用依存（pnpm why tar --prod が空）。electron-builder / node-gyp が tar 8 対応するまで期限付きで除外"
+
+[[IgnoredVulns]]
+id = "GHSA-hqgx-p3r3-2cfg"
+ignoreUntil = 2026-12-18
+reason = "tar 7.5.24 のビルド専用依存（pnpm why tar --prod が空）。electron-builder / node-gyp が tar 8 対応するまで期限付きで除外"
+
+[[IgnoredVulns]]
+id = "GHSA-jmj2-9c5q-vw73"
+ignoreUntil = 2026-12-18
+reason = "tar 7.5.24 のビルド専用依存（pnpm why tar --prod が空）。electron-builder / node-gyp が tar 8 対応するまで期限付きで除外"
+
+[[IgnoredVulns]]
+id = "GHSA-mhqm-9wj8-w7r4"
+ignoreUntil = 2026-12-18
+reason = "tar 7.5.24 のビルド専用依存（pnpm why tar --prod が空）。electron-builder / node-gyp が tar 8 対応するまで期限付きで除外"
+
+[[IgnoredVulns]]
+id = "GHSA-mpg7-vg3p-wc3m"
+ignoreUntil = 2026-12-18
+reason = "tar 7.5.24 のビルド専用依存（pnpm why tar --prod が空）。electron-builder / node-gyp が tar 8 対応するまで期限付きで除外"
+
+[[IgnoredVulns]]
+id = "GHSA-ph3c-p786-j4rp"
+ignoreUntil = 2026-12-18
+reason = "tar 7.5.24 のビルド専用依存（pnpm why tar --prod が空）。electron-builder / node-gyp が tar 8 対応するまで期限付きで除外"
+
+[[IgnoredVulns]]
+id = "GHSA-qv2w-fc3h-pm27"
+ignoreUntil = 2026-12-18
+reason = "tar 7.5.24 のビルド専用依存（pnpm why tar --prod が空）。electron-builder / node-gyp が tar 8 対応するまで期限付きで除外"
+
+[[IgnoredVulns]]
+id = "GHSA-rgjp-p5j7-w36x"
+ignoreUntil = 2026-12-18
+reason = "tar 7.5.24 のビルド専用依存（pnpm why tar --prod が空）。electron-builder / node-gyp が tar 8 対応するまで期限付きで除外"
+
+[[IgnoredVulns]]
+id = "GHSA-wpwg-r92p-fjjh"
+ignoreUntil = 2026-12-18
+reason = "tar 7.5.24 のビルド専用依存（pnpm why tar --prod が空）。electron-builder / node-gyp が tar 8 対応するまで期限付きで除外"
+
+[[IgnoredVulns]]
+id = "GHSA-xm6h-2993-3ch9"
+ignoreUntil = 2026-12-18
+reason = "tar 7.5.24 のビルド専用依存（pnpm why tar --prod が空）。electron-builder / node-gyp が tar 8 対応するまで期限付きで除外"
