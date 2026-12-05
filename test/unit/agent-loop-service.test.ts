@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 const execFileAsync = promisify(execFile)
 import {
   AGENT_LOOP_LESSONS_FILE,
+  detectNetworkError,
   detectQuotaExhausted,
   isLoopRunning,
   selectPrioritizedFindingsBatch,
@@ -1606,5 +1607,183 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
     const r1Md = await readFile(join(root, ...run.rounds[0]!.readmeFile!.split('/')), 'utf8')
     expect(r1Md).toContain('決定論的プレゲート')
     expect(r1Md).toContain('レビューをスキップして即修正へ直行')
+  })
+
+  it('Ferret 強制終了（ディスク上が実行中のまま）や shutdown() 後に自動再開せず、手動 resumeRun で完了済みレビューを捨てずに精査ステップから再開できる', async () => {
+    const { root, project } = await makeWorkspace()
+    let releaseTriage!: () => void
+    const triageHold = new Promise<void>((resolve) => { releaseTriage = resolve })
+    let triageStarted!: () => void
+    const triageStartedPromise = new Promise<void>((resolve) => { triageStarted = resolve })
+
+    const service1 = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => undefined,
+      emitLog: () => undefined,
+      runner: async (input) => {
+        if (input.role === 'reviewer') {
+          return {
+            output: '<ferret_verdict>{"verdict":"needs_changes","valueProofScore":65,"summary":"Button misalignment","findings":[{"id":"F1","severity":"high","category":"ui","title":"Align CTA","detail":"Shift right"}]}</ferret_verdict>',
+            stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+          }
+        }
+        triageStarted()
+        await triageHold
+        return { output: '', stderr: '', exitCode: 1, durationMs: 10, aborted: true, timedOut: false }
+      }
+    })
+
+    await service1.start({ goal: 'Crash resume test', securityMode: 'off', useMainAgentTriage: true, gitCheckpointMode: 'off' })
+    await triageStartedPromise
+
+    // 1. Ferret 終了（shutdown）で同期的に stopped 保存されること
+    service1.shutdown()
+    releaseTriage()
+
+    // さらに kill -9 相当（ディスク上が status: 'triaging' のまま残ったケース）も検証するため一度上書きせず、まず shutdown 保存を確認
+    const afterShutdownState = await new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => undefined,
+      emitLog: () => undefined
+    }).getState()
+    const runId = afterShutdownState.runs[0]!.id
+    expect(afterShutdownState.activeRunId).toBeNull() // 自動再開していない
+    expect(afterShutdownState.runs[0]!.status).toBe('stopped')
+    expect(afterShutdownState.runs[0]!.error).toContain('Ferret closed')
+
+    // 2. さらに強制終了でディスク上の status が 'triaging' のまま残った状態でも resumeRun が失敗せず精査から再開できること
+    const runJsonPath = join(root, '.ferret', 'agent-loop', 'runs', `${runId}.json`)
+    const rawRun = JSON.parse(await readFile(runJsonPath, 'utf8'))
+    rawRun.status = 'triaging'
+    await writeFile(runJsonPath, JSON.stringify(rawRun, null, 2), 'utf8')
+
+    let resumedReviewCalls = 0
+    let resumedTriageCalls = 0
+    let resumedImplCalls = 0
+    const service2 = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => undefined,
+      emitLog: () => undefined,
+      runner: async (input) => {
+        if (input.role === 'reviewer') {
+          resumedReviewCalls += 1
+          return {
+            output: '<ferret_verdict>{"verdict":"ok","valueProofScore":98,"summary":"Fixed cleanly","findings":[]}</ferret_verdict>',
+            stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+          }
+        }
+        if (input.role === 'main') {
+          resumedTriageCalls += 1
+          if (resumedTriageCalls === 1) {
+            return {
+              output: '<ferret_triage>{"verdict":"needs_changes","allHumanValuesSatisfied":false,"summary":"Fix CTA","acceptedFindings":[{"id":"F1","severity":"high","category":"ui","title":"Align CTA","detail":"Shift right"}],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>',
+              stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+            }
+          }
+          return {
+            output: '<ferret_triage>{"verdict":"ok","allHumanValuesSatisfied":true,"summary":"All verified","acceptedFindings":[],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>',
+            stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+          }
+        }
+        resumedImplCalls += 1
+        return {
+          output: '<ferret_fix>{"summary":"Aligned CTA","filesChanged":["src/Cta.tsx"]}</ferret_fix>',
+          stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+        }
+      }
+    })
+
+    await service2.resumeRun(runId)
+    const done = await waitForStatus(service2, (s) => s.runs[0]?.status === 'approved')
+    // Round 1 のレビューをやり直さず、Round 1 Triage → Round 1 Impl → Round 2 Review → Round 2 Triage で完走していること
+    expect(done.runs[0]!.rounds).toHaveLength(2)
+    expect(resumedTriageCalls).toBe(2)
+    expect(resumedImplCalls).toBe(1)
+    expect(resumedReviewCalls).toBe(1)
+  })
+
+  it('ネットワーク切断時はオフラインのまま次ラウンドを空回しせず途中状態を保って stopped で止まり、手動 resumeRun で途中ステップから再開できる', async () => {
+    expect(detectNetworkError('Error: getaddrinfo ENOTFOUND api.anthropic.com')).toContain('ENOTFOUND')
+    expect(detectNetworkError('TypeError: fetch failed (ERR_INTERNET_DISCONNECTED)')).toContain('fetch failed')
+    expect(detectNetworkError('connect ECONNREFUSED 127.0.0.1:8797')).toBeNull() // localhost アプリのエラーは誤検知しない
+
+    const { root, project } = await makeWorkspace()
+    let offline = true
+    let reviewCalls = 0
+    let triageCalls = 0
+    let implCalls = 0
+
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => undefined,
+      emitLog: () => undefined,
+      stepRetryCount: 1,
+      retryDelayMs: 5,
+      runner: async (input) => {
+        if (input.role === 'reviewer') {
+          reviewCalls += 1
+          if (reviewCalls === 1) {
+            return {
+              output: '<ferret_verdict>{"verdict":"needs_changes","valueProofScore":60,"summary":"Needs fix","findings":[{"id":"F1","severity":"high","category":"bug","title":"Fix bug","detail":"d"}]}</ferret_verdict>',
+              stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+            }
+          }
+          return {
+            output: '<ferret_verdict>{"verdict":"ok","valueProofScore":97,"summary":"All green","findings":[]}</ferret_verdict>',
+            stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+          }
+        }
+        if (input.role === 'main') {
+          triageCalls += 1
+          if (offline) {
+            return {
+              output: '',
+              stderr: 'Error: getaddrinfo ENOTFOUND generativelanguage.googleapis.com',
+              exitCode: 1,
+              durationMs: 10,
+              aborted: false,
+              timedOut: false,
+              networkError: 'Error: getaddrinfo ENOTFOUND generativelanguage.googleapis.com'
+            }
+          }
+          if (reviewCalls === 1) {
+            return {
+              output: '<ferret_triage>{"verdict":"needs_changes","allHumanValuesSatisfied":false,"summary":"Fix F1","acceptedFindings":[{"id":"F1","severity":"high","category":"bug","title":"Fix bug","detail":"d"}],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>',
+              stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+            }
+          }
+          return {
+            output: '<ferret_triage>{"verdict":"ok","allHumanValuesSatisfied":true,"summary":"Done","acceptedFindings":[],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>',
+            stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+          }
+        }
+        implCalls += 1
+        return {
+          output: '<ferret_fix>{"summary":"Fixed F1","filesChanged":["src/app.ts"]}</ferret_fix>',
+          stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+        }
+      }
+    })
+
+    await service.start({ goal: 'Network drop resume test', securityMode: 'off', useMainAgentTriage: true, gitCheckpointMode: 'off' })
+    const paused = await waitForStatus(service, (s) => s.runs[0]?.status === 'stopped')
+    const run = paused.runs[0]!
+    expect(run.rounds).toHaveLength(1) // オフライン中に Round 2 へ空回ししていない
+    expect(run.rounds[0]!.review).toBeDefined() // 完了済みの Round 1 Review が保持されている
+    expect(run.rounds[0]!.triage).toBeUndefined()
+    expect(run.error).toContain('Network interrupted')
+
+    // ネット復旧後に手動再開すると、完了済み Round 1 Review を使い回して精査から続行し完走する
+    offline = false
+    await service.resumeRun(run.id)
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
+    expect(done.runs[0]!.rounds).toHaveLength(2)
+    expect(reviewCalls).toBe(2) // Round 1 Review を再実行していない（Round 1 と Round 2 の計2回だけ）
+    expect(implCalls).toBe(1)
+    expect(triageCalls).toBeGreaterThanOrEqual(3)
   })
 })

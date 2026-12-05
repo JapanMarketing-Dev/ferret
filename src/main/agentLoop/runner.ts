@@ -8,6 +8,7 @@ import {
   AGENT_LOOP_LIMITS,
   applyGoalCommand,
   buildHeadlessAgentArgv,
+  detectNetworkError,
   detectQuotaExhausted,
   parseStreamJsonLine,
   type LoopExecutionEngine,
@@ -76,6 +77,8 @@ export interface AgentStepExecutionResult {
   quotaExhausted?: boolean
   /** クォータ枯渇メッセージ（リセット予定時刻等を含む） */
   quotaMessage?: string
+  /** ネットワーク切断・通信不能エラーメッセージ（任意） */
+  networkError?: string
 }
 
 export type AgentStepRunner = (input: AgentStepExecutionInput) => Promise<AgentStepExecutionResult>
@@ -306,6 +309,9 @@ export const runHeadlessAgentStep: AgentStepRunner = async (input) => {
     if (!quotaMessage && !aborted) {
       quotaMessage = detectQuotaExhausted(stderr) || detectQuotaExhausted(finalOutput)
     }
+    const networkError = !quotaMessage && !aborted && exitCode !== 0
+      ? (detectNetworkError(stderr) || detectNetworkError(finalOutput) || undefined)
+      : undefined
 
     return {
       output: finalOutput,
@@ -314,7 +320,8 @@ export const runHeadlessAgentStep: AgentStepRunner = async (input) => {
       durationMs: Date.now() - started,
       aborted,
       timedOut,
-      ...(quotaMessage ? { quotaExhausted: true, quotaMessage } : {})
+      ...(quotaMessage ? { quotaExhausted: true, quotaMessage } : {}),
+      ...(networkError ? { networkError } : {})
     }
   } finally {
     if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => undefined)

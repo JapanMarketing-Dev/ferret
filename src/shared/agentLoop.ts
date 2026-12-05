@@ -443,8 +443,8 @@ export interface LoopRun {
   benchmarks: LoopBenchmarkSite[]
   steeringNotes: LoopSteeringNote[]
   rounds: LoopRound[]
-  /** supervised で止まっているとき、次に進める段階 */
-  pendingNext?: 'implement' | 'security' | 'review' | null
+  /** supervised / 中断再開時に次に進める段階 */
+  pendingNext?: 'triage' | 'implement' | 'security' | 'review' | null
   finalSummary?: string
   error?: string
 }
@@ -1086,6 +1086,36 @@ export function detectQuotaExhausted(text: string): string | null {
       if (/resets\s+in\b/i.test(next)) break
     }
     return collected.join(' ').replace(/\s+/g, ' ').trim().slice(0, 260)
+  }
+  return null
+}
+
+const NETWORK_ERROR_PATTERNS: readonly RegExp[] = [
+  /\b(?:ENOTFOUND|EAI_AGAIN|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|ERR_INTERNET_DISCONNECTED|ERR_NETWORK)\b/i,
+  /\bsocket\s+hang\s+up\b/i,
+  /\bconnection\s+reset\s+by\s+peer\b/i,
+  /\bnetwork\s+is\s+unreachable\b/i,
+  /\bgetaddrinfo\b/i,
+  /\bfetch\s+failed\b/i,
+  /\bunable\s+to\s+connect\s+to\s+(?!https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]))/i,
+  /\b(?:network|connection)\s+(?:error|timeout|lost|dropped|offline)\b/i
+]
+
+/**
+ * Agent CLI 出力からインターネット切断・通信不能エラーを検出する。
+ * localhost / 127.0.0.1 への接続失敗（テスト対象アプリ由来）は誤検知しないよう除外する。
+ */
+export function detectNetworkError(text: string): string | null {
+  if (!text) return null
+  const sample = text.length > 16_000 ? text.slice(-16_000) : text
+  const lines = sample.replace(/\r\n?/g, '\n').split('\n')
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!.trim()
+    if (!line) continue
+    if (/(?:localhost|127\.0\.0\.1|\[::1\])/i.test(line)) continue
+    if (NETWORK_ERROR_PATTERNS.some((re) => re.test(line))) {
+      return line.replace(/\s+/g, ' ').slice(0, 260)
+    }
   }
   return null
 }

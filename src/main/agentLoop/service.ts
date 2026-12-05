@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process'
+import { lstatSync, readFileSync, writeFileSync } from 'node:fs'
 import { lstat, readdir, unlink } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import {
@@ -20,6 +21,7 @@ import {
   buildReviewerPrompt,
   buildSecurityPrompt,
   createLoopRunId,
+  detectNetworkError,
   detectQuotaExhausted,
   detectReviewStagnation,
   enrichFindingsWithRoundScreenshots,
@@ -72,6 +74,7 @@ import {
   collectSavedRoundScreenshots,
   createGitCheckpointCommit,
   detectDefaultVerifyCommand,
+  ensureExistingGitBranch,
   listUntrackedFiles,
   prepareGitCheckpointBranch,
   probeLocalHealth,
@@ -142,6 +145,24 @@ class QuotaExhaustedError extends Error {
   }
 }
 
+/** インターネット切断・通信エラーを検出したときに途中成果を保持して再開可能な状態で停止させる専用エラー */
+class NetworkInterruptedError extends Error {
+  readonly role: LoopRole
+  readonly agent: string
+  readonly model: string
+  readonly networkDetail: string
+
+  constructor(role: LoopRole, agent: string, model: string, networkDetail: string) {
+    const label = model ? `${agent} / ${model}` : agent
+    super(`Network interrupted during ${role} (${label}): ${networkDetail} — Reconnect and click Resume to continue from this step.`)
+    this.name = 'NetworkInterruptedError'
+    this.role = role
+    this.agent = agent
+    this.model = model
+    this.networkDetail = networkDetail
+  }
+}
+
 /**
  * 自律マルチエージェント・ループのオーケストレーター本体（main プロセス）。
  *
@@ -156,6 +177,7 @@ export class AgentLoopService {
   private readonly fetchModels: (refresh?: boolean) => Promise<Record<string, LoopModelOption[]>>
   private readonly fetchFeedbackOverview: () => Promise<FerretFeedbackOverview>
   private active: ActiveExecution | null = null
+  private shuttingDown = false
   private wakeLockRelease: (() => void) | null = null
   private managedDevServer: ChildProcess | null = null
   private liveLogsMap = new Map<LoopRole, LoopLiveLog>()
@@ -417,11 +439,12 @@ export class AgentLoopService {
     if (this.active) throw new Error('An Agent Loop is already running.')
     const run = await this.readRun(root, runId)
     if (!run) throw new Error(`Run not found: ${runId}`)
-    if (isLoopRunning(run.status)) throw new Error('This run is already running.')
+    // アプリ終了・クラッシュ等でディスク上の status が実行中のまま残っていても、this.active が空なので安全に再開できる
     if (run.status === 'awaiting_approval') {
       return this.continueRun(runId, opts?.note)
     }
 
+    const previousStatus = run.status
     const note = opts?.note?.trim()
     if (note) {
       run.steeringNotes.push({
@@ -429,6 +452,11 @@ export class AgentLoopService {
         round: run.currentRound,
         text: note.slice(0, AGENT_LOOP_LIMITS.maxSteeringChars)
       })
+    }
+
+    // 元の作業ブランチが存在する場合は再開前に安全に戻す
+    if (run.workingBranch && (run.gitCheckpointMode ?? 'branch') === 'branch') {
+      await ensureExistingGitBranch(root, run.workingBranch).catch(() => undefined)
     }
 
     const latest = run.rounds[run.rounds.length - 1]
@@ -439,8 +467,13 @@ export class AgentLoopService {
       if (latest.implement || latest.finishedAt) {
         run.currentRound = latest.round + 1
         run.pendingNext = null
+      } else if (latest.review && useTriage && !latest.triage) {
+        // Chrome レビュー完了後に Main Agent 精査の途中で中断された場合は、完了済みのレビュー結果を捨てずに精査から再開する
+        run.currentRound = latest.round
+        run.pendingNext = 'triage'
+        resumePending = true
       } else if (latest.review && triageDone) {
-        // 前回が実装途中で止まった場合、作業ツリーに実変更が残っていれば途中成果として記録して次ラウンドの再検証へ進める
+        // 前回が実装途中で止まった場合、作業ツリーに実変更が残っていれば途中成果として記録・チェックポイント保存して次ラウンドの再検証へ進める
         const git = await readGitSnapshot(root)
         const hasNewEdits = Boolean((git.changedFiles?.length ?? 0) > 0 && git.diffStat !== latest.context.gitDiffStat)
         if (hasNewEdits) {
@@ -451,15 +484,26 @@ export class AgentLoopService {
             title: f.title,
             ...(f.file ? { file: f.file } : {})
           }))
+          const summary = `Recovered partial implementation progress from workspace (${git.changedFiles?.length ?? 0} files modified) before resuming in next round.`
+          const diffFile = git.diffSnippet
+            ? await this.writeStepDiff(root, run.id, latest.round, git.diffSnippet)
+            : null
+          const gitMode = run.gitCheckpointMode ?? 'branch'
+          const checkpoint: { sha?: string; message?: string } = gitMode !== 'off'
+            ? await createGitCheckpointCommit(root, latest.round, summary, run.baselineUntrackedFiles ?? []).catch(() => ({}))
+            : {}
           latest.implement = {
             agent: run.roles.implementer.agent,
             model: run.roles.implementer.model,
-            summary: `Recovered partial implementation progress from workspace (${git.changedFiles?.length ?? 0} files modified) before resuming in next round.`,
+            summary,
             filesChanged: git.changedFiles ?? [],
             ...(git.changedFiles?.length ? { gitChangedFiles: git.changedFiles } : {}),
             ...(delegated.length ? { delegatedFindings: delegated } : {}),
             ...(git.diffStat ? { gitDiffStat: git.diffStat } : {}),
-            ...(git.diffSnippet ? { gitDiffSnippet: git.diffSnippet } : {}),
+            ...(git.diffSnippet ? { gitDiffSnippet: git.diffSnippet.slice(0, AGENT_LOOP_LIMITS.maxInlineDiffChars) } : {}),
+            ...(diffFile ? { diffFile } : {}),
+            ...(checkpoint.sha ? { commitSha: checkpoint.sha } : {}),
+            ...(checkpoint.message ? { commitMessage: checkpoint.message } : {}),
             promptFile: `${roundRel}/implementer-prompt.md`,
             resultFile: `${roundRel}/implementer-result.json`,
             startedAt: latest.triage?.finishedAt ?? latest.review.finishedAt,
@@ -468,7 +512,10 @@ export class AgentLoopService {
             exitCode: null,
             timedOut: true
           }
+          const implReportFile = await this.persistImplementReport(root, run.id, latest.round, latest.implement)
+          if (implReportFile) latest.implement.reportFile = implReportFile
           latest.finishedAt = this.now().toISOString()
+          await this.persistRoundReadme(root, run, latest).catch(() => undefined)
           run.currentRound = latest.round + 1
           run.pendingNext = null
         } else {
@@ -476,6 +523,11 @@ export class AgentLoopService {
           run.pendingNext = 'implement'
           resumePending = true
         }
+      } else if (!latest.review && !latest.triage && !latest.implement && !latest.security) {
+        // 情報収集・レビュー完了前に中断された空ラウンドはゴミを残さず同じラウンド番号からやり直す
+        run.rounds.pop()
+        run.currentRound = latest.round
+        run.pendingNext = null
       } else {
         latest.finishedAt = this.now().toISOString()
         run.currentRound = latest.round + 1
@@ -486,14 +538,19 @@ export class AgentLoopService {
     const extra = typeof opts?.extraRounds === 'number' && Number.isFinite(opts.extraRounds)
       ? Math.max(0, Math.min(20, Math.round(opts.extraRounds)))
       : 5
-    if (run.currentRound > run.maxRounds || run.status === 'max_rounds' || (extra > 0 && run.currentRound >= run.maxRounds)) {
+    if (run.currentRound > run.maxRounds || previousStatus === 'max_rounds' || (extra > 0 && run.currentRound >= run.maxRounds)) {
       const targetMax = Math.max(run.currentRound, run.maxRounds + Math.max(1, extra))
       run.maxRounds = Math.min(AGENT_LOOP_LIMITS.maxRounds, targetMax)
     }
 
     const config = await this.readConfig(root)
-    // クォータ枯渇で止まったあとモデル等を差し替えて再開できるよう最新の設定を取り込む
-    if (run.status === 'quota_exhausted') {
+    // 中断・エラー・クォータ枯渇から再開するときは、停止中に変更したモデルや設定をそのまま反映する
+    if (
+      previousStatus === 'quota_exhausted'
+      || previousStatus === 'stopped'
+      || previousStatus === 'error'
+      || isLoopRunning(previousStatus)
+    ) {
       run.roles = config.roles
       run.fallbackImplementer = config.fallbackImplementer
       run.maxFindingsPerRound = config.maxFindingsPerRound
@@ -627,10 +684,13 @@ export class AgentLoopService {
     return this.publish()
   }
 
-  /** アプリ終了時に動いている Agent プロセス・管理 dev サーバー・Wake Lock を確実に止める */
+  /** アプリ終了時に動いている Agent プロセス・管理 dev サーバー・Wake Lock を確実に止め、ランを同期的に stopped として保存する */
   shutdown(): void {
+    this.shuttingDown = true
     if (this.active) {
-      this.active.controller.abort()
+      const { root, runId, controller } = this.active
+      this.markRunInterruptedSync(root, runId)
+      controller.abort()
       this.active = null
     }
     this.releaseLoopWakeLock()
@@ -639,6 +699,26 @@ export class AgentLoopService {
     this.logTimer = null
     this.stepControls.clear()
     this.liveLogsMap.clear()
+  }
+
+  /** Ferret 終了時に非同期 I/O を待てない状況でもラン JSON を安全に stopped で残す（自動再開はせず手動再開可能にする） */
+  private markRunInterruptedSync(root: string, runId: string): void {
+    if (!isValidLoopRunId(runId)) return
+    const file = join(root, ...AGENT_LOOP_RUNS_DIR.split('/'), `${runId}.json`)
+    try {
+      assertContained(root, file)
+      const st = lstatSync(file)
+      if (!st.isFile() || st.isSymbolicLink() || st.size > AGENT_LOOP_LIMITS.maxRunBytes) return
+      const run = JSON.parse(readFileSync(file, 'utf8')) as LoopRun
+      if (!run || !isLoopRunning(run.status)) return
+      const now = this.now().toISOString()
+      run.status = 'stopped'
+      run.wakeLockActive = false
+      run.error = 'Interrupted (Ferret closed) — click Resume to continue from where it stopped.'
+      run.finishedAt = now
+      run.updatedAt = now
+      writeFileSync(file, `${JSON.stringify(run, null, 2)}\n`, 'utf8')
+    } catch { /* 終了時のベストエフォート保存 */ }
   }
 
   async deleteRun(runId: string): Promise<AgentLoopState> {
@@ -839,12 +919,58 @@ export class AgentLoopService {
         }
       }
 
-      // 再開（supervised からの続行）の場合、pendingNext に従って今のラウンドの残りから動かす
+      // 再開（supervised からの続行、または中断ステップからの手動再開）の場合、pendingNext に従って今のラウンドの残りから動かす
       if (resuming && run.pendingNext) {
         const nextAction = run.pendingNext
         run.pendingNext = null
         const latest = run.rounds[run.rounds.length - 1]
-        if (nextAction === 'implement' && latest) {
+        if (nextAction === 'triage' && latest && latest.review) {
+          const lessonsText = await this.readLessons(root)
+          await this.runStepWithRetry(
+            () => this.runMainTriageStep(root, run, latest, latest.review!, lessonsText, extraEnv, signal, {
+              useChrome,
+              useGoalCommand,
+              executionEngine
+            }),
+            signal
+          )
+          if (signal.aborted) return
+          const decision = effectiveReviewDecision(latest)
+          if (decision.verdict === 'ok') {
+            if (run.securityMode === 'on-approve') {
+              if (run.executionMode === 'supervised') {
+                await this.pauseForApproval(root, run, 'security')
+                return
+              }
+              const sec = await this.runStepWithRetry(
+                () => this.runSecurityStep(root, run, latest, extraEnv, signal, { useGoalCommand, executionEngine }),
+                signal
+              )
+              if (signal.aborted) return
+              if (sec.verdict === 'ok') {
+                latest.finishedAt = this.now().toISOString()
+                await this.finishRun(root, run, 'approved', decision.summary)
+                return
+              }
+              await this.runImplementStep(root, run, latest, 'security', sec.findings, sec.summary, extraEnv, signal, { useGoalCommand, executionEngine })
+              if (signal.aborted) return
+            } else {
+              latest.finishedAt = this.now().toISOString()
+              await this.finishRun(root, run, 'approved', decision.summary)
+              return
+            }
+          } else {
+            if (run.executionMode === 'supervised') {
+              await this.pauseForApproval(root, run, 'implement')
+              return
+            }
+            await this.runImplementStep(root, run, latest, 'review', decision.findings, decision.summary, extraEnv, signal, { useGoalCommand, executionEngine })
+            if (signal.aborted) return
+          }
+          latest.finishedAt = this.now().toISOString()
+          await this.persistMorningSummary(root, run)
+          run.currentRound += 1
+        } else if (nextAction === 'implement' && latest) {
           const { source, findings, summary } = combineRoundIssues(latest)
           await this.runImplementStep(root, run, latest, source, findings, summary, extraEnv, signal, { useGoalCommand, executionEngine })
           if (signal.aborted) return
@@ -1177,6 +1303,14 @@ export class AgentLoopService {
             await this.finishRun(root, run, 'quota_exhausted', roundErr.message)
             return
           }
+          // ネットワーク切断時はオフラインのまま次ラウンドを空回しせず、現在のステップを保持したまま stopped で止める（手動再開で途中から続行可）
+          if (roundErr instanceof NetworkInterruptedError) {
+            roundObj.error = roundErr.message
+            run.error = roundErr.message
+            await this.persistRoundReadme(root, run, roundObj).catch(() => undefined)
+            await this.finishRun(root, run, 'stopped', roundErr.message)
+            return
+          }
           const msg = roundErr instanceof Error ? roundErr.message : String(roundErr)
           roundObj.error = msg
           roundObj.finishedAt = this.now().toISOString()
@@ -1199,6 +1333,9 @@ export class AgentLoopService {
         if (isLoopRunning(run.status)) {
           run.status = 'stopped'
           run.wakeLockActive = false
+          if (this.shuttingDown && !run.error) {
+            run.error = 'Interrupted (Ferret closed) — click Resume to continue from where it stopped.'
+          }
           run.finishedAt = this.now().toISOString()
           run.updatedAt = run.finishedAt
           await this.persistMorningSummary(root, run).catch(() => undefined)
@@ -1207,6 +1344,10 @@ export class AgentLoopService {
       } else if (err instanceof QuotaExhaustedError) {
         run.error = err.message
         await this.finishRun(root, run, 'quota_exhausted', err.message).catch(() => undefined)
+        return
+      } else if (err instanceof NetworkInterruptedError) {
+        run.error = err.message
+        await this.finishRun(root, run, 'stopped', err.message).catch(() => undefined)
         return
       } else {
         run.status = 'error'
@@ -1326,6 +1467,10 @@ export class AgentLoopService {
       const detected = detectQuotaExhausted(execRes.stderr) || detectQuotaExhausted(effectiveOutput)
       if (detected) {
         throw new QuotaExhaustedError('reviewer', roleCfg.agent, roleCfg.model, detected)
+      }
+      const netErr = execRes.networkError || detectNetworkError(execRes.stderr) || detectNetworkError(effectiveOutput)
+      if (netErr) {
+        throw new NetworkInterruptedError('reviewer', roleCfg.agent, roleCfg.model, netErr)
       }
     }
     // 指摘に紐づくスクショパスを正規化し、Chrome レビューで screens/ に保存された全画像も取り込む
@@ -1464,6 +1609,10 @@ export class AgentLoopService {
       const detected = detectQuotaExhausted(execRes.stderr) || detectQuotaExhausted(effectiveOutput)
       if (detected) {
         throw new QuotaExhaustedError('main', roleCfg.agent, roleCfg.model, detected)
+      }
+      const netErr = execRes.networkError || detectNetworkError(execRes.stderr) || detectNetworkError(effectiveOutput)
+      if (netErr) {
+        throw new NetworkInterruptedError('main', roleCfg.agent, roleCfg.model, netErr)
       }
     }
     // Main Agent 精査で screenshot / screenUrl が省略されても元のレビュー指摘から引き継ぐ
@@ -1617,15 +1766,21 @@ export class AgentLoopService {
       ? (execRes.quotaMessage || detectQuotaExhausted(execRes.output) || detectQuotaExhausted(execRes.stderr) || 'Quota limit reached')
       : (detectQuotaExhausted(execRes.stderr) || detectQuotaExhausted(execRes.output))
     const quotaExhausted = Boolean(quotaMessage)
+    const networkMessage = !quotaExhausted
+      ? (execRes.networkError || (parsed.filesChanged.length === 0 && parsed.summary === 'Implementation step finished.' ? (detectNetworkError(execRes.stderr) || detectNetworkError(execRes.output)) : null))
+      : null
+    const networkInterrupted = Boolean(networkMessage)
     const gitChangedFiles = git.changedFiles ?? []
     const filesChanged = parsed.filesChanged.length > 0 ? parsed.filesChanged : gitChangedFiles
     const summary = quotaExhausted
       ? `[Stopped: quota reached — partial progress saved (${filesChanged.length} file(s))] ${quotaMessage}`
-      : execRes.timedOut
-        ? (parsed.summary && parsed.summary !== 'Implementation step finished.'
-            ? `[Partial / time limit reached — continuing to next round] ${parsed.summary}`
-            : `Reached step time limit with partial progress saved (${filesChanged.length} file(s) modified). Continuing to the next round to verify and complete remaining fixes.`)
-        : parsed.summary
+      : networkInterrupted
+        ? `[Paused: network interrupted — partial progress saved (${filesChanged.length} file(s))] ${networkMessage}`
+        : execRes.timedOut
+          ? (parsed.summary && parsed.summary !== 'Implementation step finished.'
+              ? `[Partial / time limit reached — continuing to next round] ${parsed.summary}`
+              : `Reached step time limit with partial progress saved (${filesChanged.length} file(s) modified). Continuing to the next round to verify and complete remaining fixes.`)
+          : parsed.summary
     // 完全な差分は round-N/changes.diff に退避し、run JSON の肥大化（50ラウンド超）を防ぐ
     const diffFile = git.diffSnippet
       ? await this.writeStepDiff(root, run.id, roundObj.round, git.diffSnippet)
@@ -1639,7 +1794,7 @@ export class AgentLoopService {
       : {}
 
     // 実装後のビルド・実機反映コマンドが設定されていれば、コミット直後に自動実行して localhost を最新化する
-    const postCommandResult = !quotaExhausted && !signal.aborted && run.postImplementCommand?.trim()
+    const postCommandResult = !quotaExhausted && !networkInterrupted && !signal.aborted && run.postImplementCommand?.trim()
       ? await this.executePostImplementCommand(root, run.postImplementCommand.trim(), signal)
       : undefined
 
@@ -1674,6 +1829,13 @@ export class AgentLoopService {
     }
     const implReportFile = await this.persistImplementReport(root, run.id, roundObj.round, impl)
     if (implReportFile) impl.reportFile = implReportFile
+    // ネットワーク切断でファイル変更がまだ0件だった場合は roundObj.implement を確定せず、再開時に同じ実装ステップからやり直せるようにする
+    if (networkInterrupted && filesChanged.length === 0) {
+      await this.persistRoundReadme(root, run, roundObj)
+      await this.writeRun(root, run)
+      await this.publish()
+      throw new NetworkInterruptedError('implementer', roleCfg.agent, roleCfg.model, networkMessage!)
+    }
     roundObj.implement = impl
     run.updatedAt = impl.finishedAt
     await this.persistRoundReadme(root, run, roundObj)
@@ -1681,6 +1843,9 @@ export class AgentLoopService {
     await this.publish()
     if (quotaExhausted && quotaMessage) {
       throw new QuotaExhaustedError('implementer', roleCfg.agent, roleCfg.model, quotaMessage)
+    }
+    if (networkInterrupted && networkMessage) {
+      throw new NetworkInterruptedError('implementer', roleCfg.agent, roleCfg.model, networkMessage)
     }
     return impl
   }
@@ -1764,6 +1929,10 @@ export class AgentLoopService {
       if (detected) {
         throw new QuotaExhaustedError('security', roleCfg.agent, roleCfg.model, detected)
       }
+      const netErr = execRes.networkError || detectNetworkError(execRes.stderr) || detectNetworkError(execRes.output)
+      if (netErr) {
+        throw new NetworkInterruptedError('security', roleCfg.agent, roleCfg.model, netErr)
+      }
     }
     const sec: LoopStepResult = {
       role: 'security',
@@ -1794,7 +1963,6 @@ export class AgentLoopService {
   }
 
   private async pauseForApproval(root: string, run: LoopRun, next: 'implement' | 'security' | 'review'): Promise<void> {
-    if (this.active?.runId === run.id) this.active = null
     this.releaseLoopWakeLock()
     this.clearLiveLogs()
     run.status = 'awaiting_approval'
@@ -1803,11 +1971,11 @@ export class AgentLoopService {
     run.updatedAt = this.now().toISOString()
     await this.persistMorningSummary(root, run)
     await this.writeRun(root, run)
+    if (this.active?.runId === run.id) this.active = null
     await this.publish()
   }
 
-  private async finishRun(root: string, run: LoopRun, status: 'approved' | 'max_rounds' | 'time_limit' | 'quota_exhausted', summary: string): Promise<void> {
-    if (this.active?.runId === run.id) this.active = null
+  private async finishRun(root: string, run: LoopRun, status: 'approved' | 'max_rounds' | 'time_limit' | 'quota_exhausted' | 'stopped', summary: string): Promise<void> {
     this.releaseLoopWakeLock()
     this.clearLiveLogs()
     run.status = status
@@ -1816,9 +1984,11 @@ export class AgentLoopService {
     run.finalSummary = summary
     run.finishedAt = this.now().toISOString()
     run.updatedAt = run.finishedAt
+    // summary.md・lessons.md・run JSON をすべてディスクへ書き切ってから active を解除する
     await this.persistMorningSummary(root, run)
     await this.persistLessons(root, run)
     await this.writeRun(root, run)
+    if (this.active?.runId === run.id) this.active = null
     await this.publish()
   }
 

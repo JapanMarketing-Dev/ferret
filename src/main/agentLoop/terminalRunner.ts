@@ -4,6 +4,7 @@ import {
   AGENT_LOOP_DIR,
   buildInteractiveAgentExtraArgs,
   buildTerminalStepRequest,
+  detectNetworkError,
   detectQuotaExhausted,
   type LoopRole
 } from '@shared/agentLoop'
@@ -334,9 +335,13 @@ export function createTerminalAgentStepRunner(
       const resultText = await readContainedText(input.cwd, resultRel)
       const reportText = input.reportFile ? await readContainedText(input.cwd, input.reportFile) : ''
       const hasValidResult = Boolean(resultText && isValidJsonObject(resultText))
+      const postOutput = plainOutput.slice(Math.min(postSendStartIdx, plainOutput.length))
       if (!quotaMessage && !aborted && !hasValidResult) {
-        quotaMessage = detectQuotaExhausted(plainOutput.slice(Math.min(postSendStartIdx, plainOutput.length)))
+        quotaMessage = detectQuotaExhausted(postOutput)
       }
+      const networkError = !quotaMessage && !aborted && !hasValidResult
+        ? (detectNetworkError(postOutput) || undefined)
+        : undefined
       const finalOutput = resultText.trim() || plainOutput.trim() || reportText.trim()
 
       return {
@@ -346,7 +351,8 @@ export function createTerminalAgentStepRunner(
         durationMs: Date.now() - started,
         aborted,
         timedOut,
-        ...(quotaMessage ? { quotaExhausted: true, quotaMessage } : {})
+        ...(quotaMessage ? { quotaExhausted: true, quotaMessage } : {}),
+        ...(networkError ? { networkError } : {})
       }
     } finally {
       clearTimeout(timer)

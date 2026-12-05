@@ -208,6 +208,32 @@ export async function prepareGitCheckpointBranch(
   }
 }
 
+/** 再開時に元の安全ブランチ（workingBranch）が存在し別ブランチに居る場合だけ自動で戻す */
+export async function ensureExistingGitBranch(root: string, workingBranch?: string): Promise<void> {
+  if (!workingBranch || workingBranch.startsWith('-')) return
+  if (!(await hasGitMarker(root))) return
+  const git = await trustedGit(root).catch(() => null)
+  if (!git) return
+  try {
+    const { stdout } = await execFileAsync(git, [...AUTOMATIC_GIT_CONFIG, 'rev-parse', '--abbrev-ref', 'HEAD'], {
+      cwd: root,
+      timeout: 5000,
+      windowsHide: true
+    })
+    if (stdout.trim() === workingBranch) return
+    await execFileAsync(git, [...AUTOMATIC_GIT_CONFIG, 'show-ref', '--verify', '--quiet', `refs/heads/${workingBranch}`], {
+      cwd: root,
+      timeout: 5000,
+      windowsHide: true
+    })
+    await execFileAsync(git, [...AUTOMATIC_GIT_CONFIG, 'checkout', workingBranch], {
+      cwd: root,
+      timeout: 8000,
+      windowsHide: true
+    })
+  } catch { /* チェックアウトできなくても再開自体は止めない */ }
+}
+
 /**
  * ループ開始時点で作業ツリーに元々存在していた未追跡ファイル一覧を取得する。
  * Git チェックポイントコミット時に無関係な未追跡ファイル（ユーザーのメモ等）を巻き込まないために使う。
