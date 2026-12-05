@@ -20,7 +20,9 @@ import {
   buildReviewerPrompt,
   buildSecurityPrompt,
   createLoopRunId,
+  detectQuotaExhausted,
   detectReviewStagnation,
+  enrichFindingsWithRoundScreenshots,
   formatAgentLoopIndexMarkdown,
   formatBrowserErrorsMarkdown,
   formatFerretFeedbackMarkdown,
@@ -39,6 +41,7 @@ import {
   pickImplementerForRound,
   sanitizeAgentLoopConfig,
   sanitizeLocalHealthUrl,
+  selectPrioritizedFindingsBatch,
   summarizeRunProgress,
   type AgentLoopConfig,
   type AgentLoopState,
@@ -49,6 +52,7 @@ import {
   type LoopImplementResult,
   type LoopLiveLog,
   type LoopModelOption,
+  type LoopPostCommandResult,
   type LoopRole,
   type LoopRound,
   type LoopRun,
@@ -65,7 +69,9 @@ import { assertContained, mkdirContained, readFileNoFollow, writeFileNoFollow } 
 import { ensureGitExclude } from '../sessions/gitexclude'
 import {
   collectLoopRoundContext,
+  collectSavedRoundScreenshots,
   createGitCheckpointCommit,
+  listUntrackedFiles,
   prepareGitCheckpointBranch,
   probeLocalHealth,
   readFerretFeedbackOverview,
@@ -98,6 +104,8 @@ export interface AgentLoopServiceDeps extends LoopContextCollectorDeps {
   probeHealth?: (url: string) => Promise<LoopServerHealth>
   /** テストで差し替え可能な開発サーバー自動再起動 */
   restartDevServer?: (root: string, command: string) => Promise<boolean>
+  /** テストで差し替え可能な実装後ビルド・実機反映コマンド実行 */
+  runPostImplementCommand?: (root: string, command: string, signal: AbortSignal) => Promise<LoopPostCommandResult>
   /** ステップ失敗時のリトライ回数（既定 2） */
   stepRetryCount?: number
   /** リトライ待機ミリ秒（既定 5000。テスト時は短縮可） */
@@ -111,6 +119,24 @@ interface ActiveExecution {
   projectId: string | null
   runId: string
   controller: AbortController
+}
+
+/** Agent CLI のクォータ枯渇を検出したときに即時ループ停止させるための専用エラー */
+class QuotaExhaustedError extends Error {
+  readonly role: LoopRole
+  readonly agent: string
+  readonly model: string
+  readonly quotaDetail: string
+
+  constructor(role: LoopRole, agent: string, model: string, quotaDetail: string) {
+    const label = model ? `${agent} / ${model}` : agent
+    super(`Quota exhausted during ${role} (${label}): ${quotaDetail}`)
+    this.name = 'QuotaExhaustedError'
+    this.role = role
+    this.agent = agent
+    this.model = model
+    this.quotaDetail = quotaDetail
+  }
 }
 
 /**
@@ -319,6 +345,11 @@ export class AgentLoopService {
       gitCheckpointMode: config.gitCheckpointMode,
       ...(effectiveHealthUrl ? { healthCheckUrl: effectiveHealthUrl } : {}),
       ...(config.devServerCommand ? { devServerCommand: config.devServerCommand } : {}),
+      maxFindingsPerRound: config.maxFindingsPerRound,
+      ...(config.verifyCommand ? { verifyCommand: config.verifyCommand } : {}),
+      ...(config.postImplementCommand ? { postImplementCommand: config.postImplementCommand } : {}),
+      requireFindingScreenshots: config.requireFindingScreenshots,
+      ...(config.efficiencyStrategy ? { efficiencyStrategy: config.efficiencyStrategy } : {}),
       executionMode: config.executionMode,
       securityMode: config.securityMode,
       useGoalCommand: config.useGoalCommand,
@@ -454,6 +485,16 @@ export class AgentLoopService {
     }
 
     const config = await this.readConfig(root)
+    // クォータ枯渇で止まったあとモデル等を差し替えて再開できるよう最新の設定を取り込む
+    if (run.status === 'quota_exhausted') {
+      run.roles = config.roles
+      run.fallbackImplementer = config.fallbackImplementer
+      run.maxFindingsPerRound = config.maxFindingsPerRound
+      if (config.verifyCommand) run.verifyCommand = config.verifyCommand
+      if (config.postImplementCommand) run.postImplementCommand = config.postImplementCommand
+      run.requireFindingScreenshots = config.requireFindingScreenshots
+      if (config.efficiencyStrategy) run.efficiencyStrategy = config.efficiencyStrategy
+    }
     const hours = run.maxDurationHours ?? config.maxDurationHours
     if (hours > 0) {
       const nowMs = this.now().getTime()
@@ -698,7 +739,11 @@ export class AgentLoopService {
       const requireAllHumanValues = run.continueUntilAllValuesMet ?? config.continueUntilAllValuesMet ?? true
       const gitMode = run.gitCheckpointMode ?? config.gitCheckpointMode ?? 'branch'
 
-      // 初回開始時に安全ブランチ＆ベースラインコミットを準備（失敗してもループは止めない）
+      // 初回開始時に安全ブランチ＆ベースラインコミット＆既存の未追跡ファイル一覧を準備（失敗してもループは止めない）
+      if (!run.baselineUntrackedFiles) {
+        const untracked = await listUntrackedFiles(root).catch(() => [])
+        run.baselineUntrackedFiles = untracked
+      }
       if (gitMode !== 'off' && !run.workingBranch) {
         const prep: { startBranch?: string; startCommit?: string; workingBranch?: string } =
           await prepareGitCheckpointBranch(root, run.id, gitMode).catch(() => ({}))
@@ -1051,6 +1096,15 @@ export class AgentLoopService {
           run.currentRound += 1
         } catch (roundErr) {
           if (signal.aborted) throw roundErr
+          // クォータ枯渇時はリトライや次ラウンド継続をせず、その場でクリーン停止する
+          if (roundErr instanceof QuotaExhaustedError) {
+            roundObj.error = roundErr.message
+            roundObj.finishedAt = this.now().toISOString()
+            run.error = roundErr.message
+            await this.persistRoundReadme(root, run, roundObj).catch(() => undefined)
+            await this.finishRun(root, run, 'quota_exhausted', roundErr.message)
+            return
+          }
           const msg = roundErr instanceof Error ? roundErr.message : String(roundErr)
           roundObj.error = msg
           roundObj.finishedAt = this.now().toISOString()
@@ -1078,6 +1132,10 @@ export class AgentLoopService {
           await this.persistMorningSummary(root, run).catch(() => undefined)
           await this.writeRun(root, run).catch(() => undefined)
         }
+      } else if (err instanceof QuotaExhaustedError) {
+        run.error = err.message
+        await this.finishRun(root, run, 'quota_exhausted', err.message).catch(() => undefined)
+        return
       } else {
         run.status = 'error'
         run.wakeLockActive = false
@@ -1122,20 +1180,27 @@ export class AgentLoopService {
     const reviewReportFile = `${roundRel}/review-report.md`
     const resultFile = `${roundRel}/reviewer-result.json`
 
+    const prevRounds = run.rounds.slice(0, -1)
+    const prevImpl = [...prevRounds].reverse().find((r) => r.implement)?.implement
     const prompt = buildReviewerPrompt({
       projectName: run.projectName,
       goal: run.goal,
       round: roundObj.round,
       maxRounds: run.maxRounds,
       context: roundObj.context,
-      previousRounds: run.rounds.slice(0, -1),
+      previousRounds: prevRounds,
       steeringNotes: run.steeringNotes,
       lessons,
       useChrome: !!opts?.useChrome,
       systemValueStatement: run.systemValueStatement,
       valueRequirements: run.valueRequirements,
       reviewReportFile,
-      resultFile
+      screensDir: `${roundRel}/screens`,
+      requireFindingScreenshots: run.requireFindingScreenshots ?? true,
+      efficiencyStrategy: run.efficiencyStrategy,
+      resultFile,
+      ...(prevImpl?.commitSha ? { lastImplementCommitSha: prevImpl.commitSha } : {}),
+      ...(prevImpl?.postCommandResult ? { lastPostCommandResult: prevImpl.postCommandResult } : {})
     })
 
     await this.writeStepPrompt(root, promptFile, prompt)
@@ -1174,16 +1239,39 @@ export class AgentLoopService {
     const existingReport = await this.readContainedOptional(root, reviewReportFile)
     const effectiveOutput = execRes.output.trim() || existingReport.trim()
     const logFile = await this.writeStepLog(root, run.id, roundObj.round, 'reviewer', effectiveOutput, execRes.stderr)
+    const quotaHit = execRes.quotaExhausted
+      ? (execRes.quotaMessage || detectQuotaExhausted(effectiveOutput) || detectQuotaExhausted(execRes.stderr) || 'Quota limit reached')
+      : null
+    if (quotaHit) {
+      throw new QuotaExhaustedError('reviewer', roleCfg.agent, roleCfg.model, quotaHit)
+    }
     if (execRes.timedOut && !effectiveOutput) {
       throw new Error('Reviewer agent timed out with no output.')
     }
 
     const parsed = parseStepVerdict(effectiveOutput, 'reviewer')
+    if (parsed.parseFallback) {
+      const detected = detectQuotaExhausted(execRes.stderr) || detectQuotaExhausted(effectiveOutput)
+      if (detected) {
+        throw new QuotaExhaustedError('reviewer', roleCfg.agent, roleCfg.model, detected)
+      }
+    }
+    // 指摘に紐づくスクショパスを正規化し、Chrome レビューで screens/ に保存された全画像も取り込む
+    const enrichedFindings = enrichFindingsWithRoundScreenshots(parsed.findings, roundRel)
+    const discoveredShots = await collectSavedRoundScreenshots(
+      root,
+      roundRel,
+      roundObj.context.appShots,
+      roundObj.context.benchmarkShots
+    )
+    roundObj.context.appShots = discoveredShots.appShots
+    roundObj.context.benchmarkShots = discoveredShots.benchmarkShots
+
     const summaryText = execRes.timedOut
       ? `[Partial / time limit reached] ${parsed.summary}`
       : parsed.summary
     const ensuredReport = await this.ensureMarkdownReport(root, reviewReportFile, () =>
-      this.formatFallbackReviewMarkdown(roundObj.round, roleCfg.agent, roleCfg.model, summaryText, parsed.findings, parsed.valueProofScore)
+      this.formatFallbackReviewMarkdown(roundObj.round, roleCfg.agent, roleCfg.model, summaryText, enrichedFindings, parsed.valueProofScore, `${roundRel}/`)
     )
     const step: LoopStepResult = {
       role: 'reviewer',
@@ -1192,7 +1280,7 @@ export class AgentLoopService {
       verdict: parsed.verdict,
       ...(parsed.valueProofScore !== undefined ? { valueProofScore: parsed.valueProofScore } : {}),
       summary: summaryText,
-      findings: parsed.findings,
+      findings: enrichedFindings,
       lessons: parsed.lessons,
       ...(parsed.checkedItems.length > 0 ? { checkedItems: parsed.checkedItems } : {}),
       ...(parsed.understandings.length > 0 ? { understandings: parsed.understandings } : {}),
@@ -1251,7 +1339,9 @@ export class AgentLoopService {
       steeringNotes: run.steeringNotes,
       lessons,
       systemValueStatement: run.systemValueStatement,
-      valueRequirements: run.valueRequirements
+      valueRequirements: run.valueRequirements,
+      maxFindingsPerRound: run.maxFindingsPerRound ?? AGENT_LOOP_LIMITS.defaultFindingsPerRound,
+      efficiencyStrategy: run.efficiencyStrategy
     })
 
     await this.writeStepPrompt(root, promptFile, prompt)
@@ -1290,7 +1380,22 @@ export class AgentLoopService {
     const existingTriage = await this.readContainedOptional(root, triageReportFile)
     const effectiveOutput = execRes.output.trim() || existingTriage.trim()
     const logFile = await this.writeStepLog(root, run.id, roundObj.round, 'main', effectiveOutput, execRes.stderr)
+    const quotaHit = execRes.quotaExhausted
+      ? (execRes.quotaMessage || detectQuotaExhausted(effectiveOutput) || detectQuotaExhausted(execRes.stderr) || 'Quota limit reached')
+      : null
+    if (quotaHit) {
+      throw new QuotaExhaustedError('main', roleCfg.agent, roleCfg.model, quotaHit)
+    }
     const parsed = parseMainTriage(effectiveOutput, review.findings, run.valueRequirements ?? [])
+    if (parsed.parseFallback) {
+      const detected = detectQuotaExhausted(execRes.stderr) || detectQuotaExhausted(effectiveOutput)
+      if (detected) {
+        throw new QuotaExhaustedError('main', roleCfg.agent, roleCfg.model, detected)
+      }
+    }
+    // Main Agent 精査で screenshot / screenUrl が省略されても元のレビュー指摘から引き継ぐ
+    const reviewFindingsById = new Map(review.findings.map((f) => [f.id, f]))
+    const enrichedAccepted = enrichFindingsWithRoundScreenshots(parsed.acceptedFindings, roundRel, reviewFindingsById)
     if (run.valueRequirements?.length && parsed.valueChecks.length > 0) {
       run.valueRequirements = applyValueChecks(run.valueRequirements, parsed.valueChecks, roundObj.round)
     }
@@ -1298,7 +1403,7 @@ export class AgentLoopService {
       ? `[Partial / time limit reached] ${parsed.summary}`
       : parsed.summary
     const ensuredTriage = await this.ensureMarkdownReport(root, triageReportFile, () =>
-      this.formatFallbackTriageMarkdown(roundObj.round, roleCfg.agent, roleCfg.model, { ...parsed, summary: summaryText })
+      this.formatFallbackTriageMarkdown(roundObj.round, roleCfg.agent, roleCfg.model, { ...parsed, acceptedFindings: enrichedAccepted, summary: summaryText })
     )
     const triage: LoopTriageResult = {
       agent: roleCfg.agent,
@@ -1306,7 +1411,7 @@ export class AgentLoopService {
       verdict: parsed.verdict,
       allHumanValuesSatisfied: parsed.allHumanValuesSatisfied,
       summary: summaryText,
-      acceptedFindings: parsed.acceptedFindings,
+      acceptedFindings: enrichedAccepted,
       dismissedFindings: parsed.dismissedFindings,
       valueChecks: parsed.valueChecks,
       lessons: parsed.lessons,
@@ -1353,6 +1458,11 @@ export class AgentLoopService {
     const promptFile = `${roundRel}/implementer-prompt.md`
     const resultFile = `${roundRel}/implementer-result.json`
 
+    const maxPerRound = run.maxFindingsPerRound ?? AGENT_LOOP_LIMITS.defaultFindingsPerRound
+    const batch = selectPrioritizedFindingsBatch(findings, maxPerRound)
+    const focusedFindings = batch.selected
+    const deferredFindingsCount = batch.deferred.length
+
     const lessons = await this.readLessons(root)
     const prompt = buildImplementerPrompt({
       projectName: run.projectName,
@@ -1360,7 +1470,7 @@ export class AgentLoopService {
       round: roundObj.round,
       maxRounds: run.maxRounds,
       source,
-      findings,
+      findings: focusedFindings,
       reviewSummary,
       context: roundObj.context,
       steeringNotes: run.steeringNotes,
@@ -1370,6 +1480,10 @@ export class AgentLoopService {
       reviewReportFile: roundObj.review?.reportFile,
       triageReportFile: roundObj.triage?.triageReportFile,
       dismissedFindings: roundObj.triage?.dismissedFindings,
+      deferredFindingsCount,
+      verifyCommand: run.verifyCommand,
+      postImplementCommand: run.postImplementCommand,
+      efficiencyStrategy: run.efficiencyStrategy,
       resultFile,
       ...(escalated && stagnation.reason
         ? {
@@ -1383,7 +1497,7 @@ export class AgentLoopService {
     })
 
     await this.writeStepPrompt(root, promptFile, prompt)
-    const delegatedFindings = findings.map((f) => ({
+    const delegatedFindings = focusedFindings.map((f) => ({
       id: f.id,
       severity: f.severity,
       title: f.title,
@@ -1419,30 +1533,41 @@ export class AgentLoopService {
 
     if (execRes.aborted) throw new Error('Aborted')
 
-    // タイムアウトしても途中成果とログ・git 差分を確実に記録し、ループを止めずに次ラウンドの再検証へ進める
+    // クォータ枯渇・タイムアウト時でも途中成果とログ・git 差分・チェックポイントを確実に保存する
     const [logFile, git] = await Promise.all([
       this.writeStepLog(root, run.id, roundObj.round, 'implementer', execRes.output, execRes.stderr),
       readGitSnapshot(root)
     ])
     const parsed = parseImplementReport(execRes.output)
+    const quotaMessage = execRes.quotaExhausted
+      ? (execRes.quotaMessage || detectQuotaExhausted(execRes.output) || detectQuotaExhausted(execRes.stderr) || 'Quota limit reached')
+      : (detectQuotaExhausted(execRes.stderr) || detectQuotaExhausted(execRes.output))
+    const quotaExhausted = Boolean(quotaMessage)
     const gitChangedFiles = git.changedFiles ?? []
     const filesChanged = parsed.filesChanged.length > 0 ? parsed.filesChanged : gitChangedFiles
-    const summary = execRes.timedOut
-      ? (parsed.summary && parsed.summary !== 'Implementation step finished.'
-          ? `[Partial / time limit reached — continuing to next round] ${parsed.summary}`
-          : `Reached step time limit with partial progress saved (${filesChanged.length} file(s) modified). Continuing to the next round to verify and complete remaining fixes.`)
-      : parsed.summary
+    const summary = quotaExhausted
+      ? `[Stopped: quota reached — partial progress saved (${filesChanged.length} file(s))] ${quotaMessage}`
+      : execRes.timedOut
+        ? (parsed.summary && parsed.summary !== 'Implementation step finished.'
+            ? `[Partial / time limit reached — continuing to next round] ${parsed.summary}`
+            : `Reached step time limit with partial progress saved (${filesChanged.length} file(s) modified). Continuing to the next round to verify and complete remaining fixes.`)
+        : parsed.summary
     // 完全な差分は round-N/changes.diff に退避し、run JSON の肥大化（50ラウンド超）を防ぐ
     const diffFile = git.diffSnippet
       ? await this.writeStepDiff(root, run.id, roundObj.round, git.diffSnippet)
       : null
     const inlineDiff = git.diffSnippet ? git.diffSnippet.slice(0, AGENT_LOOP_LIMITS.maxInlineDiffChars) : undefined
 
-    // Git チェックポイントモードが有効なら、このラウンドの変更をコミットして安全に巻き戻せる履歴を残す
+    // Git チェックポイントモードが有効なら、開始前からあった未追跡ファイルを除外してこのラウンドの変更をコミットする
     const gitMode = run.gitCheckpointMode ?? 'branch'
     const checkpoint: { sha?: string; message?: string } = gitMode !== 'off' && gitChangedFiles.length > 0
-      ? await createGitCheckpointCommit(root, roundObj.round, summary).catch(() => ({}))
+      ? await createGitCheckpointCommit(root, roundObj.round, summary, run.baselineUntrackedFiles ?? []).catch(() => ({}))
       : {}
+
+    // 実装後のビルド・実機反映コマンドが設定されていれば、コミット直後に自動実行して localhost を最新化する
+    const postCommandResult = !quotaExhausted && !signal.aborted && run.postImplementCommand?.trim()
+      ? await this.executePostImplementCommand(root, run.postImplementCommand.trim(), signal)
+      : undefined
 
     const impl: LoopImplementResult = {
       agent: roleCfg.agent,
@@ -1453,6 +1578,7 @@ export class AgentLoopService {
       ...(parsed.completedItems.length > 0 ? { completedItems: parsed.completedItems } : {}),
       ...(parsed.remainingItems.length > 0 ? { remainingItems: parsed.remainingItems } : {}),
       ...(delegatedFindings.length > 0 ? { delegatedFindings } : {}),
+      ...(deferredFindingsCount > 0 ? { deferredFindingsCount } : {}),
       ...(reviewSummary.trim() ? { delegatedSummary: reviewSummary.trim().slice(0, 600) } : {}),
       ...(parsed.testsRun ? { testsRun: parsed.testsRun } : {}),
       ...(git.diffStat ? { gitDiffStat: git.diffStat } : {}),
@@ -1460,6 +1586,7 @@ export class AgentLoopService {
       ...(diffFile ? { diffFile } : {}),
       ...(checkpoint.sha ? { commitSha: checkpoint.sha } : {}),
       ...(checkpoint.message ? { commitMessage: checkpoint.message } : {}),
+      ...(postCommandResult ? { postCommandResult } : {}),
       startedAt,
       finishedAt: this.now().toISOString(),
       durationMs: execRes.durationMs,
@@ -1468,6 +1595,7 @@ export class AgentLoopService {
       resultFile,
       ...(logFile ? { logFile } : {}),
       ...(execRes.timedOut ? { timedOut: true } : {}),
+      ...(quotaExhausted ? { quotaExhausted: true, ...(quotaMessage ? { quotaMessage } : {}) } : {}),
       ...(escalated ? { escalated: true, ...(stagnation.reason ? { escalationReason: stagnation.reason } : {}) } : {})
     }
     const implReportFile = await this.persistImplementReport(root, run.id, roundObj.round, impl)
@@ -1477,6 +1605,9 @@ export class AgentLoopService {
     await this.persistRoundReadme(root, run, roundObj)
     await this.writeRun(root, run)
     await this.publish()
+    if (quotaExhausted && quotaMessage) {
+      throw new QuotaExhaustedError('implementer', roleCfg.agent, roleCfg.model, quotaMessage)
+    }
     return impl
   }
 
@@ -1544,10 +1675,22 @@ export class AgentLoopService {
     if (execRes.aborted) throw new Error('Aborted')
 
     const logFile = await this.writeStepLog(root, run.id, roundObj.round, 'security', execRes.output, execRes.stderr)
+    const quotaHit = execRes.quotaExhausted
+      ? (execRes.quotaMessage || detectQuotaExhausted(execRes.output) || detectQuotaExhausted(execRes.stderr) || 'Quota limit reached')
+      : null
+    if (quotaHit) {
+      throw new QuotaExhaustedError('security', roleCfg.agent, roleCfg.model, quotaHit)
+    }
     if (execRes.timedOut && !execRes.output.trim()) {
       throw new Error('Security agent timed out with no output.')
     }
     const parsed = parseStepVerdict(execRes.output, 'security')
+    if (parsed.parseFallback) {
+      const detected = detectQuotaExhausted(execRes.stderr) || detectQuotaExhausted(execRes.output)
+      if (detected) {
+        throw new QuotaExhaustedError('security', roleCfg.agent, roleCfg.model, detected)
+      }
+    }
     const sec: LoopStepResult = {
       role: 'security',
       agent: roleCfg.agent,
@@ -1589,7 +1732,7 @@ export class AgentLoopService {
     await this.publish()
   }
 
-  private async finishRun(root: string, run: LoopRun, status: 'approved' | 'max_rounds' | 'time_limit', summary: string): Promise<void> {
+  private async finishRun(root: string, run: LoopRun, status: 'approved' | 'max_rounds' | 'time_limit' | 'quota_exhausted', summary: string): Promise<void> {
     if (this.active?.runId === run.id) this.active = null
     this.releaseLoopWakeLock()
     this.clearLiveLogs()
@@ -1649,6 +1792,8 @@ export class AgentLoopService {
         return await fn()
       } catch (err) {
         lastErr = err
+        // クォータ枯渇時はリトライせず即座にループを停止させる
+        if (err instanceof QuotaExhaustedError) throw err
         if (signal.aborted || attempt >= maxRetries) throw err
         await this.delayWithAbort(baseDelay * (attempt + 1), signal)
       }
@@ -1731,6 +1876,133 @@ export class AgentLoopService {
       else child.kill('SIGTERM')
     } catch {
       try { child.kill('SIGTERM') } catch { /* 既に終了 */ }
+    }
+  }
+
+  /**
+   * 実装＋チェックポイントコミット直後にビルド・実機反映コマンド（例: `npm run build && npm run dev:sync -- HEAD`）を安全実行する。
+   * シェルは使わず `&&` で区切った各コマンドを `tokenizeStartupCommand` + `resolveTrustedExecutable` で直接実行する。
+   */
+  private async executePostImplementCommand(
+    root: string,
+    rawCommand: string,
+    signal: AbortSignal
+  ): Promise<LoopPostCommandResult> {
+    if (this.deps.runPostImplementCommand) {
+      return this.deps.runPostImplementCommand(root, rawCommand, signal).catch((err): LoopPostCommandResult => ({
+        command: rawCommand,
+        ok: false,
+        exitCode: null,
+        durationMs: 0,
+        outputTail: err instanceof Error ? err.message : String(err)
+      }))
+    }
+    const started = Date.now()
+    const segments = rawCommand
+      .split(/\s*&&\s*/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 6)
+    if (segments.length === 0) {
+      return { command: rawCommand, ok: false, exitCode: null, durationMs: 0, outputTail: 'Empty postImplementCommand' }
+    }
+    const dirs = process.platform === 'win32' ? undefined : await searchDirs().catch(() => undefined)
+    let output = ''
+    const appendTail = (chunk: string) => {
+      const next = output + chunk
+      output = next.length > 4000 ? next.slice(-4000) : next
+    }
+    for (const seg of segments) {
+      if (signal.aborted) {
+        return { command: rawCommand, ok: false, exitCode: null, durationMs: Date.now() - started, outputTail: 'Aborted' }
+      }
+      const parsed = tokenizeStartupCommand(seg, process.platform === 'win32' ? 'literal' : 'escape')
+      if (!parsed.ok || parsed.tokens.length === 0) {
+        return {
+          command: rawCommand,
+          ok: false,
+          exitCode: null,
+          durationMs: Date.now() - started,
+          outputTail: `Invalid command segment: ${seg}`
+        }
+      }
+      const head = parsed.tokens[0]!
+      const args = parsed.tokens.slice(1)
+      const trusted = await resolveTrustedExecutable(head, { env: process.env, cwd: root, dirs }).catch(() => ({ ok: false as const, reason: 'not-found' }))
+      if (!trusted.ok) {
+        return {
+          command: rawCommand,
+          ok: false,
+          exitCode: null,
+          durationMs: Date.now() - started,
+          outputTail: `Executable not found: ${head}`
+        }
+      }
+      appendTail(`$ ${seg}\n`)
+      const exitCode = await new Promise<number | null>((resolveCode) => {
+        try {
+          const resolved = resolveSpawn(trusted.path, args, process.env)
+          const child = spawn(resolved.file, resolved.args, {
+            cwd: root,
+            env: resolved.env,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            detached: process.platform !== 'win32',
+            windowsHide: true,
+            ...(resolved.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {})
+          })
+          const killChild = () => {
+            const pid = child.pid
+            if (!pid || pid <= 0) return
+            try {
+              if (process.platform !== 'win32') process.kill(-pid, 'SIGTERM')
+              else child.kill('SIGTERM')
+            } catch {
+              try { child.kill('SIGTERM') } catch { /* 既に終了 */ }
+            }
+          }
+          const timer = setTimeout(() => {
+            appendTail('\n[Timed out after 5m]\n')
+            killChild()
+          }, 5 * 60 * 1000)
+          timer.unref?.()
+          const onAbort = () => killChild()
+          signal.addEventListener('abort', onAbort, { once: true })
+          child.stdout?.setEncoding('utf8')
+          child.stderr?.setEncoding('utf8')
+          child.stdout?.on('data', (d: string) => appendTail(d))
+          child.stderr?.on('data', (d: string) => appendTail(d))
+          child.once('error', (err) => {
+            clearTimeout(timer)
+            signal.removeEventListener('abort', onAbort)
+            appendTail(`\n${err.message}\n`)
+            resolveCode(null)
+          })
+          child.once('close', (code) => {
+            clearTimeout(timer)
+            signal.removeEventListener('abort', onAbort)
+            resolveCode(code)
+          })
+        } catch (err) {
+          appendTail(`\n${err instanceof Error ? err.message : String(err)}\n`)
+          resolveCode(null)
+        }
+      })
+      if (exitCode !== 0) {
+        return {
+          command: rawCommand,
+          ok: false,
+          exitCode,
+          durationMs: Date.now() - started,
+          outputTail: output.trim()
+        }
+      }
+    }
+    return {
+      command: rawCommand,
+      ok: true,
+      exitCode: 0,
+      durationMs: Date.now() - started,
+      ...(output.trim() ? { outputTail: output.trim() } : {})
     }
   }
 
@@ -1892,7 +2164,8 @@ export class AgentLoopService {
     model: string,
     summary: string,
     findings: readonly LoopFinding[],
-    valueProofScore?: number
+    valueProofScore?: number,
+    roundPrefix = ''
   ): string {
     const lines: string[] = [
       `# Round ${round} Review Report (${agent}${model ? ` / ${model}` : ''})`,
@@ -1909,7 +2182,16 @@ export class AgentLoopService {
       for (const f of findings) {
         lines.push(`### [${f.id}] [${f.severity}/${f.category}] ${f.title}`)
         lines.push(f.detail)
+        if (f.screenUrl) lines.push(`- URL: ${f.screenUrl}`)
         if (f.file) lines.push(`- File: \`${f.file}\``)
+        if (f.screenshot) {
+          const rel = roundPrefix && f.screenshot.startsWith(roundPrefix) ? f.screenshot.slice(roundPrefix.length) : f.screenshot
+          lines.push('', `![${f.id}: ${f.title}](${rel})`, '')
+        }
+        if (f.benchmarkScreenshot) {
+          const relBm = roundPrefix && f.benchmarkScreenshot.startsWith(roundPrefix) ? f.benchmarkScreenshot.slice(roundPrefix.length) : f.benchmarkScreenshot
+          lines.push(`![${f.id} Benchmark](${relBm})`, '')
+        }
         if (f.benchmarkGap) lines.push(`- Benchmark gap: ${f.benchmarkGap}`)
         if (f.acceptanceCriteria) lines.push(`- Acceptance criteria: ${f.acceptanceCriteria}`)
         lines.push('')

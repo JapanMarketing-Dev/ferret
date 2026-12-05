@@ -51,7 +51,7 @@ The loop repeats until **every requirement in the Human System Value Specificati
 All files live inside the current project folder under \`${AGENT_LOOP_DIR}/\`:
 
 - \`${AGENT_LOOP_DIR}/README.md\` — Top-level Markdown index of all runs, lessons, errors, and feedback (visible in the file tree and readable in any Markdown editor).
-- \`${AGENT_LOOP_CONFIG_FILE}\` — Project Agent Loop configuration (system values, mandatory value requirements, benchmarks, 3-agent role/model choices, execution options). **Save this file and Ferret's Agent Loop UI updates immediately.**
+- \`${AGENT_LOOP_CONFIG_FILE}\` — Project Agent Loop configuration (system values, mandatory value requirements, benchmarks, 3-agent role/model choices, \`maxFindingsPerRound\` default 6 to prevent overload/rework, \`verifyCommand\` for pre-finish typecheck/tests, \`postImplementCommand\` to build & sync live localhost right after each checkpoint commit, \`requireFindingScreenshots\` default true for 1-to-1 screenshot+finding pairing, \`efficiencyStrategy\` saved rules injected into every agent, and automatic stop on \`quota_exhausted\` while preserving partial edits). **Save this file and Ferret's Agent Loop UI updates immediately.**
 - \`${AGENT_LOOP_LESSONS_FILE}\` — Accumulated lessons and human feedback carried into every future loop.
 - \`${AGENT_LOOP_DIR}/errors.md\` — Captured browser runtime errors as readable Markdown.
 - \`${AGENT_LOOP_DIR}/ferret-feedback.md\` — Synced cross-project Ferret feedback as readable Markdown.

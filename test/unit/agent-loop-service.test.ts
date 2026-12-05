@@ -8,7 +8,9 @@ import { afterEach, describe, expect, it } from 'vitest'
 const execFileAsync = promisify(execFile)
 import {
   AGENT_LOOP_LESSONS_FILE,
+  detectQuotaExhausted,
   isLoopRunning,
+  selectPrioritizedFindingsBatch,
   type AgentLoopState,
   type LoopLiveLog,
   type LoopRole
@@ -1130,5 +1132,370 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
     const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
     expect(done.runningProjectIds).toEqual([])
     expect(done.runningProjectRoots).toEqual([])
+  })
+
+  it('detectQuotaExhausted と selectPrioritizedFindingsBatch がクォータ枯渇・重大度優先バッチ絞り込みを正確に判定する', () => {
+    const agyLog = [
+      '● Edited 2 files',
+      '⚠ Individual quota reached. Please upgrade your subscription',
+      'to increase your limits. Resets in 95h25m24s.',
+      'Error ID: 9a75897a-8d4c-4926-ad90-fbf422eedf40-835'
+    ].join('\n')
+    const hit = detectQuotaExhausted(agyLog)
+    expect(hit).toContain('Individual quota reached')
+    expect(hit).toContain('Resets in 95h25m24s')
+
+    expect(detectQuotaExhausted('You\'ve hit your limit · resets 5pm')).toContain('hit your limit')
+    expect(detectQuotaExhausted('Error: insufficient_quota on API call')).toContain('insufficient_quota')
+    expect(detectQuotaExhausted('All 42 unit tests passed cleanly.')).toBeNull()
+
+    const batch = selectPrioritizedFindingsBatch([
+      { id: 'F1', severity: 'low', category: 'ui', title: 'Low item', detail: 'd' },
+      { id: 'F2', severity: 'high', category: 'bug', title: 'High item', detail: 'd' },
+      { id: 'F3', severity: 'critical', category: 'error', title: 'Critical item', detail: 'd' },
+      { id: 'F4', severity: 'medium', category: 'value', title: 'Medium item', detail: 'd' },
+      { id: 'F5', severity: 'critical', category: 'bug', title: 'Critical 2', detail: 'd' }
+    ], 3)
+    expect(batch.selected.map((f) => f.id)).toEqual(['F3', 'F5', 'F2'])
+    expect(batch.deferred.map((f) => f.id)).toEqual(['F4', 'F1'])
+  })
+
+  it('実ターミナルランナーはクォータ枯渇メッセージを検知した瞬間に催促もタイムアウト待ちもせず即終了する', async () => {
+    const { root } = await makeWorkspace()
+    let sentCount = 0
+    let closedId: string | null = null
+    let emitPlain!: (chunk: string) => void
+
+    const host: LoopTerminalHost = {
+      create: async (_opts, internal) => {
+        emitPlain = internal?.onPlainData ?? (() => undefined)
+        return { id: 'pty-quota', title: 'Agent', cwd: root, cols: 120, rows: 30, pid: 1001, agent: 'antigravity', alive: true } as any
+      },
+      sendReview: async () => {
+        sentCount += 1
+        setTimeout(() => {
+          emitPlain('\n⚠ Individual quota reached. Please upgrade your subscription\nto increase your limits. Resets in 95h24m53s.\n')
+        }, 15)
+        return { ok: true, message: 'sent', submitted: true }
+      },
+      agentState: async () => ({ kind: 'agent', state: 'idle', agent: 'antigravity' }),
+      close: (id) => { closedId = id }
+    }
+
+    const runner = createTerminalAgentStepRunner(() => host, undefined, {
+      pollIntervalMs: 20,
+      bootWaitMaxMs: 40,
+      idleNudgeMs: 60,
+      idleFinishAfterNudgeMs: 80,
+      minWorkBeforeNudgeMs: 20
+    })
+
+    const res = await runner({
+      agent: 'antigravity',
+      role: 'implementer',
+      model: 'gemini-4-neon-high',
+      extraArgs: '',
+      prompt: 'Fix items',
+      cwd: root,
+      agentsPrefs: DEFAULT_AGENT_PREFERENCES,
+      executionEngine: 'terminal',
+      promptFile: '.ferret/agent-loop/q1/round-1/implementer-prompt.md',
+      resultFile: '.ferret/agent-loop/q1/round-1/implementer-result.json',
+      timeoutMs: 30_000,
+      signal: new AbortController().signal
+    })
+
+    expect(res.quotaExhausted).toBe(true)
+    expect(res.quotaMessage).toContain('Individual quota reached')
+    expect(res.quotaMessage).toContain('Resets in 95h24m53s')
+    expect(res.timedOut).toBe(false)
+    expect(sentCount).toBe(1) // 催促（nudge）を送っていないこと
+    expect(closedId).toBe('pty-quota')
+  })
+
+  it('クォータ枯渇時はリトライや次ラウンドへ進まず途中成果を保存して quota_exhausted で即停止し、モデル切替後に resumeRun で完走できる', async () => {
+    const { root, project } = await makeWorkspace()
+    let implAttempts = 0
+    const implModels: string[] = []
+    let reviewCalls = 0
+
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => undefined,
+      emitLog: () => undefined,
+      stepRetryCount: 2,
+      retryDelayMs: 5,
+      runner: async (input) => {
+        if (input.role === 'reviewer') {
+          reviewCalls += 1
+          if (reviewCalls === 1) {
+            return {
+              output: '<ferret_verdict>{"verdict":"needs_changes","valueProofScore":60,"summary":"Needs fix","findings":[{"id":"F1","severity":"high","category":"bug","title":"Fix bug","detail":"d"}]}</ferret_verdict>',
+              stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+            }
+          }
+          return {
+            output: '<ferret_verdict>{"verdict":"ok","valueProofScore":96,"summary":"Verified","findings":[]}</ferret_verdict>',
+            stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+          }
+        }
+        implAttempts += 1
+        implModels.push(input.model)
+        if (implAttempts === 1) {
+          await writeFile(join(root, 'partial.ts'), 'export const partial = true\n', 'utf8')
+          return {
+            output: '⚠ Individual quota reached. Please upgrade your subscription\nto increase your limits. Resets in 95h24m53s.',
+            stderr: '',
+            exitCode: 0,
+            durationMs: 15,
+            aborted: false,
+            timedOut: false,
+            quotaExhausted: true,
+            quotaMessage: 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 95h24m53s.'
+          }
+        }
+        return {
+          output: '<ferret_fix>{"summary":"Finished with new model","filesChanged":["partial.ts"]}</ferret_fix>',
+          stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+        }
+      }
+    })
+
+    await service.start({
+      goal: 'Quota halt test',
+      maxRounds: 5,
+      securityMode: 'off',
+      useMainAgentTriage: false,
+      gitCheckpointMode: 'off'
+    })
+
+    const stopped = await waitForStatus(service, (s) => s.runs[0]?.status === 'quota_exhausted')
+    const run = stopped.runs[0]!
+    expect(run.rounds).toHaveLength(1) // 次ラウンドへ進んでいない
+    expect(implAttempts).toBe(1) // リトライしていない
+    expect(run.error).toContain('Individual quota reached')
+    expect(run.rounds[0]!.implement?.quotaExhausted).toBe(true)
+
+    // モデルを Carbon へ切り替えて再開すると、新モデルでそのまま完走する
+    const cfg = stopped.config
+    await service.saveConfig({
+      ...cfg,
+      roles: {
+        ...cfg.roles,
+        implementer: { agent: 'antigravity', model: 'gemini-4-carbon-high', extraArgs: '' }
+      }
+    })
+    await service.resumeRun(run.id)
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
+    expect(done.runs[0]!.roles.implementer.model).toBe('gemini-4-carbon-high')
+    expect(reviewCalls).toBe(2)
+  })
+
+  it('1ラウンドの上限指摘数・実装後反映コマンド・開始前未追跡ファイルの巻き込み防止がすべて機能する', async () => {
+    const { root, project } = await makeWorkspace()
+    await execFileAsync('git', ['init'], { cwd: root })
+    await execFileAsync('git', ['config', 'user.name', 'Test User'], { cwd: root })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: root })
+    await writeFile(join(root, 'app.txt'), 'v1\n', 'utf8')
+    await execFileAsync('git', ['add', 'app.txt'], { cwd: root })
+    await execFileAsync('git', ['-c', 'commit.gpgsign=false', 'commit', '-m', 'initial'], { cwd: root })
+    // ループ開始前から作業ツリーに存在する無関係な未追跡ファイル
+    await writeFile(join(root, 'unrelated_notes.md'), 'private user scratchpad\n', 'utf8')
+
+    let reviewCount = 0
+    const reviewerPrompts: string[] = []
+    const postCommandsRun: string[] = []
+
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => undefined,
+      emitLog: () => undefined,
+      runPostImplementCommand: async (_cwd, command) => {
+        postCommandsRun.push(command)
+        return { command, ok: true, exitCode: 0, durationMs: 42, outputTail: 'Synced HEAD to localhost' }
+      },
+      runner: async (input) => {
+        if (input.role === 'reviewer') {
+          reviewCount += 1
+          reviewerPrompts.push(input.prompt)
+          if (reviewCount === 1) {
+            return {
+              output: `<ferret_verdict>${JSON.stringify({
+                verdict: 'needs_changes',
+                valueProofScore: 50,
+                summary: 'Many findings',
+                findings: [
+                  { id: 'F1', severity: 'low', category: 'ui', title: 'Low 1', detail: 'd' },
+                  { id: 'F2', severity: 'critical', category: 'error', title: 'Crit 1', detail: 'd' },
+                  { id: 'F3', severity: 'high', category: 'bug', title: 'High 1', detail: 'd' },
+                  { id: 'F4', severity: 'medium', category: 'value', title: 'Med 1', detail: 'd' },
+                  { id: 'F5', severity: 'critical', category: 'bug', title: 'Crit 2', detail: 'd' }
+                ]
+              })}</ferret_verdict>`,
+              stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+            }
+          }
+          return {
+            output: '<ferret_verdict>{"verdict":"ok","valueProofScore":98,"summary":"All synced and green","findings":[]}</ferret_verdict>',
+            stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+          }
+        }
+        await writeFile(join(root, 'app.txt'), 'v2 fixed\n', 'utf8')
+        return {
+          output: '<ferret_fix>{"summary":"Fixed top 2 criticals","filesChanged":["app.txt"]}</ferret_fix>',
+          stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+        }
+      }
+    })
+
+    await service.start({
+      goal: 'Efficiency guard test',
+      maxFindingsPerRound: 2,
+      postImplementCommand: 'npm run build && npm run dev:sync -- HEAD',
+      gitCheckpointMode: 'branch',
+      securityMode: 'off',
+      useMainAgentTriage: false
+    })
+
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
+    const round1Impl = done.runs[0]!.rounds[0]!.implement!
+
+    // 5件の指摘が重大度上位 2 件（F2, F5）に絞られ、残り 3 件が見送り記録されること
+    expect(round1Impl.delegatedFindings?.map((d) => d.id)).toEqual(['F2', 'F5'])
+    expect(round1Impl.deferredFindingsCount).toBe(3)
+
+    // postImplementCommand が実行され、次ラウンドの Reviewer プロンプトに反映結果が渡されること
+    expect(postCommandsRun).toEqual(['npm run build && npm run dev:sync -- HEAD'])
+    expect(round1Impl.postCommandResult?.ok).toBe(true)
+    expect(reviewerPrompts[1]).toContain('SUCCEEDED')
+    expect(reviewerPrompts[1]).toContain(round1Impl.commitSha!)
+
+    // Git チェックポイントに app.txt のみが入り、開始前からあった unrelated_notes.md が巻き込まれていないこと
+    const { stdout: committedFiles } = await execFileAsync('git', ['show', '--name-only', '--pretty=format:', 'HEAD'], { cwd: root })
+    expect(committedFiles).toContain('app.txt')
+    expect(committedFiles).not.toContain('unrelated_notes.md')
+  })
+
+  it('ブラウザレビューで保存した全スクショを自動取り込みし、指摘×スクショ1対1紐づけを Main 精査・Implementer・README.md まで引き継ぐ', async () => {
+    const { root, project } = await makeWorkspace()
+    let reviewCalls = 0
+    const implPrompts: string[] = []
+    const reviewPrompts: string[] = []
+
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => undefined,
+      emitLog: () => undefined,
+      runner: async (input) => {
+        if (input.role === 'reviewer') {
+          reviewCalls += 1
+          reviewPrompts.push(input.prompt)
+          if (reviewCalls === 1) {
+            // Chrome レビューサブエージェントが round-1/screens/ に画像を保存した状況を再現
+            const roundDir = input.resultFile!.replace(/\/[^/]+$/, '')
+            const screensAbs = join(root, ...roundDir.split('/'), 'screens')
+            await mkdir(screensAbs, { recursive: true })
+            await writeFile(join(screensAbs, 'F1-pricing.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+            await writeFile(join(screensAbs, 'F1-benchmark-base44.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+            await writeFile(join(screensAbs, 'screen-02-dashboard.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+            return {
+              output: `<ferret_verdict>${JSON.stringify({
+                verdict: 'needs_changes',
+                valueProofScore: 62,
+                summary: 'Pricing card CTA unclear',
+                findings: [{
+                  id: 'F1',
+                  severity: 'high',
+                  category: 'ui',
+                  title: 'Pricing CTA low contrast',
+                  detail: 'Primary CTA blends with background',
+                  screenUrl: 'http://127.0.0.1:8797/pricing',
+                  screenshot: 'screens/F1-pricing.png',
+                  benchmarkScreenshot: 'screens/F1-benchmark-base44.png'
+                }]
+              })}</ferret_verdict>`,
+              stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+            }
+          }
+          return {
+            output: '<ferret_verdict>{"verdict":"ok","valueProofScore":97,"summary":"All verified","findings":[]}</ferret_verdict>',
+            stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+          }
+        }
+        if (input.role === 'main') {
+          if (reviewCalls === 1) {
+            // Main Agent が acceptedFindings で screenshot / screenUrl を省略しても元レビューから自動継承されること
+            return {
+              output: `<ferret_triage>${JSON.stringify({
+                verdict: 'needs_changes',
+                allHumanValuesSatisfied: false,
+                summary: 'Accepted F1 for immediate fix',
+                acceptedFindings: [{
+                  id: 'F1',
+                  severity: 'high',
+                  category: 'ui',
+                  title: 'Pricing CTA low contrast',
+                  detail: 'Raise CTA contrast to WCAG AA'
+                }],
+                dismissedFindings: [],
+                valueChecks: []
+              })}</ferret_triage>`,
+              stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+            }
+          }
+          return {
+            output: '<ferret_triage>{"verdict":"ok","allHumanValuesSatisfied":true,"summary":"All met","acceptedFindings":[],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>',
+            stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+          }
+        }
+        implPrompts.push(input.prompt)
+        return {
+          output: '<ferret_fix>{"summary":"Improved pricing CTA contrast","filesChanged":["src/Pricing.tsx"]}</ferret_fix>',
+          stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+        }
+      }
+    })
+
+    await service.start({
+      goal: 'Screenshot pairing test',
+      verifyCommand: 'npx tsc --noEmit && npx vitest run',
+      requireFindingScreenshots: true,
+      efficiencyStrategy: 'ビルドと実機反映を最優先で通すこと',
+      securityMode: 'off',
+      useMainAgentTriage: true,
+      gitCheckpointMode: 'off'
+    })
+
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
+    const run = done.runs[0]!
+    const round1 = run.rounds[0]!
+
+    // 1. Review プロンプトにスクショ必須ルール＆保存した戦略が注入されていること
+    expect(reviewPrompts[0]).toContain('Screenshot + Finding 1-to-1 Pairing Rule')
+    expect(reviewPrompts[0]).toContain('ビルドと実機反映を最優先で通すこと')
+
+    // 2. Chrome が screens/ に保存した全画像が自動取り込みされていること
+    expect(round1.context.appShots.some((s) => s.image.endsWith('/screens/F1-pricing.png'))).toBe(true)
+    expect(round1.context.appShots.some((s) => s.image.endsWith('/screens/screen-02-dashboard.png'))).toBe(true)
+    expect(round1.context.benchmarkShots.some((s) => s.image.endsWith('/screens/F1-benchmark-base44.png'))).toBe(true)
+
+    // 3. Main Agent 精査でも screenshot / benchmarkScreenshot / screenUrl が保持されること
+    const accepted = round1.triage!.acceptedFindings[0]!
+    expect(accepted.screenshot).toBe(`.ferret/agent-loop/${run.id}/round-1/screens/F1-pricing.png`)
+    expect(accepted.benchmarkScreenshot).toBe(`.ferret/agent-loop/${run.id}/round-1/screens/F1-benchmark-base44.png`)
+    expect(accepted.screenUrl).toBe('http://127.0.0.1:8797/pricing')
+
+    // 4. Implementer プロンプトにスクショパス・verifyCommand・efficiencyStrategy が渡っていること
+    expect(implPrompts[0]).toContain('F1-pricing.png')
+    expect(implPrompts[0]).toContain('npx tsc --noEmit && npx vitest run')
+    expect(implPrompts[0]).toContain('ビルドと実機反映を最優先で通すこと')
+
+    // 5. round-1/README.md に指摘とスクショがインラインでセット埋め込みされていること
+    const roundMd = await readFile(join(root, ...round1.readmeFile!.split('/')), 'utf8')
+    expect(roundMd).toContain('![F1: Pricing CTA low contrast](screens/F1-pricing.png)')
+    expect(roundMd).toContain('![F1 Benchmark](screens/F1-benchmark-base44.png)')
   })
 })

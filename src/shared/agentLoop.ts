@@ -80,6 +80,7 @@ export type LoopStatus =
   | 'approved'
   | 'max_rounds'
   | 'time_limit'
+  | 'quota_exhausted'
   | 'stopped'
   | 'error'
 
@@ -138,6 +139,16 @@ export interface AgentLoopConfig {
   healthCheckUrl: string
   /** localhost が落ちていたときに自動で再起動するコマンド（任意。例: pnpm dev） */
   devServerCommand: string
+  /** 1ラウンドで Implementer に渡す指摘の上限（1〜30。既定 6。詰め込みすぎによる未完・手戻りを防ぐ） */
+  maxFindingsPerRound: number
+  /** Implementer が完了前に必ず通すべき型チェック・テストコマンド（任意。例: npx tsc --noEmit && npx vitest run） */
+  verifyCommand: string
+  /** 各ラウンドの実装＋チェックポイントコミット直後に自動実行するビルド・実機反映コマンド（任意。例: npm run build && npm run dev:sync -- HEAD） */
+  postImplementCommand: string
+  /** ブラウザチェック時にすべての指摘へスクリーンショットを1対1でセット添付する（既定 true） */
+  requireFindingScreenshots: boolean
+  /** より速く的確に価値を上げるための実行方針・優先順位ルール（保存して毎ラウンド全 Agent へ渡す） */
+  efficiencyStrategy: string
   /** auto: 全価値達成・OK まで自動で回す / supervised: レビュー・監査ごとに人の確認を挟む */
   executionMode: LoopExecutionMode
   /** on-approve: レビュー OK 後に最後に1回監査 / parallel: 1レビューと3セキュリティを同時並列実行 / every-round: 毎ラウンド監査 / off: スキップ */
@@ -168,6 +179,12 @@ export interface LoopFinding {
   title: string
   detail: string
   file?: string
+  /** 指摘箇所のスクリーンショット（プロジェクトからの相対パス: .ferret/agent-loop/.../screens/...） */
+  screenshot?: string
+  /** ベンチマーク比較用のスクリーンショット（相対パス・任意） */
+  benchmarkScreenshot?: string
+  /** スクリーンショット撮影時の URL / ルート（任意） */
+  screenUrl?: string
   benchmarkGap?: string
   acceptanceCriteria?: string
 }
@@ -234,6 +251,10 @@ export interface LoopStepResult {
   reportFile?: string
   /** 時間上限に到達して途中結果で区切ったか */
   timedOut?: boolean
+  /** クォータ枯渇を検出して停止したか */
+  quotaExhausted?: boolean
+  /** クォータ枯渇時のメッセージ */
+  quotaMessage?: string
   parseFallback?: boolean
 }
 
@@ -275,7 +296,19 @@ export interface LoopTriageResult {
   logFile?: string
   /** 時間上限に到達して途中結果で区切ったか */
   timedOut?: boolean
+  /** クォータ枯渇を検出して停止したか */
+  quotaExhausted?: boolean
+  /** クォータ枯渇時のメッセージ */
+  quotaMessage?: string
   parseFallback?: boolean
+}
+
+export interface LoopPostCommandResult {
+  command: string
+  ok: boolean
+  exitCode: number | null
+  durationMs: number
+  outputTail?: string
 }
 
 export interface LoopImplementResult {
@@ -315,6 +348,14 @@ export interface LoopImplementResult {
   reportFile?: string
   /** 時間上限に到達して途中変更を保持したまま次ラウンドへ進んだか */
   timedOut?: boolean
+  /** クォータ枯渇を検出して途中成果を保存のうえループを停止したか */
+  quotaExhausted?: boolean
+  /** クォータ枯渇時のメッセージ */
+  quotaMessage?: string
+  /** 1ラウンドの上限により次ラウンド以降へ見送った指摘件数 */
+  deferredFindingsCount?: number
+  /** 実装直後に実行した postImplementCommand（ビルド・実機反映等）の結果 */
+  postCommandResult?: LoopPostCommandResult
   /** レビュー指摘が減らず代替 Agent へ自動切替して対応したか */
   escalated?: boolean
   /** 自動切替した理由（例: Findings did not decrease: 3 → 3） */
@@ -371,6 +412,13 @@ export interface LoopRun {
   workingBranch?: string
   healthCheckUrl?: string
   devServerCommand?: string
+  maxFindingsPerRound?: number
+  verifyCommand?: string
+  postImplementCommand?: string
+  requireFindingScreenshots?: boolean
+  efficiencyStrategy?: string
+  /** ループ開始時点に元々存在していた未追跡ファイル一覧（Git チェックポイントで巻き込みコミットしないため） */
+  baselineUntrackedFiles?: string[]
   /** 朝に1枚で振り返れる成果レポート（.ferret/agent-loop/<runId>/summary.md） */
   summaryFile?: string
   /** 実行中に OS スリープ防止（Wake Lock）が有効か */
@@ -451,6 +499,9 @@ export const AGENT_LOOP_LIMITS = {
   maxRounds: 100,
   minDurationHours: 0,
   maxDurationHours: 24,
+  minFindingsPerRound: 1,
+  maxFindingsPerRound: 30,
+  defaultFindingsPerRound: 6,
   maxBenchmarks: 12,
   maxGoalChars: 4000,
   maxSystemValueChars: 12_000,
@@ -458,6 +509,7 @@ export const AGENT_LOOP_LIMITS = {
   maxValueReqChars: 400,
   maxSteeringChars: 2000,
   maxDevCommandChars: 300,
+  maxEfficiencyStrategyChars: 4000,
   maxRunsStored: 30,
   maxRunBytes: 16 * 1024 * 1024,
   maxLiveLogChars: 24_000,
@@ -480,6 +532,14 @@ export const DEFAULT_FALLBACK_IMPLEMENTER: LoopRoleConfig = {
   extraArgs: ''
 }
 
+/** 速く・的確に価値を上げるための推奨実行方針プリセット（保存して毎ラウンド全 Agent へ注入） */
+export const RECOMMENDED_EFFICIENCY_STRATEGY = [
+  '1. 【ビルド・実機反映を最優先】型エラー・テスト失敗・ビルド不可・localhost未反映がある場合は、新しいUI改修より先にそれらを0件へ解消し、必ず実機サーバーへ最新コードを反映する。',
+  '2. 【小さく完全に仕上げる】1ラウンドで手を広げすぎず、重大度上位のまとまりだけを「型チェック緑 → テスト緑 → ビルド緑 → 実機反映」まで100%完了させてから次ラウンドへ渡す（中途半端な未配線コード・存在しない関数呼び出しを残さない）。',
+  '3. 【スクショ×指摘を必ずセット】ブラウザ確認した全画面・全指摘についてスクリーンショットを `screens/` に保存し、各指摘に `screenshot` と `screenUrl` を1対1で紐づける。修正側はそのスクショを直接見て根治する。',
+  '4. 【空費ゼロ】実機サーバーが古い・ビルドが壊れているときに `/tmp` へコピーして型チェックを外すような回避策で時間を浪費せず、即座に Critical 指摘として報告して修正側へ返す。'
+].join('\n')
+
 export const DEFAULT_AGENT_LOOP_CONFIG: AgentLoopConfig = {
   goal: '',
   systemValueStatement: '',
@@ -492,6 +552,11 @@ export const DEFAULT_AGENT_LOOP_CONFIG: AgentLoopConfig = {
   gitCheckpointMode: 'branch',
   healthCheckUrl: '',
   devServerCommand: '',
+  maxFindingsPerRound: 6,
+  verifyCommand: '',
+  postImplementCommand: '',
+  requireFindingScreenshots: true,
+  efficiencyStrategy: '',
   executionMode: 'auto',
   securityMode: 'off',
   useGoalCommand: true,
@@ -814,6 +879,25 @@ export function sanitizeAgentLoopConfig(raw: unknown): AgentLoopConfig {
   const devServerCommand = typeof r.devServerCommand === 'string'
     ? r.devServerCommand.replace(/[\r\n]+/g, ' ').trim().slice(0, AGENT_LOOP_LIMITS.maxDevCommandChars)
     : ''
+  const rawMaxFindings = typeof r.maxFindingsPerRound === 'number' && Number.isFinite(r.maxFindingsPerRound)
+    ? Math.round(r.maxFindingsPerRound)
+    : DEFAULT_AGENT_LOOP_CONFIG.maxFindingsPerRound
+  const maxFindingsPerRound = Math.max(
+    AGENT_LOOP_LIMITS.minFindingsPerRound,
+    Math.min(AGENT_LOOP_LIMITS.maxFindingsPerRound, rawMaxFindings)
+  )
+  const verifyCommand = typeof r.verifyCommand === 'string'
+    ? r.verifyCommand.replace(/[\r\n]+/g, ' ').trim().slice(0, AGENT_LOOP_LIMITS.maxDevCommandChars)
+    : ''
+  const postImplementCommand = typeof r.postImplementCommand === 'string'
+    ? r.postImplementCommand.replace(/[\r\n]+/g, ' ').trim().slice(0, AGENT_LOOP_LIMITS.maxDevCommandChars)
+    : ''
+  const requireFindingScreenshots = typeof r.requireFindingScreenshots === 'boolean'
+    ? r.requireFindingScreenshots
+    : DEFAULT_AGENT_LOOP_CONFIG.requireFindingScreenshots
+  const efficiencyStrategy = typeof r.efficiencyStrategy === 'string'
+    ? r.efficiencyStrategy.trim().slice(0, AGENT_LOOP_LIMITS.maxEfficiencyStrategyChars)
+    : ''
   const executionMode: LoopExecutionMode = r.executionMode === 'supervised' ? 'supervised' : 'auto'
   const securityMode: LoopSecurityMode =
     r.securityMode === 'on-approve' || r.securityMode === 'parallel' || r.securityMode === 'every-round' || r.securityMode === 'off'
@@ -840,6 +924,11 @@ export function sanitizeAgentLoopConfig(raw: unknown): AgentLoopConfig {
     gitCheckpointMode,
     healthCheckUrl,
     devServerCommand,
+    maxFindingsPerRound,
+    verifyCommand,
+    postImplementCommand,
+    requireFindingScreenshots,
+    efficiencyStrategy,
     executionMode,
     securityMode,
     useGoalCommand,
@@ -899,7 +988,85 @@ export function isLoopRunning(status: LoopStatus): boolean {
 }
 
 export function isLoopTerminal(status: LoopStatus): boolean {
-  return status === 'approved' || status === 'max_rounds' || status === 'time_limit' || status === 'stopped' || status === 'error'
+  return (
+    status === 'approved' ||
+    status === 'max_rounds' ||
+    status === 'time_limit' ||
+    status === 'quota_exhausted' ||
+    status === 'stopped' ||
+    status === 'error'
+  )
+}
+
+const FINDING_SEVERITY_ORDER: Record<LoopFindingSeverity, number> = {
+  critical: 0,
+  high: 1,
+  medium: 2,
+  low: 3
+}
+
+/**
+ * 1ラウンドに詰め込みすぎて途中切れ・手戻りになるのを防ぐため、
+ * 重大度順（critical → high → medium → low）で上限件数までに絞る。
+ */
+export function selectPrioritizedFindingsBatch(
+  findings: readonly LoopFinding[],
+  maxPerRound: number
+): { selected: LoopFinding[]; deferred: LoopFinding[] } {
+  const cap = Math.max(1, Math.round(maxPerRound || AGENT_LOOP_LIMITS.defaultFindingsPerRound))
+  if (findings.length <= cap) {
+    return { selected: [...findings], deferred: [] }
+  }
+  const ranked = findings
+    .map((f, index) => ({ f, index, rank: FINDING_SEVERITY_ORDER[f.severity] ?? 2 }))
+    .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.index - b.index))
+    .map((entry) => entry.f)
+  return {
+    selected: ranked.slice(0, cap),
+    deferred: ranked.slice(cap)
+  }
+}
+
+const QUOTA_EXHAUSTED_PATTERNS: readonly RegExp[] = [
+  /individual\s+quota\s+reached/i,
+  /quota\s+(?:limit\s+)?(?:reached|exceeded|exhausted)/i,
+  /exceeded\s+your\s+current\s+quota/i,
+  /\binsufficient_quota\b/i,
+  /you(?:'ve|\s+have)\s+(?:reached|hit)\s+your\s+(?:[\w-]+\s+){0,4}limit/i,
+  /usage\s+limit\s+(?:reached|exceeded)/i,
+  /rate\s+limit\s+reached.*resets\s+in/i,
+  /credit\s+balance\s+is\s+too\s+low/i,
+  /out\s+of\s+extra\s+usage/i,
+  /upgrade\s+your\s+subscription\s+to\s+increase\s+your\s+limits/i
+]
+
+/**
+ * Agent CLI 出力からクォータ枯渇・利用上限到達を検出する。
+ * 検出時はリセット予定時刻（例: Resets in 95h25m24s）も含めた簡潔な理由文字列を返す。
+ */
+export function detectQuotaExhausted(text: string): string | null {
+  if (!text) return null
+  // 末尾付近（直近 16KB）を対象にして過去の通常テキスト誤爆と負荷を避ける
+  const sample = text.length > 16_000 ? text.slice(-16_000) : text
+  const normalized = sample.replace(/\r\n?/g, '\n')
+  const lines = normalized.split('\n')
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!.trim()
+    if (!line) continue
+    if (!QUOTA_EXHAUSTED_PATTERNS.some((re) => re.test(line))) continue
+    // 複数行に折り返されたクォータ警告（例: 次の行に "to increase your limits. Resets in 95h25m24s."）を結合
+    const collected = [line]
+    for (let j = i + 1; j < Math.min(lines.length, i + 4); j++) {
+      const next = lines[j]!.trim()
+      if (!next) break
+      if (/^[─━═>?!]/.test(next) || /^error id:/i.test(next)) break
+      if (next.length > 140) break
+      collected.push(next)
+      if (/resets\s+in\b/i.test(next)) break
+    }
+    return collected.join(' ').replace(/\s+/g, ' ').trim().slice(0, 260)
+  }
+  return null
 }
 
 /** 新しいループ実行 ID（YYYYMMDD-HHMMSS-<rand>） */
@@ -1165,6 +1332,56 @@ function tryParseObject(raw: string | null): Record<string, unknown> | null {
   }
 }
 
+const FINDING_IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif)$/i
+
+/**
+ * 指摘に紐づくスクリーンショットのパスをプロジェクト相対パス（`.ferret/agent-loop/.../screens/...`）へ正規化する。
+ * 外部 URL・絶対パス・`..` を含む不正パスは捨てる。
+ */
+export function normalizeFindingScreenshotPath(raw: unknown, roundDirRel?: string): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  let cleaned = raw.trim().replace(/\\/g, '/').replace(/^\.\//, '')
+  if (!cleaned || cleaned.length > 320) return undefined
+  if (/^[a-z]+:/i.test(cleaned) || cleaned.startsWith('/')) return undefined
+  const segments = cleaned.split('/')
+  if (segments.some((s) => !s || s === '.' || s === '..')) return undefined
+  if (!FINDING_IMAGE_EXT_RE.test(cleaned)) return undefined
+  if (cleaned.startsWith(`${AGENT_LOOP_DIR}/`)) return cleaned
+  if (roundDirRel) {
+    const base = roundDirRel.replace(/\/+$/, '')
+    if (cleaned.startsWith('screens/')) return `${base}/${cleaned}`
+    if (!cleaned.includes('/')) return `${base}/screens/${cleaned}`
+    return `${base}/${cleaned}`
+  }
+  return cleaned
+}
+
+/**
+ * 各指摘のスクリーンショットパスを正規化し、Main Agent 精査などで省略された場合でも
+ * 同じ ID の元指摘から screenshot / benchmarkScreenshot / screenUrl を引き継ぐ。
+ */
+export function enrichFindingsWithRoundScreenshots(
+  findings: readonly LoopFinding[],
+  roundDirRel?: string,
+  fallbackById?: ReadonlyMap<string, LoopFinding>
+): LoopFinding[] {
+  return findings.map((f) => {
+    const fallback = fallbackById?.get(f.id)
+    const screenshot = normalizeFindingScreenshotPath(f.screenshot, roundDirRel)
+      ?? normalizeFindingScreenshotPath(fallback?.screenshot, roundDirRel)
+    const benchmarkScreenshot = normalizeFindingScreenshotPath(f.benchmarkScreenshot, roundDirRel)
+      ?? normalizeFindingScreenshotPath(fallback?.benchmarkScreenshot, roundDirRel)
+    const screenUrl = (typeof f.screenUrl === 'string' && f.screenUrl.trim() ? f.screenUrl.trim().slice(0, 400) : undefined)
+      ?? fallback?.screenUrl
+    return {
+      ...f,
+      ...(screenshot ? { screenshot } : {}),
+      ...(benchmarkScreenshot ? { benchmarkScreenshot } : {}),
+      ...(screenUrl ? { screenUrl } : {})
+    }
+  })
+}
+
 function parseFindings(raw: unknown, defaultCategory: LoopFindingCategory): LoopFinding[] {
   if (!Array.isArray(raw)) return []
   const out: LoopFinding[] = []
@@ -1177,6 +1394,11 @@ function parseFindings(raw: unknown, defaultCategory: LoopFindingCategory): Loop
     if (!title && !detail) continue
     const id = typeof f.id === 'string' && f.id.trim() ? f.id.trim().slice(0, 40) : `F${i + 1}`
     const file = typeof f.file === 'string' && f.file.trim() ? f.file.trim().slice(0, 240) : undefined
+    const screenshot = normalizeFindingScreenshotPath(f.screenshot ?? f.image)
+    const benchmarkScreenshot = normalizeFindingScreenshotPath(f.benchmarkScreenshot)
+    const screenUrl = typeof f.screenUrl === 'string' && f.screenUrl.trim()
+      ? f.screenUrl.trim().slice(0, 400)
+      : (typeof f.url === 'string' && f.url.trim() ? f.url.trim().slice(0, 400) : undefined)
     const benchmarkGap = typeof f.benchmarkGap === 'string' && f.benchmarkGap.trim() ? f.benchmarkGap.trim().slice(0, 500) : undefined
     const acceptanceCriteria = typeof f.acceptanceCriteria === 'string' && f.acceptanceCriteria.trim() ? f.acceptanceCriteria.trim().slice(0, 500) : undefined
     out.push({
@@ -1186,6 +1408,9 @@ function parseFindings(raw: unknown, defaultCategory: LoopFindingCategory): Loop
       title: title || detail.slice(0, 80),
       detail: detail || title,
       ...(file ? { file } : {}),
+      ...(screenshot ? { screenshot } : {}),
+      ...(benchmarkScreenshot ? { benchmarkScreenshot } : {}),
+      ...(screenUrl ? { screenUrl } : {}),
       ...(benchmarkGap ? { benchmarkGap } : {}),
       ...(acceptanceCriteria ? { acceptanceCriteria } : {})
     })
@@ -1543,16 +1768,40 @@ function formatShotsBlock(shots: readonly LoopCapturedShot[]): string {
   return shots.map((s) => `- ${s.label}${s.url ? ` (${s.url})` : ''}: \`${s.image}\``).join('\n')
 }
 
-function formatFindingsBlock(findings: readonly LoopFinding[]): string {
+function formatFindingsBlock(findings: readonly LoopFinding[], embedImagesRoundPrefix?: string): string {
   if (!findings.length) return '- None.'
   return findings.map((f) => {
     const extras = [
       f.file ? `file: \`${f.file}\`` : '',
+      f.screenUrl ? `url: ${f.screenUrl}` : '',
+      f.screenshot ? `screenshot: \`${f.screenshot}\`` : '',
+      f.benchmarkScreenshot ? `benchmark screenshot: \`${f.benchmarkScreenshot}\`` : '',
       f.benchmarkGap ? `benchmark gap: ${f.benchmarkGap}` : '',
       f.acceptanceCriteria ? `done when: ${f.acceptanceCriteria}` : ''
     ].filter(Boolean).join(' | ')
-    return `- [${f.id}][${f.severity}/${f.category}] **${f.title}**: ${f.detail}${extras ? ` (${extras})` : ''}`
+    const lines = [`- [${f.id}][${f.severity}/${f.category}] **${f.title}**: ${f.detail}${extras ? ` (${extras})` : ''}`]
+    if (embedImagesRoundPrefix) {
+      if (f.screenshot) {
+        const rel = relativeImageFromRound(embedImagesRoundPrefix, f.screenshot)
+        lines.push(`  ![${f.id}: ${f.title}](${rel})`)
+      }
+      if (f.benchmarkScreenshot) {
+        const relBm = relativeImageFromRound(embedImagesRoundPrefix, f.benchmarkScreenshot)
+        lines.push(`  ![${f.id} Benchmark](${relBm})`)
+      }
+    }
+    return lines.join('\n')
   }).join('\n')
+}
+
+function formatEfficiencyStrategyBlock(efficiencyStrategy?: string): string[] {
+  const text = efficiencyStrategy?.trim()
+  if (!text) return []
+  return [
+    '## Human Efficiency & Value-Acceleration Strategy (MUST FOLLOW)',
+    text,
+    ''
+  ]
 }
 
 function formatPreviousRoundsBlock(rounds: readonly LoopRound[]): string {
@@ -1650,7 +1899,12 @@ export function buildReviewerPrompt(input: {
   systemValueStatement?: string
   valueRequirements?: readonly LoopValueRequirement[]
   reviewReportFile?: string
+  screensDir?: string
+  requireFindingScreenshots?: boolean
+  efficiencyStrategy?: string
   resultFile?: string
+  lastImplementCommitSha?: string
+  lastPostCommandResult?: LoopPostCommandResult
 }): string {
   const {
     projectName,
@@ -1665,7 +1919,12 @@ export function buildReviewerPrompt(input: {
     systemValueStatement,
     valueRequirements,
     reviewReportFile,
-    resultFile
+    screensDir,
+    requireFindingScreenshots = true,
+    efficiencyStrategy,
+    resultFile,
+    lastImplementCommitSha,
+    lastPostCommandResult
   } = input
   const benchmarksList = context.benchmarkUrls.length
     ? context.benchmarkUrls.map((b) => `- ${b.label}: ${b.url}${b.exploreNote ? ` (Explore: ${b.exploreNote})` : ''}`).join('\n')
@@ -1683,12 +1942,23 @@ export function buildReviewerPrompt(input: {
     goal || DEFAULT_AGENT_LOOP_PROMPT,
     '',
     ...formatHumanValuesBlock(systemValueStatement, valueRequirements),
+    ...formatEfficiencyStrategyBlock(efficiencyStrategy),
     ...(useChrome
       ? [
           '## Live Chrome Full-Screen & Full-Feature Verification (REQUIRED)',
           '- Open the running localhost app in Chrome (`--chrome` / Claude in Chrome) and thoroughly click through EVERY screen, route, tab, modal, drawer, form, button, empty state, and error state. Verify real interactions, visual layout, responsiveness, and console/network errors.',
           '- **Benchmark Sites (CRITICAL — DO NOT STOP AT THE TOP/LANDING PAGE)**: For every benchmark URL listed below, open it in Chrome using the logged-in browser session and inspect ALL authenticated screens and features (dashboards, lists, detail pages, settings, workflows, creation flows, edge states) — NOT just the public top page. Compare real logged-in UX, polish, speed, and value delivery against our app.',
           '- If a benchmark site requires login and is not yet logged in, note it clearly in the report and inspect every accessible page thoroughly.',
+          ''
+        ]
+      : []),
+    ...(requireFindingScreenshots
+      ? [
+          '## Screenshot + Finding 1-to-1 Pairing Rule (MANDATORY FOR HUMAN & IMPLEMENTER)',
+          `- Save ALL screenshots you capture during this review into \`${screensDir || 'screens/'}\` (use descriptive filenames like \`F1-pricing.png\`, \`F2-sidebar-mobile.png\`, \`benchmark-base44-sidebar.png\`).`,
+          '- **NEVER submit a UI, layout, copy, flow, or benchmark finding without its screenshot**: capture the exact screen showing the problem in Chrome, save the image file under the round `screens/` directory, and set `"screenshot": "screens/<filename>.png"` and `"screenUrl": "<exact URL>"` on that finding in JSON.',
+          '- When comparing against a benchmark screen, also save the benchmark screenshot (e.g. `screens/F1-benchmark-base44.png`) and set `"benchmarkScreenshot": "screens/F1-benchmark-base44.png"`.',
+          '- Even for pages that passed inspection, save key screen captures in `screens/` so the human can visually audit everything you checked.',
           ''
         ]
       : []),
@@ -1699,8 +1969,7 @@ export function buildReviewerPrompt(input: {
           '1. Every localhost screen/feature tested and what happened',
           '2. Every benchmark screen/feature inspected in Chrome (including post-login views) and concrete gaps',
           '3. Status of each item in "Human System Value Specification"',
-          '4. Detailed list of every bug, value-eroding issue, and UX discomfort (severity, reproduction steps, affected file/screen, expected behavior)',
-          '5. Save any captured screenshots under the round `screens/` directory next to this report and embed them with relative Markdown links like `![Screen](screens/...)` so humans can preview them in any Markdown editor.',
+          '4. Detailed list of every bug, value-eroding issue, and UX discomfort — **embed each finding\'s screenshot directly inside that finding section** (`![F1: title](screens/F1-xxx.png)`) together with URL, severity, reproduction steps, affected file, and expected behavior so humans and the Implementer can verify finding + screenshot as a 1-to-1 pair.',
           ''
         ]
       : []),
@@ -1742,6 +2011,26 @@ export function buildReviewerPrompt(input: {
           ''
         ]
       : []),
+    ...(lastImplementCommitSha || lastPostCommandResult
+      ? [
+          '## Previous Round Build & Live Server Sync Status',
+          ...(lastImplementCommitSha ? [`- Last Implementer checkpoint commit: \`${lastImplementCommitSha}\``] : []),
+          ...(lastPostCommandResult
+            ? [
+                `- Post-implement command (\`${lastPostCommandResult.command}\`): **${lastPostCommandResult.ok ? 'SUCCEEDED' : `FAILED (exit ${lastPostCommandResult.exitCode ?? '?'})`}**`,
+                ...(!lastPostCommandResult.ok && lastPostCommandResult.outputTail
+                  ? ['```', lastPostCommandResult.outputTail.slice(0, 1200), '```']
+                  : [])
+              ]
+            : []),
+          '- **Efficiency rule (CRITICAL)**: NEVER copy the repository to `/tmp`, disable typechecks, or stand up hacky shadow builds to work around a broken build or stale localhost server. If the target localhost server is still serving an older revision or fails to build/start, immediately report that as a `critical` finding (`F1: Build / Live Server Out of Sync`) with the exact evidence and finish quickly so the Implementer fixes and syncs it first.',
+          ''
+        ]
+      : [
+          '## Review Efficiency Rule',
+          '- NEVER copy the repository to `/tmp`, strip typechecks, or stand up shadow builds to work around a broken build or stale localhost server. If the running localhost app fails to build/start or is serving stale code, report that immediately as a `critical` finding so the Implementer fixes and syncs it before spending time on secondary checks.',
+          ''
+        ]),
     '## Output Format (REQUIRED)',
     ...(resultFile
       ? [`Write the exact JSON object below to \`${resultFile}\` AND also end your response with a single \`<ferret_verdict>\` JSON block:`]
@@ -1761,6 +2050,9 @@ export function buildReviewerPrompt(input: {
     '      "title": "Short specific title",',
     '      "detail": "Concrete defect, evidence (screen/log/code), and exact expected behavior",',
     '      "file": "optional/relative/path.ts",',
+    '      "screenUrl": "http://localhost:.../exact-route-where-captured",',
+    '      "screenshot": "screens/F1-screen-name.png",',
+    '      "benchmarkScreenshot": "screens/F1-benchmark.png (optional)",',
     '      "benchmarkGap": "optional concrete gap compared to benchmark",',
     '      "acceptanceCriteria": "Exact verifiable condition for OK"',
     '    }',
@@ -1792,6 +2084,8 @@ export function buildMainTriagePrompt(input: {
   lessons: string
   systemValueStatement?: string
   valueRequirements?: readonly LoopValueRequirement[]
+  maxFindingsPerRound?: number
+  efficiencyStrategy?: string
 }): string {
   const {
     projectName,
@@ -1807,7 +2101,9 @@ export function buildMainTriagePrompt(input: {
     steeringNotes,
     lessons,
     systemValueStatement,
-    valueRequirements
+    valueRequirements,
+    maxFindingsPerRound = AGENT_LOOP_LIMITS.defaultFindingsPerRound,
+    efficiencyStrategy
   } = input
 
   return [
@@ -1816,12 +2112,14 @@ export function buildMainTriagePrompt(input: {
     '1. Read the Review Subagent\'s report and verify EVERY finding against the actual codebase and product goals.',
     '2. **Filter & Handle Subtle / Questionable Findings**: If any finding is subtle, a false positive, based on a misunderstanding, overly pedantic, or would actually harm user value, DO NOT blindly forward it to the Implementer. Either dismiss it with a clear reason, refine its direction/acceptanceCriteria so the fix improves real value, or directly handle/verify it yourself if it is a small clarification/check.',
     '3. **Verify Every Human System Value Requirement**: Independently check the Human System Value Specification below. Mark each requirement as `"verified"`, `"failed"`, or `"pending"` with concrete evidence. Set `"allHumanValuesSatisfied": true` ONLY when EVERY human value requirement is genuinely achieved in the live system.',
+    `4. **Keep Each Round Focused (Max ~${maxFindingsPerRound} Findings per Round — Anti-Thrash Rule)**: Do NOT overload a single Implementer run with 20–30 unrelated items—overloading causes half-finished edits, broken builds, and multi-round rework. Prioritize and cap \`acceptedFindings\` to the **top ${maxFindingsPerRound} highest-impact, cohesive findings** in strict order: (a) build/typecheck/test/live-server-sync blockers first, (b) critical/high value, billing, security, or crash defects next, (c) UI/copy polish after the build and live server are green. Lower-priority items will naturally be tackled in the next round once this batch is 100% green and synced.`,
     '- Subscription-only rule: Operate strictly within this subscribed CLI session. Never invoke paid pay-per-token API keys.',
     '',
     '## Mission / Loop Prompt',
     goal || DEFAULT_AGENT_LOOP_PROMPT,
     '',
     ...formatHumanValuesBlock(systemValueStatement, valueRequirements),
+    ...formatEfficiencyStrategyBlock(efficiencyStrategy),
     ...(steeringNotes.length ? [formatSteeringBlock(steeringNotes), ''] : []),
     '## Review Subagent Report to Triage',
     `- Subagent: ${review.agent} (${review.model || 'default'})`,
@@ -1863,6 +2161,9 @@ export function buildMainTriagePrompt(input: {
     '      "title": "Refined specific title",',
     '      "detail": "Verified root cause and exact direction for the Implementer",',
     '      "file": "optional/relative/path.ts",',
+    '      "screenUrl": "preserve screenUrl from review finding if present",',
+    '      "screenshot": "preserve screenshot path from review finding (e.g. screens/F1-xxx.png)",',
+    '      "benchmarkScreenshot": "preserve benchmarkScreenshot if present",',
     '      "benchmarkGap": "optional concrete benchmark gap",',
     '      "acceptanceCriteria": "Exact verifiable condition for OK"',
     '    }',
@@ -1989,6 +2290,10 @@ export function buildImplementerPrompt(input: {
   reviewReportFile?: string
   triageReportFile?: string
   dismissedFindings?: readonly LoopDismissedFinding[]
+  deferredFindingsCount?: number
+  verifyCommand?: string
+  postImplementCommand?: string
+  efficiencyStrategy?: string
   resultFile?: string
   escalation?: {
     previousAgent: string
@@ -2012,6 +2317,10 @@ export function buildImplementerPrompt(input: {
     reviewReportFile,
     triageReportFile,
     dismissedFindings,
+    deferredFindingsCount = 0,
+    verifyCommand,
+    postImplementCommand,
+    efficiencyStrategy,
     resultFile,
     escalation
   } = input
@@ -2049,6 +2358,7 @@ export function buildImplementerPrompt(input: {
     goal || DEFAULT_AGENT_LOOP_PROMPT,
     '',
     ...formatHumanValuesBlock(systemValueStatement, valueRequirements),
+    ...formatEfficiencyStrategyBlock(efficiencyStrategy),
     ...(steeringNotes.length ? [formatSteeringBlock(steeringNotes), ''] : []),
     `## ${sourceHeading}`,
     reviewSummary,
@@ -2092,19 +2402,33 @@ export function buildImplementerPrompt(input: {
           ''
         ]
       : []),
-    '## Instructions',
-    '1. Read the review report and relevant source files, then fix every finding and unfulfilled human value requirement cleanly at the root cause (no superficial patches).',
+    '## Instructions (Strict Quality Gate — Finish Green & Synced)',
+    '1. Read the review report, **open & inspect every finding\'s paired screenshot (`screenshot` / `benchmarkScreenshot`) directly** so you see the exact rendered defect, and fix ONLY the focused findings assigned to this round cleanly at the root cause (no superficial patches, no unrelated refactors).',
+    ...(deferredFindingsCount > 0
+      ? [`   - Note: ${deferredFindingsCount} lower-priority finding(s) were intentionally deferred to subsequent rounds so you can finish this focused batch **100% cleanly** without timing out or leaving half-finished edits.`]
+      : []),
     '2. NEVER stop to ask the human questions or propose plans before editing — execute autonomously at full capability and verify everything.',
-    ...(findings.length > 8
+    '3. **Zero Half-Wired Code (Anti-Rework Rule)**: Before finishing, verify EVERY newly referenced function, component, import, API route, and type actually exists and compiles cleanly. Never leave broken imports, non-existent helper calls, or un-updated test assertions for specs you intentionally changed.',
+    '4. **Mandatory Verification Order Before Finishing**:',
+    ...(verifyCommand
+      ? [`   a. Run the configured verification command until **100% GREEN**: \`${verifyCommand}\``]
+      : [
+          '   a. Run typecheck (e.g. `tsc --noEmit` / `pnpm typecheck`) until **0 errors**.',
+          '   b. Run the relevant unit/integration tests and fix any failing tests caused by your changes.'
+        ]),
+    '   c. Run the production/app build command if present and confirm it succeeds.',
+    ...(postImplementCommand
+      ? [`   d. Ferret will automatically run \`${postImplementCommand}\` right after your checkpoint commit to sync the live localhost server—ensure the codebase builds cleanly so that sync succeeds!`]
+      : ['   d. If the project has a live local server sync/restart script in `package.json` (e.g. `dev:sync`), run it after your build passes so the next Chrome review tests your actual latest changes instead of a stale build.']),
+    ...(findings.length > 6
       ? [
-          `   - This round has ${findings.length} findings. Work in strict priority order (critical → high → medium → low). If completing all items in one pass would risk running out of time or leaving half-finished edits, cleanly finish and test the highest-impact cohesive batch, record completed items in \`completedItems\` and leftover items in \`remainingItems\`, and wrap up cleanly so the next round immediately verifies your progress and continues!`
+          `   - If completing all ${findings.length} items in one pass risks running out of time before typecheck/build/sync, stop adding new scope early, get your completed batch **100% typecheck + test + build green**, record completed items in \`completedItems\` and remaining items in \`remainingItems\`, and wrap up cleanly.`
         ]
       : []),
-    '3. Run the project\'s typecheck / unit tests / build command if available to verify your changes do not break anything.',
-    '4. Keep edits strictly scoped to this project. Do not leave debug artifacts or secrets.',
+    '5. Keep edits strictly scoped to this project. Do not touch unrelated untracked files or leave debug artifacts/secrets.',
     ...(resultFile
-      ? [`5. Write the exact JSON object below to \`${resultFile}\` AND end your response with a single \`<ferret_fix>\` JSON block:`]
-      : ['5. End your response with a single `<ferret_fix>` JSON block:']),
+      ? [`6. Write the exact JSON object below to \`${resultFile}\` AND end your response with a single \`<ferret_fix>\` JSON block:`]
+      : ['6. End your response with a single `<ferret_fix>` JSON block:']),
     '<ferret_fix>',
     '{',
     '  "summary": "Short summary of all fixes made (what actually improved for users)",',
@@ -2462,7 +2786,7 @@ export function formatRoundOverviewMarkdown(
       lines.push('', '### レビューで把握したこと', ...round.review.understandings.map((u) => `- ${u}`))
     }
     if (round.review.findings.length > 0) {
-      lines.push('', `### 指摘一覧 (${round.review.findings.length} 件)`, formatFindingsBlock(round.review.findings))
+      lines.push('', `### 指摘一覧・スクリーンショット (${round.review.findings.length} 件)`, formatFindingsBlock(round.review.findings, roundPrefix))
     }
   } else {
     lines.push('- まだレビューは完了していません。')
@@ -2511,9 +2835,16 @@ export function formatRoundOverviewMarkdown(
 
   lines.push('## ④ どこが改善されたか', '')
   if (round.implement) {
-    lines.push(`- **担当**: \`${round.implement.agent}\` (${round.implement.model || 'default'})${round.implement.timedOut ? ' **[時間区切り・途中保存]**' : ''}`)
+    lines.push(`- **担当**: \`${round.implement.agent}\` (${round.implement.model || 'default'})${round.implement.quotaExhausted ? ' **[クォータ上限で停止・途中保存]**' : round.implement.timedOut ? ' **[時間区切り・途中保存]**' : ''}`)
     lines.push(`- **要約**: ${round.implement.summary}`)
+    if (round.implement.deferredFindingsCount) {
+      lines.push(`- **バッチ絞り込み**: このラウンドの上限により ${round.implement.deferredFindingsCount} 件を次ラウンド以降へ見送り`)
+    }
     if (round.implement.testsRun) lines.push(`- **テスト・確認**: ${round.implement.testsRun}`)
+    if (round.implement.postCommandResult) {
+      const pc = round.implement.postCommandResult
+      lines.push(`- **実装後ビルド・反映コマンド**: \`${pc.command}\` → **${pc.ok ? '成功' : `失敗 (exit ${pc.exitCode ?? '?'})`}** (${(pc.durationMs / 1000).toFixed(1)}s)`)
+    }
     if (round.implement.completedItems?.length) {
       lines.push('', '### 完了した改善', ...round.implement.completedItems.map((c) => `- ✅ ${c}`))
     }
@@ -2545,9 +2876,14 @@ export function formatImplementReportMarkdown(round: number, impl: LoopImplement
     `# Round ${round} 実装・改善レポート (${impl.agent}${impl.model ? ` / ${impl.model}` : ''})`,
     '',
     `- **所要時間**: ${(impl.durationMs / 1000).toFixed(1)}s`,
+    ...(impl.quotaExhausted ? [`- **状態**: クォータ上限により停止（途中変更を保存済み）${impl.quotaMessage ? ` — ${impl.quotaMessage}` : ''}`] : []),
     ...(impl.timedOut ? ['- **状態**: 時間上限で区切り（途中変更を保持して次ラウンドへ継続）'] : []),
+    ...(impl.deferredFindingsCount ? [`- **バッチ絞り込み**: 重大度上位に集中（他 ${impl.deferredFindingsCount} 件は次ラウンド以降へ見送り）`] : []),
     ...(impl.escalated ? [`- **代替 Agent 切替**: ${impl.escalationReason || '停滞検出により自動切替'}`] : []),
     ...(impl.commitSha ? [`- **Git チェックポイント**: \`${impl.commitSha}\` — ${impl.commitMessage || ''}`] : []),
+    ...(impl.postCommandResult
+      ? [`- **実装後コマンド**: \`${impl.postCommandResult.command}\` → **${impl.postCommandResult.ok ? '成功' : `失敗 (exit ${impl.postCommandResult.exitCode ?? '?'})`}** (${(impl.postCommandResult.durationMs / 1000).toFixed(1)}s)`]
+      : []),
     ...(impl.testsRun ? [`- **検証コマンド**: ${impl.testsRun}`] : []),
     `- **要約**: ${impl.summary}`,
     ''

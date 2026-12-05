@@ -209,14 +209,40 @@ export async function prepareGitCheckpointBranch(
 }
 
 /**
+ * ループ開始時点で作業ツリーに元々存在していた未追跡ファイル一覧を取得する。
+ * Git チェックポイントコミット時に無関係な未追跡ファイル（ユーザーのメモ等）を巻き込まないために使う。
+ */
+export async function listUntrackedFiles(root: string): Promise<string[]> {
+  if (!(await hasGitMarker(root))) return []
+  const git = await trustedGit(root).catch(() => null)
+  if (!git) return []
+  try {
+    const { stdout } = await execFileAsync(
+      git,
+      [...AUTOMATIC_GIT_CONFIG, 'ls-files', '--others', '--exclude-standard'],
+      { cwd: root, timeout: 8000, maxBuffer: 2 * 1024 * 1024, windowsHide: true }
+    )
+    return stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith('.ferret/') && l !== '.ferret')
+      .slice(0, 500)
+  } catch {
+    return []
+  }
+}
+
+/**
  * 1ラウンドの実装完了後に Git チェックポイントコミットを作成する。
  * - GPG 署名プロンプトで夜間実行が止まらないよう `-c commit.gpgsign=false` を明示する
  * - `.ferret/` は `.git/info/exclude` により常に除外される
+ * - `excludePaths`（ループ開始前に元々あった未追跡ファイル）はステージから外し巻き込みコミットを防ぐ
  */
 export async function createGitCheckpointCommit(
   root: string,
   round: number,
-  summary: string
+  summary: string,
+  excludePaths: readonly string[] = []
 ): Promise<{ sha?: string; message?: string }> {
   if (!(await hasGitMarker(root))) return {}
   const git = await trustedGit(root).catch(() => null)
@@ -240,6 +266,16 @@ export async function createGitCheckpointCommit(
 
   const added = await run(['add', '-A'])
   if (!added.ok) return {}
+
+  // ループ開始前から存在していた未追跡ファイルは巻き込みコミットしない
+  const toUnstage = excludePaths.filter((p) => p && !p.startsWith('-'))
+  for (let i = 0; i < toUnstage.length; i += 80) {
+    await run(['reset', '-q', 'HEAD', '--', ...toUnstage.slice(i, i + 80)])
+  }
+
+  // ステージされた差分が空ならコミットしない
+  const stagedDiff = await run(['diff', '--cached', '--name-only'])
+  if (!stagedDiff.ok || !stagedDiff.stdout.trim()) return {}
 
   const cleanSummary = summary.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 72) || 'checkpoint'
   const message = `ferret(loop): round ${round} — ${cleanSummary}`
@@ -664,4 +700,53 @@ export async function collectLoopRoundContext(input: {
     ...(git.branch ? { gitBranch: git.branch } : {}),
     ...(git.diffStat ? { gitDiffStat: git.diffStat } : {})
   }
+}
+
+const SAVED_SCREEN_EXT_RE = /\.(png|jpe?g|webp|gif)$/i
+
+/**
+ * Chrome レビューサブエージェントが `round-<n>/screens/` に直接保存したスクリーンショットを自動検出し、
+ * 既存の appShots / benchmarkShots と重複なく統合する。
+ */
+export async function collectSavedRoundScreenshots(
+  root: string,
+  roundDirRel: string,
+  existingAppShots: readonly LoopCapturedShot[],
+  existingBenchmarkShots: readonly LoopCapturedShot[]
+): Promise<{ appShots: LoopCapturedShot[]; benchmarkShots: LoopCapturedShot[] }> {
+  const shotsDirRel = `${roundDirRel}/screens`
+  const shotsDirAbs = join(root, ...shotsDirRel.split('/'))
+  const appShots = [...existingAppShots]
+  const benchmarkShots = [...existingBenchmarkShots]
+  const seen = new Set<string>([
+    ...appShots.map((s) => s.image),
+    ...benchmarkShots.map((s) => s.image)
+  ])
+  try {
+    assertContained(root, shotsDirAbs)
+    const names = (await readdir(shotsDirAbs)).sort((a, b) => a.localeCompare(b))
+    const capturedAt = new Date().toISOString()
+    for (const name of names) {
+      if (appShots.length + benchmarkShots.length >= 60) break
+      if (!SAVED_SCREEN_EXT_RE.test(name)) continue
+      const rel = `${shotsDirRel}/${name}`
+      if (seen.has(rel)) continue
+      const abs = join(shotsDirAbs, name)
+      try {
+        assertContained(shotsDirAbs, abs)
+        const st = await lstat(abs)
+        if (!st.isFile() || st.isSymbolicLink() || st.size <= 0 || st.size > 8 * 1024 * 1024) continue
+      } catch {
+        continue
+      }
+      seen.add(rel)
+      const label = name.replace(SAVED_SCREEN_EXT_RE, '').replace(/[-_]+/g, ' ').trim() || name
+      if (/benchmark/i.test(name)) {
+        benchmarkShots.push({ kind: 'benchmark', label, image: rel, capturedAt })
+      } else {
+        appShots.push({ kind: 'app', label, image: rel, capturedAt })
+      }
+    }
+  } catch { /* screens フォルダ未作成等（想定内） */ }
+  return { appShots, benchmarkShots }
 }

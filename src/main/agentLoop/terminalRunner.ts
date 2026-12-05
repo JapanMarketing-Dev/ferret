@@ -4,6 +4,7 @@ import {
   AGENT_LOOP_DIR,
   buildInteractiveAgentExtraArgs,
   buildTerminalStepRequest,
+  detectQuotaExhausted,
   type LoopRole
 } from '@shared/agentLoop'
 import type { TerminalCreateOptions, TerminalTabInfo, TuiAgent } from '@shared/types'
@@ -159,6 +160,7 @@ export function createTerminalAgentStepRunner(
     let settled = false
     let aborted = false
     let timedOut = false
+    let quotaMessage: string | null = null
     let ptyId: string | null = null
     let resolveDone!: () => void
     const donePromise = new Promise<void>((resolve) => { resolveDone = resolve })
@@ -223,6 +225,7 @@ export function createTerminalAgentStepRunner(
 
     // 1. Agent の起動を待ってから依頼を自動送信する
     let requestSentAt: number | null = null
+    let postSendStartIdx = 0
     const deliverLoop = (async () => {
       const bootDeadline = Date.now() + bootWaitMaxMs
       await sleep(Math.min(900, bootWaitMaxMs), input.signal)
@@ -235,9 +238,11 @@ export function createTerminalAgentStepRunner(
         await sleep(Math.min(300, pollIntervalMs), input.signal)
       }
       for (let attempt = 0; attempt < SEND_RETRY_MAX && !settled && !exited && !input.signal.aborted; attempt++) {
+        const idxBeforeSend = plainOutput.length
         const ok = await sendRequestNow()
         if (ok) {
           requestSentAt = Date.now()
+          postSendStartIdx = idxBeforeSend
           break
         }
         await sleep(SEND_RETRY_INTERVAL_MS, input.signal)
@@ -271,6 +276,18 @@ export function createTerminalAgentStepRunner(
             stableResultCount = 0
           }
           continue
+        }
+
+        // A2. クォータ枯渇・利用上限エラーが出たら催促やタイムアウト待ちをせず即座に終了する
+        const postSendOutput = plainOutput.slice(Math.min(postSendStartIdx, plainOutput.length))
+        const quotaHit = detectQuotaExhausted(postSendOutput)
+        if (quotaHit) {
+          // 折り返し行（例: "Resets in 95h24m53s."）が揃うまでごく短時間だけ待って完全なメッセージを回収
+          await sleep(Math.min(1800, Math.max(40, pollIntervalMs * 2)), input.signal)
+          const refined = detectQuotaExhausted(plainOutput.slice(Math.min(postSendStartIdx, plainOutput.length)))
+          quotaMessage = refined || quotaHit
+          finish()
+          break
         }
 
         const st = await terminals.agentState(tab.id).catch(() => ({ kind: 'unknown', state: 'unknown', agent: null }))
@@ -316,6 +333,10 @@ export function createTerminalAgentStepRunner(
 
       const resultText = await readContainedText(input.cwd, resultRel)
       const reportText = input.reportFile ? await readContainedText(input.cwd, input.reportFile) : ''
+      const hasValidResult = Boolean(resultText && isValidJsonObject(resultText))
+      if (!quotaMessage && !aborted && !hasValidResult) {
+        quotaMessage = detectQuotaExhausted(plainOutput.slice(Math.min(postSendStartIdx, plainOutput.length)))
+      }
       const finalOutput = resultText.trim() || plainOutput.trim() || reportText.trim()
 
       return {
@@ -324,7 +345,8 @@ export function createTerminalAgentStepRunner(
         exitCode: exited ? exitCode : 0,
         durationMs: Date.now() - started,
         aborted,
-        timedOut
+        timedOut,
+        ...(quotaMessage ? { quotaExhausted: true, quotaMessage } : {})
       }
     } finally {
       clearTimeout(timer)

@@ -36,6 +36,7 @@ import {
   AGENT_LOOP_LIMITS,
   DEFAULT_AGENT_LOOP_CONFIG,
   DEFAULT_AGENT_LOOP_PROMPT,
+  RECOMMENDED_EFFICIENCY_STRATEGY,
   computeFindingsTrend,
   defaultModelForAgent,
   formatModelDisplay,
@@ -92,6 +93,7 @@ const STATUS_TONE: Record<LoopStatus, BadgeTone> = {
   approved: 'success',
   max_rounds: 'warning',
   time_limit: 'warning',
+  quota_exhausted: 'danger',
   stopped: 'neutral',
   error: 'danger'
 }
@@ -937,6 +939,26 @@ export function AgentLoop({
                   />
                 </label>
 
+                <label className="aloop__control-group" title={t('agentLoop.maxFindingsHint')}>
+                  <span>{t('agentLoop.maxFindingsLabel')}</span>
+                  <input
+                    type="number"
+                    min={AGENT_LOOP_LIMITS.minFindingsPerRound}
+                    max={AGENT_LOOP_LIMITS.maxFindingsPerRound}
+                    step={1}
+                    className="aloop__input"
+                    value={draft.maxFindingsPerRound ?? AGENT_LOOP_LIMITS.defaultFindingsPerRound}
+                    onChange={(e) => {
+                      const raw = Number(e.target.value)
+                      const nextCap = Number.isFinite(raw)
+                        ? Math.max(AGENT_LOOP_LIMITS.minFindingsPerRound, Math.min(AGENT_LOOP_LIMITS.maxFindingsPerRound, Math.round(raw)))
+                        : AGENT_LOOP_LIMITS.defaultFindingsPerRound
+                      persistDraft({ ...draft, maxFindingsPerRound: nextCap })
+                    }}
+                    data-testid="agent-loop-max-findings"
+                  />
+                </label>
+
                 <label className="aloop__control-group">
                   <span>{t('agentLoop.gitCheckpointLabel')}</span>
                   <select
@@ -1022,6 +1044,16 @@ export function AgentLoop({
                 <label className="aloop__check">
                   <input
                     type="checkbox"
+                    checked={draft.requireFindingScreenshots ?? true}
+                    onChange={(e) => persistDraft({ ...draft, requireFindingScreenshots: e.target.checked })}
+                    data-testid="agent-loop-opt-require-shots"
+                  />
+                  {t('agentLoop.optRequireScreenshots')}
+                </label>
+
+                <label className="aloop__check">
+                  <input
+                    type="checkbox"
                     checked={draft.autoCaptureBenchmarks}
                     onChange={(e) => persistDraft({ ...draft, autoCaptureBenchmarks: e.target.checked })}
                   />
@@ -1102,13 +1134,21 @@ export function AgentLoop({
                 )
               })()}
 
-              {/* ── 4.5 localhost 死活監視・自動再起動（夜間自律実行用・任意） ── */}
+              {/* ── 4.5 高速・的確な価値向上ルール & localhost 反映・検証コマンド（保存して毎回 AI へ指示） ── */}
               <div className="aloop__benchmarks">
                 <div className="aloop__card-head">
                   <span className="aloop__role-name">
                     <RefreshCw size={13} strokeWidth={1.75} />
                     {t('agentLoop.health.title')}
                   </span>
+                  <Button
+                    variant="ghost"
+                    icon={<Sparkles size={12} />}
+                    onClick={() => persistDraft({ ...draft, efficiencyStrategy: RECOMMENDED_EFFICIENCY_STRATEGY })}
+                    data-testid="agent-loop-apply-recommended-strategy"
+                  >
+                    {t('agentLoop.strategy.applyRecommended')}
+                  </Button>
                 </div>
                 <div className="aloop__health-row">
                   <input
@@ -1125,7 +1165,29 @@ export function AgentLoop({
                     placeholder={t('agentLoop.health.cmdPlaceholder')}
                     data-testid="agent-loop-dev-cmd"
                   />
+                  <input
+                    className="aloop__input"
+                    value={draft.verifyCommand ?? ''}
+                    onChange={(e) => persistDraft({ ...draft, verifyCommand: e.target.value })}
+                    placeholder={t('agentLoop.verifyCommandPlaceholder')}
+                    data-testid="agent-loop-verify-cmd"
+                  />
+                  <input
+                    className="aloop__input"
+                    value={draft.postImplementCommand ?? ''}
+                    onChange={(e) => persistDraft({ ...draft, postImplementCommand: e.target.value })}
+                    placeholder={t('agentLoop.postImplementPlaceholder')}
+                    data-testid="agent-loop-post-impl-cmd"
+                  />
                 </div>
+                <textarea
+                  className="aloop__textarea"
+                  rows={3}
+                  value={draft.efficiencyStrategy ?? ''}
+                  onChange={(e) => persistDraft({ ...draft, efficiencyStrategy: e.target.value })}
+                  placeholder={t('agentLoop.strategy.placeholder')}
+                  data-testid="agent-loop-efficiency-strategy"
+                />
               </div>
 
               {/* ── 5. ベンチマークサイト（Chrome で開いてログイン → サブエージェントが全画面探索） ── */}
@@ -1337,7 +1399,7 @@ export function AgentLoop({
                     )}
                     {!isLoopRunning(selectedRun.status) && selectedRun.status !== 'awaiting_approval' && (
                       <>
-                        {(selectedRun.status === 'stopped' || selectedRun.status === 'error' || selectedRun.status === 'max_rounds' || selectedRun.status === 'time_limit') && (
+                        {(selectedRun.status === 'stopped' || selectedRun.status === 'error' || selectedRun.status === 'max_rounds' || selectedRun.status === 'time_limit' || selectedRun.status === 'quota_exhausted') && (
                           <Button
                             variant="primary"
                             icon={<Play size={13} />}
@@ -2235,7 +2297,7 @@ function RoundCard({
                 </ul>
               </div>
             )}
-            {round.review.findings.length > 0 && <FindingsListView findings={round.review.findings} />}
+            {round.review.findings.length > 0 && <FindingsListView findings={round.review.findings} onOpenImage={onOpenImage} />}
           </div>
         )}
 
@@ -2311,7 +2373,7 @@ function RoundCard({
                 <div className="aloop__muted" style={{ marginBottom: 4 }}>
                   {t('agentLoop.triage.accepted', { count: round.triage.acceptedFindings.length })}
                 </div>
-                <FindingsListView findings={round.triage.acceptedFindings} />
+                <FindingsListView findings={round.triage.acceptedFindings} onOpenImage={onOpenImage} />
               </div>
             )}
             {round.triage.dismissedFindings.length > 0 && (
@@ -2347,8 +2409,23 @@ function RoundCard({
                     </Badge>
                   </span>
                 )}
+                {round.implement.quotaExhausted && (
+                  <span title={round.implement.quotaMessage}>
+                    <Badge tone="danger">{t('agentLoop.status.quota_exhausted')}</Badge>
+                  </span>
+                )}
                 {round.implement.timedOut && (
                   <Badge tone="warning">{t('agentLoop.partialBadge')}</Badge>
+                )}
+                {round.implement.deferredFindingsCount ? (
+                  <Badge tone="neutral">{t('agentLoop.deferredBadge', { count: round.implement.deferredFindingsCount })}</Badge>
+                ) : null}
+                {round.implement.postCommandResult && (
+                  <span title={round.implement.postCommandResult.command}>
+                    <Badge tone={round.implement.postCommandResult.ok ? 'success' : 'danger'}>
+                      {round.implement.postCommandResult.ok ? t('agentLoop.postCommandOk') : t('agentLoop.postCommandFailed')}
+                    </Badge>
+                  </span>
                 )}
                 {round.implement.commitSha && (
                   <span title={round.implement.commitMessage}>
@@ -2468,7 +2545,7 @@ function RoundCard({
               </div>
             </div>
             <p className="aloop__step-summary">{round.security.summary}</p>
-            {round.security.findings.length > 0 && <FindingsListView findings={round.security.findings} />}
+            {round.security.findings.length > 0 && <FindingsListView findings={round.security.findings} onOpenImage={onOpenImage} />}
           </div>
         )}
       </div>
@@ -2476,7 +2553,36 @@ function RoundCard({
   )
 }
 
-function FindingsListView({ findings }: { findings: readonly LoopFinding[] }) {
+function FindingsListView({
+  findings,
+  onOpenImage
+}: {
+  findings: readonly LoopFinding[]
+  onOpenImage?: (relPath: string, dataUrl: string) => void
+}) {
+  const t = useT()
+  const [shotUrls, setShotUrls] = useState<Record<string, string>>({})
+
+  const imagePaths = useMemo(() => {
+    const out: string[] = []
+    for (const f of findings) {
+      if (f.screenshot && !out.includes(f.screenshot)) out.push(f.screenshot)
+      if (f.benchmarkScreenshot && !out.includes(f.benchmarkScreenshot)) out.push(f.benchmarkScreenshot)
+    }
+    return out
+  }, [findings])
+
+  useEffect(() => {
+    let cancelled = false
+    for (const imgPath of imagePaths) {
+      if (shotUrls[imgPath]) continue
+      void window.ade.invoke('agentLoop:image', imgPath).then((url) => {
+        if (!cancelled && url) setShotUrls((prev) => ({ ...prev, [imgPath]: url }))
+      }).catch(() => undefined)
+    }
+    return () => { cancelled = true }
+  }, [imagePaths])
+
   return (
     <div className="aloop__findings">
       {findings.map((f) => (
@@ -2486,10 +2592,56 @@ function FindingsListView({ findings }: { findings: readonly LoopFinding[] }) {
               {f.severity}
             </Badge>
             <Badge tone="neutral">{f.category}</Badge>
+            <strong>[{f.id}]</strong>
             <span>{f.title}</span>
             {f.file && <code className="aloop__muted">{f.file}</code>}
           </div>
+          {f.screenUrl && <div className="aloop__finding-extra">URL: {f.screenUrl}</div>}
           <p className="aloop__finding-detail">{f.detail}</p>
+          {(f.screenshot || f.benchmarkScreenshot) && (
+            <div className="aloop__finding-shots" data-testid={`agent-loop-finding-shots-${f.id}`}>
+              {f.screenshot && (
+                <div className="aloop__finding-shot">
+                  {shotUrls[f.screenshot] ? (
+                    <img
+                      src={shotUrls[f.screenshot]}
+                      alt={`${f.id}: ${f.title}`}
+                      onClick={() => onOpenImage?.(f.screenshot!, shotUrls[f.screenshot!]!)}
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      className="aloop__pill-btn"
+                      onClick={() => onOpenImage?.(f.screenshot!, '')}
+                    >
+                      {t('agentLoop.shotApp')}: {f.screenshot.split('/').pop()}
+                    </button>
+                  )}
+                  <span className="aloop__muted">{t('agentLoop.shotApp')} · {f.screenshot.split('/').pop()}</span>
+                </div>
+              )}
+              {f.benchmarkScreenshot && (
+                <div className="aloop__finding-shot">
+                  {shotUrls[f.benchmarkScreenshot] ? (
+                    <img
+                      src={shotUrls[f.benchmarkScreenshot]}
+                      alt={`${f.id} Benchmark`}
+                      onClick={() => onOpenImage?.(f.benchmarkScreenshot!, shotUrls[f.benchmarkScreenshot!]!)}
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      className="aloop__pill-btn"
+                      onClick={() => onOpenImage?.(f.benchmarkScreenshot!, '')}
+                    >
+                      {t('agentLoop.shotBenchmark')}: {f.benchmarkScreenshot.split('/').pop()}
+                    </button>
+                  )}
+                  <span className="aloop__muted">{t('agentLoop.shotBenchmark')} · {f.benchmarkScreenshot.split('/').pop()}</span>
+                </div>
+              )}
+            </div>
+          )}
           {f.benchmarkGap && <div className="aloop__finding-extra">Benchmark gap: {f.benchmarkGap}</div>}
           {f.acceptanceCriteria && <div className="aloop__finding-extra">OK when: {f.acceptanceCriteria}</div>}
         </div>

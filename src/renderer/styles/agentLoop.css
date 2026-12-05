@@ -1123,6 +1123,37 @@
   gap: 8px;
 }
 
+/* 指摘に1対1で紐づくスクリーンショットのサムネイル表示 */
+.aloop__finding-shots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.aloop__finding-shot {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-width: 260px;
+}
+
+.aloop__finding-shot img {
+  display: block;
+  width: 240px;
+  max-width: 100%;
+  height: 136px;
+  object-fit: cover;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  cursor: pointer;
+  background: var(--bg-canvas);
+}
+
+.aloop__finding-shot img:hover {
+  border-color: var(--accent-primary);
+}
+
 @media (max-width: 860px) {
   .aloop__health-row {
     grid-template-columns: minmax(0, 1fr);

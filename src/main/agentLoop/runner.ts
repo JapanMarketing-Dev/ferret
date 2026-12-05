@@ -8,6 +8,7 @@ import {
   AGENT_LOOP_LIMITS,
   applyGoalCommand,
   buildHeadlessAgentArgv,
+  detectQuotaExhausted,
   parseStreamJsonLine,
   type LoopExecutionEngine,
   type LoopRole
@@ -71,6 +72,10 @@ export interface AgentStepExecutionResult {
   durationMs: number
   aborted: boolean
   timedOut: boolean
+  /** クォータ枯渇・利用上限到達を検出して即時停止したか */
+  quotaExhausted?: boolean
+  /** クォータ枯渇メッセージ（リセット予定時刻等を含む） */
+  quotaMessage?: string
 }
 
 export type AgentStepRunner = (input: AgentStepExecutionInput) => Promise<AgentStepExecutionResult>
@@ -205,6 +210,16 @@ export const runHeadlessAgentStep: AgentStepRunner = async (input) => {
     let streamFinalText = ''
     let aborted = false
     let timedOut = false
+    let quotaMessage: string | null = null
+
+    const checkQuota = (text: string) => {
+      if (quotaMessage || aborted || timedOut) return
+      const hit = detectQuotaExhausted(text)
+      if (hit) {
+        quotaMessage = hit
+        killChildTree(child.pid)
+      }
+    }
 
     const appendBounded = (buf: string, chunk: string): string => {
       const next = buf + chunk
@@ -234,10 +249,12 @@ export const runHeadlessAgentStep: AgentStepRunner = async (input) => {
       } else {
         input.onChunk?.(chunk)
       }
+      checkQuota(stdout)
     })
     child.stderr?.on('data', (chunk: string) => {
       stderr = appendBounded(stderr, chunk)
       input.onChunk?.(chunk)
+      checkQuota(stderr)
     })
 
     const onAbort = () => {
@@ -286,13 +303,18 @@ export const runHeadlessAgentStep: AgentStepRunner = async (input) => {
       finalOutput = stderr.slice(-AGENT_LOOP_LIMITS.maxLiveLogChars)
     }
 
+    if (!quotaMessage && !aborted) {
+      quotaMessage = detectQuotaExhausted(stderr) || detectQuotaExhausted(finalOutput)
+    }
+
     return {
       output: finalOutput,
       stderr,
       exitCode,
       durationMs: Date.now() - started,
       aborted,
-      timedOut
+      timedOut,
+      ...(quotaMessage ? { quotaExhausted: true, quotaMessage } : {})
     }
   } finally {
     if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => undefined)
