@@ -795,6 +795,7 @@ export const en = {
   'update.errors.download': 'Couldn\'t download the update. Try again in a moment.',
   'update.restart.title': 'Restart now to update?',
   'update.restart.confirm': 'Restart to Update',
+  'update.restart.agentLoop': 'An Agent Loop run is in progress. Restarting stops the current step midway (resuming continues that same step).',
   'update.restart.agents': 'Terminals with a working agent: {{count}}. Restarting closes all terminals.',
   'update.restart.recording': 'The recording so far is saved before the restart.',
   'resources.otherGroup': 'Other',

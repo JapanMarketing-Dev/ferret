@@ -97,6 +97,17 @@ import {
   type LoopAcceptanceState,
   type LoopAcceptanceTest
 } from '@shared/agentLoopAcceptance'
+import {
+  AGENT_LOOP_SCREENS_FILE,
+  COVERAGE_LIMITS,
+  buildCoverageContinuationPrompt,
+  createEmptyScreenInventory,
+  mergeReportedScreens,
+  sanitizeScreenInventory,
+  summarizeCoverage,
+  type LoopScreenInventory,
+  type ReportedScreen
+} from '@shared/agentLoopCoverage'
 import { tokenizeStartupCommand } from '@shared/agentLaunch'
 import { e2eTerminalEnv, type E2ETestingPreferences } from '@shared/e2eSettings'
 import type { AgentPreferences, Project } from '@shared/types'
@@ -115,6 +126,7 @@ import {
   ensureExistingGitBranch,
   ensureProjectDeterministicE2E,
   listUntrackedFiles,
+  adoptPreexistingWork,
   prepareGitCheckpointBranch,
   probeLocalHealth,
   readFerretFeedbackOverview,
@@ -538,56 +550,12 @@ export class AgentLoopService {
         run.pendingNext = 'triage'
         resumePending = true
       } else if (latest.review && triageDone) {
-        // 前回が実装途中で止まった場合、作業ツリーに実変更が残っていれば途中成果として記録・チェックポイント保存して次ラウンドの再検証へ進める
-        const git = await readGitSnapshot(root)
-        const hasNewEdits = Boolean((git.changedFiles?.length ?? 0) > 0 && git.diffStat !== latest.context.gitDiffStat)
-        if (hasNewEdits) {
-          const roundRel = `${AGENT_LOOP_DIR}/${run.id}/round-${latest.round}`
-          const delegated = (latest.triage ? latest.triage.acceptedFindings : latest.review.findings).map((f) => ({
-            id: f.id,
-            severity: f.severity,
-            title: f.title,
-            ...(f.file ? { file: f.file } : {})
-          }))
-          const summary = `Recovered partial implementation progress from workspace (${git.changedFiles?.length ?? 0} files modified) before resuming in next round.`
-          const diffFile = git.diffSnippet
-            ? await this.writeStepDiff(root, run.id, latest.round, git.diffSnippet)
-            : null
-          const gitMode = run.gitCheckpointMode ?? 'branch'
-          const checkpoint: { sha?: string; message?: string } = gitMode !== 'off'
-            ? await createGitCheckpointCommit(root, latest.round, summary, run.baselineUntrackedFiles ?? []).catch(() => ({}))
-            : {}
-          latest.implement = {
-            agent: run.roles.implementer.agent,
-            model: run.roles.implementer.model,
-            summary,
-            filesChanged: git.changedFiles ?? [],
-            ...(git.changedFiles?.length ? { gitChangedFiles: git.changedFiles } : {}),
-            ...(delegated.length ? { delegatedFindings: delegated } : {}),
-            ...(git.diffStat ? { gitDiffStat: git.diffStat } : {}),
-            ...(git.diffSnippet ? { gitDiffSnippet: git.diffSnippet.slice(0, AGENT_LOOP_LIMITS.maxInlineDiffChars) } : {}),
-            ...(diffFile ? { diffFile } : {}),
-            ...(checkpoint.sha ? { commitSha: checkpoint.sha } : {}),
-            ...(checkpoint.message ? { commitMessage: checkpoint.message } : {}),
-            promptFile: `${roundRel}/implementer-prompt.md`,
-            resultFile: `${roundRel}/implementer-result.json`,
-            startedAt: latest.triage?.finishedAt ?? latest.review.finishedAt,
-            finishedAt: this.now().toISOString(),
-            durationMs: 0,
-            exitCode: null,
-            timedOut: true
-          }
-          const implReportFile = await this.persistImplementReport(root, run.id, latest.round, latest.implement)
-          if (implReportFile) latest.implement.reportFile = implReportFile
-          latest.finishedAt = this.now().toISOString()
-          await this.persistRoundReadme(root, run, latest).catch(() => undefined)
-          run.currentRound = latest.round + 1
-          run.pendingNext = null
-        } else {
-          run.currentRound = latest.round
-          run.pendingNext = 'implement'
-          resumePending = true
-        }
+        // 前回が実装の途中で止まった場合（アプリの再起動・停止）は、同じラウンドの実装ステップをやり直す。
+        // 作業ツリーに残った途中成果は未検証（型検査すら通らないことがある）なので、ここではコミットしない。
+        // 実装 Agent に続きから仕上げさせ、通常どおりゲート → 修復 → ロールバックの判定を通ったものだけを反映する。
+        run.currentRound = latest.round
+        run.pendingNext = 'implement'
+        resumePending = true
       } else if (!latest.review && !latest.triage && !latest.implement && !latest.security) {
         // 情報収集・レビュー完了前に中断された空ラウンドはゴミを残さず同じラウンド番号からやり直す
         run.rounds.pop()
@@ -683,6 +651,11 @@ export class AgentLoopService {
   }
 
   /** 実行中または待機中のループへ人の指示（ステアリング）を差し込む */
+  /** エージェントループが実行中か（「再起動して更新」の前の確認に使う） */
+  isRunning(): boolean {
+    return this.active !== null
+  }
+
   /** 受け入れテスト先行モード: 人間が確認事項に答える（保留していたテストが実装の対象に戻る） */
   async answerQuestion(questionId: string, answer: string): Promise<AgentLoopState> {
     const { root } = this.deps.getWorkspace()
@@ -925,16 +898,25 @@ export class AgentLoopService {
       const gitMode = run.gitCheckpointMode ?? config.gitCheckpointMode ?? 'branch'
 
       // 初回開始時に安全ブランチ＆ベースラインコミット＆既存の未追跡ファイル一覧を準備（失敗してもループは止めない）
-      if (!run.baselineUntrackedFiles) {
-        const untracked = await listUntrackedFiles(root).catch(() => [])
-        run.baselineUntrackedFiles = untracked
-      }
       if (gitMode !== 'off' && !run.workingBranch) {
         const prep: { startBranch?: string; startCommit?: string; workingBranch?: string } =
           await prepareGitCheckpointBranch(root, run.id, gitMode).catch(() => ({}))
         if (prep.startBranch) run.startBranch = prep.startBranch
         if (prep.startCommit) run.startCommit = prep.startCommit
         if (prep.workingBranch) run.workingBranch = prep.workingBranch
+      }
+      // どの状態から始めても同じ土台にそろえる: 開始時に残っている未コミットの作業（前の実行が残した新規ファイルを含む）を
+      // 最初のコミットとして取り込む。以前の版で始めて再開した実行（未追跡ファイルを除外したまま）も、ここで取り込む。
+      if (gitMode !== 'off' && run.baselineSnapshotSha === undefined && run.rounds.every((r) => !r.implement || r.finishedAt)) {
+        const adopted = await adoptPreexistingWork(root, run.id).catch(() => null)
+        if (adopted) {
+          run.baselineSnapshotSha = adopted.sha ?? ''
+          run.baselineUntrackedFiles = adopted.leftUntracked
+        }
+      }
+      if (!run.baselineUntrackedFiles) {
+        const untracked = await listUntrackedFiles(root).catch(() => [])
+        run.baselineUntrackedFiles = untracked
       }
 
       const isTimeBudgetExceeded = (): boolean => {
@@ -1083,7 +1065,13 @@ export class AgentLoopService {
           run.currentRound += 1
         } else if (nextAction === 'implement' && latest) {
           const { source, findings, summary } = combineRoundIssues(latest)
-          await this.runImplementStep(root, run, latest, source, findings, summary, extraEnv, signal, { useGoalCommand, executionEngine })
+          const leftover = await readGitSnapshot(root).catch(() => null)
+          const leftoverCount = leftover && leftover.diffStat !== latest.context.gitDiffStat ? (leftover.changedFiles?.length ?? 0) : 0
+          await this.runImplementStep(root, run, latest, source, findings, summary, extraEnv, signal, {
+            useGoalCommand,
+            executionEngine,
+            ...(leftoverCount > 0 ? { interruptedResume: { changedFiles: leftoverCount } } : {})
+          })
           if (signal.aborted) return
           if (config.securityMode === 'every-round' && source === 'review') {
             const sec = await this.runSecurityStep(root, run, latest, extraEnv, signal, { useGoalCommand, executionEngine })
@@ -1503,7 +1491,15 @@ export class AgentLoopService {
             (prevRound?.implement?.deferredFindingsCount ?? 0) > 0
             || (prevRound?.implement?.remainingItems?.length ?? 0) > 0
           )
-          const skipChromeThisRound = useMainTriage && (
+          // Chrome を省いてよいのは「直前の本物のレビューが全部を見終えていて、残りは既知の指摘の消化だけ」のときに限る。
+          // 受け入れテスト先行では、実装だけのラウンドは 1.4 で先に分岐済みなので、ここへ来たラウンドは必ず Chrome で見る
+          // （省くと、同期直後の画面を誰も見ないまま進み、次の受け入れテストも書かれない）。
+          const lastRealReview = [...run.rounds.slice(0, -1)].reverse().find((r) => r.review && !r.e2eSkippedChrome)?.review
+          const reviewLeftBlindSpots = Boolean(
+            (lastRealReview?.uncheckedItems?.length ?? 0) > 0
+            || (lastRealReview?.coverage?.unvisited.length ?? 0) > 0
+          )
+          const skipChromeThisRound = useMainTriage && run.loopMode !== 'acceptance-first' && !reviewLeftBlindSpots && (
             cadence === 'final-only'
             || (cadence === 'smart' && run.currentRound > 1 && prevHasRemainingQueue)
           )
@@ -1791,7 +1787,10 @@ export class AgentLoopService {
     const knowledge = await this.readKnowledge(root)
     const acceptanceMode = run.loopMode === 'acceptance-first'
     const acceptanceBefore = acceptanceMode ? await this.readAcceptance(root) : null
+    const screensDirRel = `${roundRel}/screens`
+    const coverageBefore = opts?.useChrome ? await this.readScreens(root) : null
     const prompt = buildReviewerPrompt({
+      ...(coverageBefore ? { coverage: { inventory: coverageBefore, runId: run.id, screensDir: screensDirRel } } : {}),
       ...(acceptanceBefore
         ? {
             acceptance: {
@@ -1879,6 +1878,93 @@ export class AgentLoopService {
         throw new NetworkInterruptedError('reviewer', roleCfg.agent, roleCfg.model, netErr)
       }
     }
+
+    // 全画面の確認: 申告ではなく、スクショのある画面だけを「見た」と数えて一覧と照合する。
+    // 見残しがあれば、同じラウンドの中でその画面だけを見に戻らせる（一部の画面だけ見て終わらせない）。
+    let coverageSummary: ReturnType<typeof summarizeCoverage> | undefined
+    let coverageContinued = false
+    if (coverageBefore && !parsed.parseFallback && (parsed.screens.length > 0 || coverageBefore.screens.length > 0)) {
+      const applyReport = async (inv: LoopScreenInventory, reported: readonly ReportedScreen[]) => {
+        const proven = new Set<string>()
+        for (const r of reported) {
+          if (r.visited && r.screenshot && await this.screenshotExists(root, screensDirRel, r.screenshot)) proven.add(r.screenshot)
+        }
+        return mergeReportedScreens(inv, reported, { runId: run.id, round: roundObj.round, now: this.now().toISOString(), provenScreenshots: proven })
+      }
+      let merged = await applyReport(await this.readScreens(root), parsed.screens)
+      let inventory = merged.inventory
+      let unproven = merged.unproven
+      await this.writeScreens(root, inventory)
+      coverageSummary = summarizeCoverage(inventory, run.id, { unproven })
+      for (let i = 0; i < COVERAGE_LIMITS.maxContinuationsPerRound; i++) {
+        if (coverageSummary.unvisited.length === 0 || execRes.timedOut || signal.aborted) break
+        coverageContinued = true
+        const missing = new Set(coverageSummary.unvisited)
+        const contPromptFile = `${roundRel}/reviewer-coverage-prompt.md`
+        const contResultFile = `${roundRel}/reviewer-coverage-result.json`
+        const contPrompt = buildCoverageContinuationPrompt({
+          projectName: run.projectName,
+          round: roundObj.round,
+          screens: inventory.screens.filter((sc) => missing.has(sc.id)),
+          unproven,
+          screensDir: screensDirRel,
+          resultFile: contResultFile
+        })
+        await this.writeStepPrompt(root, contPromptFile, contPrompt)
+        this.startLiveLog(run.id, roundObj.round, 'reviewer', roleCfg.agent, roleCfg.model, this.now().toISOString(), {
+          promptFile: contPromptFile,
+          resultFile: contResultFile,
+          engine: opts?.executionEngine
+        })
+        const contRes = await this.runner({
+          agent: roleCfg.agent,
+          role: 'reviewer',
+          model: roleCfg.model,
+          extraArgs: roleCfg.extraArgs,
+          prompt: contPrompt,
+          cwd: root,
+          agentsPrefs: this.deps.getAgentPrefs(),
+          extraEnv,
+          useChrome: !!opts?.useChrome,
+          useGoalCommand: !!opts?.useGoalCommand,
+          executionEngine: opts?.executionEngine,
+          promptFile: contPromptFile,
+          resultFile: contResultFile,
+          signal,
+          onChunk: (chunk) => this.appendLiveLog('reviewer', chunk),
+          onPtyReady: (ptyId) => this.setLiveLogPty('reviewer', ptyId),
+          registerControls: (ctrl) => this.stepControls.set('reviewer', ctrl)
+        })
+        this.stepControls.delete('reviewer')
+        this.clearLiveLogs('reviewer')
+        if (contRes.aborted) throw new Error('Aborted')
+        const contParsed = parseStepVerdict(contRes.output, 'reviewer')
+        if (contParsed.parseFallback) break
+        merged = await applyReport(inventory, contParsed.screens)
+        inventory = merged.inventory
+        unproven = merged.unproven
+        await this.writeScreens(root, inventory)
+        coverageSummary = summarizeCoverage(inventory, run.id, { unproven })
+        // 見に戻って見つけた指摘・死角を、このラウンドのレビュー結果へ足す
+        const usedIds = new Set(parsed.findings.map((f) => f.id))
+        for (const f of contParsed.findings) {
+          const id = usedIds.has(f.id) ? `COV-${f.id}` : f.id
+          usedIds.add(id)
+          parsed.findings.push({ ...f, id })
+        }
+        for (const u of contParsed.uncheckedItems) if (!parsed.uncheckedItems.includes(u)) parsed.uncheckedItems.push(u)
+        if (contParsed.verdict === 'needs_changes') parsed.verdict = 'needs_changes'
+      }
+      // それでも見ていない画面は、死角として次のラウンドと精査へ必ず引き継ぐ（見ていないものを OK にしない）
+      for (const id of coverageSummary.unvisited.slice(0, 12)) {
+        const note = `Screen ${id} — not reviewed this round even after Ferret sent the reviewer back — make it reachable in the local app (seed data, account, route) or remove it if it is dead`
+        if (parsed.uncheckedItems.length < 30) parsed.uncheckedItems.push(note)
+      }
+      if (coverageSummary.unvisited.length > 0 && parsed.verdict === 'ok') {
+        parsed.verdict = 'needs_changes'
+        parsed.summary = `${parsed.summary} [Not approved: ${coverageSummary.unvisited.length} screen(s) were not reviewed.]`
+      }
+    }
     // 指摘に紐づくスクショパスを正規化し、Chrome レビューで screens/ に保存された全画像も取り込む
     const enrichedFindings = enrichFindingsWithRoundScreenshots(parsed.findings, roundRel)
     const discoveredShots = await collectSavedRoundScreenshots(
@@ -1944,6 +2030,8 @@ export class AgentLoopService {
       ...(parsed.checkedItems.length > 0 ? { checkedItems: parsed.checkedItems } : {}),
       ...(parsed.uncheckedItems.length > 0 ? { uncheckedItems: parsed.uncheckedItems } : {}),
       ...(parsed.understandings.length > 0 ? { understandings: parsed.understandings } : {}),
+      ...(coverageSummary ? { coverage: coverageSummary } : {}),
+      ...(coverageContinued ? { coverageContinued: true } : {}),
       startedAt,
       finishedAt: this.now().toISOString(),
       durationMs: execRes.durationMs,
@@ -2116,6 +2204,7 @@ export class AgentLoopService {
       useGoalCommand?: boolean
       executionEngine?: LoopExecutionEngine
       rollbackRedo?: { round: number; reason: string; failedPatchFile?: string; gateOutputTail?: string; infraHint?: string | null }
+      interruptedResume?: { changedFiles: number }
     }
   ): Promise<LoopImplementResult> {
     await this.syncSteeringFromDisk(root, run)
@@ -2182,7 +2271,8 @@ export class AgentLoopService {
     }
     const prompt = buildImplementerPrompt({
       ...promptInput,
-      ...(opts?.rollbackRedo ? { rollbackRedo: opts.rollbackRedo } : {})
+      ...(opts?.rollbackRedo ? { rollbackRedo: opts.rollbackRedo } : {}),
+      ...(opts?.interruptedResume ? { interruptedResume: opts.interruptedResume } : {})
     })
 
     await this.writeStepPrompt(root, promptFile, prompt)
@@ -3367,6 +3457,44 @@ export class AgentLoopService {
         return ''
       }
     })
+  }
+
+  private async readScreens(root: string): Promise<LoopScreenInventory> {
+    return this.withIoLock(root, async () => {
+      const file = join(root, ...AGENT_LOOP_SCREENS_FILE.split('/'))
+      try {
+        assertContained(root, file)
+        const raw = await readFileNoFollow(file, 'utf8', { maxBytes: 1024 * 1024 })
+        return sanitizeScreenInventory(JSON.parse(raw))
+      } catch {
+        return createEmptyScreenInventory()
+      }
+    })
+  }
+
+  private async writeScreens(root: string, inventory: LoopScreenInventory): Promise<void> {
+    return this.withIoLock(root, async () => {
+      const dir = join(root, ...AGENT_LOOP_DIR.split('/'))
+      const file = join(root, ...AGENT_LOOP_SCREENS_FILE.split('/'))
+      await ensureGitExclude(root).catch(() => undefined)
+      await mkdirContained(dir, { root })
+      assertContained(root, file)
+      await this.writeTextSafe(file, `${JSON.stringify(inventory, null, 2)}\n`)
+    })
+  }
+
+  /** レビュー Agent が申告したスクショが、このラウンドの screens フォルダに実在するか（外のパスは数えない） */
+  private async screenshotExists(root: string, screensDirRel: string, reported: string): Promise<boolean> {
+    try {
+      const name = reported.replace(/\\/g, '/').split('/').pop() ?? ''
+      if (!name || name === '.' || name === '..') return false
+      const file = join(root, ...screensDirRel.split('/'), name)
+      assertContained(root, file)
+      const st = await lstat(file)
+      return st.isFile() && st.size > 0
+    } catch {
+      return false
+    }
   }
 
   private async readAcceptance(root: string): Promise<LoopAcceptanceState> {

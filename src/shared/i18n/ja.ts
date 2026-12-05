@@ -789,6 +789,7 @@ export const ja: Messages = {
   'update.errors.download': 'アップデートをダウンロードできませんでした。少し待ってからもう一度お試しください。',
   'update.restart.title': '再起動して更新しますか？',
   'update.restart.confirm': '再起動して更新',
+  'update.restart.agentLoop': 'エージェントループが実行中です。再起動すると進行中のステップが途中で止まります（再開すると、同じステップを続きからやり直します）。',
   'update.restart.agents': '{{count}} 個のターミナルで Agent が作業中です。再起動するとターミナルはすべて閉じます。',
   'update.restart.recording': 'ここまでの録画は、再起動の前に保存します。',
   'resources.otherGroup': 'その他',

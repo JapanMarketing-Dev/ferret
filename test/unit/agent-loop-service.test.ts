@@ -1381,10 +1381,14 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
     expect(reviewerPrompts[1]).toContain('SUCCEEDED')
     expect(reviewerPrompts[1]).toContain(round1Impl.commitSha!)
 
-    // Git チェックポイントに app.txt のみが入り、開始前からあった unrelated_notes.md が巻き込まれていないこと
+    // ラウンドのチェックポイントには app.txt のみが入る。開始前からあった未追跡ファイルは、開始時の取り込みコミットに入っている
+    // （以後のコミットがそれだけでビルドできるように。ラウンドの変更とは混ぜない）
     const { stdout: committedFiles } = await execFileAsync('git', ['show', '--name-only', '--pretty=format:', 'HEAD'], { cwd: root })
     expect(committedFiles).toContain('app.txt')
     expect(committedFiles).not.toContain('unrelated_notes.md')
+    const { stdout: tracked } = await execFileAsync('git', ['ls-files'], { cwd: root })
+    expect(tracked).toContain('unrelated_notes.md')
+    expect(done.runs[0]!.baselineSnapshotSha).toBeTruthy()
   })
 
   it('ブラウザレビューで保存した全スクショを自動取り込みし、指摘×スクショ1対1紐づけを Main 精査・Implementer・README.md まで引き継ぐ', async () => {
@@ -2103,6 +2107,7 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
       goal: 'E2E-first final-only Chrome cadence test',
       verifyCommand: 'npx e2e run --strict-cache',
       chromeReviewCadence: 'final-only',
+      loopMode: 'review-fix',
       securityMode: 'off',
       useMainAgentTriage: true,
       gitCheckpointMode: 'off'
@@ -2487,4 +2492,227 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
     expect((await app()).replace(/\r\n/g, '\n')).toBe('export const price = 2000\nexport const banner = true\n')
     expect(done.acceptance?.tests.map((t) => [t.id, t.status])).toEqual([['AT-price', 'passing']])
   }, 60_000)
+
+  it('どこから始めても同じ土台: 開始時の未コミット作業を取り込み、秘密らしいファイルは取り込まず、以後のコミットがそれだけで成り立つ', async () => {
+    const { root, project } = await makeWorkspace()
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: root })
+    await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: root })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: root })
+    await writeFile(join(root, 'app.ts'), 'export const price = 1000\n')
+    await execFileAsync('git', ['add', 'app.ts'], { cwd: root })
+    await execFileAsync('git', ['commit', '-m', 'init'], { cwd: root })
+    // 前の実行が途中で止まって残した状態: 追跡済みファイルの変更 + 新規ファイル + 秘密情報
+    await writeFile(join(root, 'app.ts'), 'import { fee } from "./lib/fee"\nexport const price = fee\n')
+    await mkdir(join(root, 'lib'), { recursive: true })
+    await writeFile(join(root, 'lib', 'fee.ts'), 'export const fee = 1000\n')
+    await writeFile(join(root, '.env.local'), 'SECRET=1\n')
+
+    const ok = (output: string) => ({ output, stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false })
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => {},
+      emitLog: () => {},
+      discoverModels: async () => ({}),
+      runDeterministicTools: async () => [],
+      runDeterministicGate: async (_root, command) => ({ command, ok: true, exitCode: 0, durationMs: 5, outputTail: 'Tests  1 passed' }),
+      runner: async (opts) => {
+        const landed = (await readFile(join(root, 'lib', 'fee.ts'), 'utf8')).includes('2000')
+        if (opts.role === 'reviewer') {
+          return landed
+            ? ok('<ferret_verdict>{"verdict":"ok","valueProofScore":95,"summary":"ok","findings":[]}</ferret_verdict>')
+            : ok('<ferret_verdict>{"verdict":"needs_changes","valueProofScore":60,"summary":"Fix fee","findings":[{"id":"F1","severity":"high","category":"bug","title":"Fix fee","detail":"d"}]}</ferret_verdict>')
+        }
+        if (opts.role === 'main') {
+          return landed
+            ? ok('<ferret_triage>{"verdict":"ok","allHumanValuesSatisfied":true,"summary":"ok","acceptedFindings":[],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>')
+            : ok('<ferret_triage>{"verdict":"needs_changes","allHumanValuesSatisfied":false,"summary":"Fix F1","acceptedFindings":[{"id":"F1","severity":"high","category":"bug","title":"Fix fee","detail":"d"}],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>')
+        }
+        await writeFile(join(root, 'lib', 'fee.ts'), 'export const fee = 2000\n')
+        return ok('<ferret_fix>{"summary":"Fixed fee","filesChanged":["lib/fee.ts"]}</ferret_fix>')
+      }
+    })
+    await service.start({ goal: 'Dirty start', verifyCommand: 'npm test', chromeReviewCadence: 'every-round', securityMode: 'off', gitCheckpointMode: 'branch' })
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved', 50_000)
+    const run = done.runs[0]!
+    expect(run.baselineSnapshotSha).toBeTruthy()
+    expect(run.baselineUntrackedFiles).toEqual(['.env.local'])
+    // HEAD だけを取り出しても、import 先の新規ファイルがそろっている（クリーンな checkout で成り立つ）
+    const { stdout: tracked } = await execFileAsync('git', ['ls-files'], { cwd: root })
+    expect(tracked.split(/\r?\n/)).toEqual(expect.arrayContaining(['app.ts', 'lib/fee.ts']))
+    expect(tracked).not.toContain('.env.local')
+    const { stdout: headFee } = await execFileAsync('git', ['show', 'HEAD:lib/fee.ts'], { cwd: root })
+    expect(headFee).toContain('2000')
+    const { stdout: status } = await execFileAsync('git', ['status', '--porcelain'], { cwd: root })
+    expect(status.trim().split(/\r?\n/).filter((l) => l && !l.includes('.env.local'))).toEqual([])
+    const { stdout: log } = await execFileAsync('git', ['log', '--format=%s'], { cwd: root })
+    expect(log).toContain('snapshot of uncommitted work found at the start of run')
+  }, 60_000)
+
+  it('実装の途中で中断されたら、再開時に未検証の途中成果をコミットせず、同じ実装ステップを続きからやり直してゲートを通ったものだけ反映する', async () => {
+    const { root, project } = await makeWorkspace()
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: root })
+    await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: root })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: root })
+    await writeFile(join(root, 'app.ts'), 'export const price = 1000\n')
+    await execFileAsync('git', ['add', 'app.ts'], { cwd: root })
+    await execFileAsync('git', ['commit', '-m', 'init'], { cwd: root })
+
+    const ok = (output: string) => ({ output, stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false })
+    const app = (): Promise<string> => readFile(join(root, 'app.ts'), 'utf8')
+    let implStarted!: () => void
+    const implStartedPromise = new Promise<void>((resolve) => { implStarted = resolve })
+    const implPrompts: string[] = []
+    const makeService = (interruptFirstImpl: boolean) => new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => {},
+      emitLog: () => {},
+      discoverModels: async () => ({}),
+      runDeterministicTools: async () => [],
+      // 壊れた途中状態（BROKEN を含む）では型検査が落ちる
+      runDeterministicGate: async (_root, command) => {
+        const good = !(await app()).includes('BROKEN')
+        return { command, ok: good, exitCode: good ? 0 : 1, durationMs: 5, outputTail: good ? 'Tests  1 passed' : 'error TS2322' }
+      },
+      runner: async (opts) => {
+        const landed = (await app()).includes('2000') && !(await app()).includes('BROKEN')
+        if (opts.role === 'reviewer') {
+          return landed
+            ? ok('<ferret_verdict>{"verdict":"ok","valueProofScore":95,"summary":"ok","findings":[]}</ferret_verdict>')
+            : ok('<ferret_verdict>{"verdict":"needs_changes","valueProofScore":60,"summary":"Fix price","findings":[{"id":"F1","severity":"high","category":"bug","title":"Fix price","detail":"d"}]}</ferret_verdict>')
+        }
+        if (opts.role === 'main') {
+          return landed
+            ? ok('<ferret_triage>{"verdict":"ok","allHumanValuesSatisfied":true,"summary":"ok","acceptedFindings":[],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>')
+            : ok('<ferret_triage>{"verdict":"needs_changes","allHumanValuesSatisfied":false,"summary":"Fix F1","acceptedFindings":[{"id":"F1","severity":"high","category":"bug","title":"Fix price","detail":"d"}],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>')
+        }
+        implPrompts.push(opts.prompt)
+        if (interruptFirstImpl) {
+          // 編集の途中（型検査が通らない状態）でアプリが再起動された
+          await writeFile(join(root, 'app.ts'), 'export const price = 2000 BROKEN\n')
+          implStarted()
+          await new Promise<void>((resolve) => opts.signal.addEventListener('abort', () => resolve(), { once: true }))
+          return { output: '', stderr: '', exitCode: null, durationMs: 10, aborted: true, timedOut: false }
+        }
+        await writeFile(join(root, 'app.ts'), 'export const price = 2000\n')
+        return ok('<ferret_fix>{"summary":"Finished the price fix","filesChanged":["app.ts"]}</ferret_fix>')
+      }
+    })
+
+    const service1 = makeService(true)
+    await service1.start({ goal: 'Interrupted implement', verifyCommand: 'npm test', rollbackOnRegression: true, chromeReviewCadence: 'every-round', securityMode: 'off', gitCheckpointMode: 'branch' })
+    await implStartedPromise
+    await service1.shutdown()
+    const headBefore = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: root })).stdout.trim()
+
+    const service2 = makeService(false)
+    const stoppedState = await service2.getState()
+    const runId = stoppedState.runs[0]!.id
+    await service2.resumeRun(runId)
+    const done = await waitForStatus(service2, (s) => s.runs[0]?.status === 'approved', 50_000)
+    const run = done.runs[0]!
+    // 壊れた途中成果を載せたコミットは、履歴のどこにも無い
+    const { stdout: history } = await execFileAsync('git', ['log', '-p', '--format=%s', `${headBefore}..HEAD`], { cwd: root })
+    expect(history).not.toContain('BROKEN')
+    expect(history).not.toContain('Recovered partial')
+    // 同じラウンドの実装ステップを続きからやり直し、ゲートを通ってから反映している
+    expect(run.rounds[0]!.implement?.summary).toBe('Finished the price fix')
+    expect(run.rounds[0]!.implement?.timedOut).toBeFalsy()
+    expect(run.rounds[0]!.qualityGate?.passed).toBe(true)
+    expect(implPrompts[1]).toContain('RESUME AFTER INTERRUPTION')
+    expect((await app()).replace(/\r\n/g, '\n')).toBe('export const price = 2000\n')
+  }, 60_000)
+
+  it('全画面の確認: 見残した画面があれば同じラウンドで見に戻らせ、スクショの無い申告は数えず、見ていない画面が残る間は承認しない', async () => {
+    const { root, project } = await makeWorkspace()
+    const ok = (output: string) => ({ output, stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false })
+    const reviewerPrompts: string[] = []
+    const shot = async (prompt: string, name: string): Promise<string> => {
+      const dir = /`([^`]*\/screens)\/`/.exec(prompt)![1]!
+      await mkdir(join(root, ...dir.split('/')), { recursive: true })
+      await writeFile(join(root, ...dir.split('/'), name), 'jpeg-bytes')
+      return `${dir}/${name}`
+    }
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => {},
+      emitLog: () => {},
+      discoverModels: async () => ({}),
+      runDeterministicTools: async () => [],
+      runner: async (opts) => {
+        if (opts.role === 'main') {
+          return ok('<ferret_triage>{"verdict":"ok","allHumanValuesSatisfied":true,"summary":"ok","acceptedFindings":[],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>')
+        }
+        if (opts.role !== 'reviewer') return ok('<ferret_fix>{"summary":"noop","filesChanged":[]}</ferret_fix>')
+        reviewerPrompts.push(opts.prompt)
+        if (reviewerPrompts.length === 1) {
+          // 1回目: 4画面のうちホームだけを見て、設定は「見た」と言うがスクショ無し、管理は優先度を理由に飛ばす
+          return ok(`<ferret_verdict>${JSON.stringify({
+            verdict: 'ok',
+            valueProofScore: 95,
+            summary: 'Looks fine',
+            findings: [],
+            screenInventory: [
+              { id: '/', title: 'Home', visited: true, screenshot: await shot(opts.prompt, 'home.jpg') },
+              { id: '/settings', title: 'Settings', visited: true, screenshot: 'settings-not-saved.jpg' },
+              { id: '/admin', title: 'Admin', visited: false },
+              { id: '/billing', title: 'Billing', visited: false, blockedBy: 'needs a real payment' }
+            ]
+          })}</ferret_verdict>`)
+        }
+        // 見に戻った回: 残りの2画面を見て、設定で不具合を1件見つける
+        return ok(`<ferret_verdict>${JSON.stringify({
+          verdict: 'ok',
+          summary: 'Covered the rest',
+          findings: [],
+          screenInventory: [
+            { id: '/settings', visited: true, screenshot: await shot(opts.prompt, 'settings.jpg') },
+            { id: '/admin', visited: true, screenshot: await shot(opts.prompt, 'admin.jpg') }
+          ]
+        })}</ferret_verdict>`)
+      }
+    })
+    await service.start({ goal: 'Coverage', useChrome: true, chromeReviewCadence: 'every-round', securityMode: 'off', gitCheckpointMode: 'off', enforceDeterministicGate: false })
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved', 20_000)
+    const review = done.runs[0]!.rounds[0]!.review!
+    expect(reviewerPrompts).toHaveLength(2)
+    expect(reviewerPrompts[0]).toContain('Full Screen Coverage')
+    expect(reviewerPrompts[1]).toContain('Coverage continuation')
+    expect(reviewerPrompts[1]).toContain('`/settings`')
+    expect(reviewerPrompts[1]).toContain('`/admin`')
+    expect(reviewerPrompts[1]).not.toContain('`/billing`')
+    expect(review.coverageContinued).toBe(true)
+    expect(review.coverage).toMatchObject({ total: 4, visited: 3, blocked: 1, unvisited: [] })
+    const screens = JSON.parse(await readFile(join(root, '.ferret', 'agent-loop', 'screens.json'), 'utf8'))
+    expect(screens.screens.map((s: { id: string }) => s.id)).toEqual(['/', '/settings', '/admin', '/billing'])
+  }, 30_000)
+
+  it('全画面の確認: 見に戻らせても見ていない画面が残るなら、レビューが OK でも承認せず、死角として引き継ぐ', async () => {
+    const { root, project } = await makeWorkspace()
+    const ok = (output: string) => ({ output, stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false })
+    let reviewerCalls = 0
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => {},
+      emitLog: () => {},
+      discoverModels: async () => ({}),
+      runDeterministicTools: async () => [],
+      runner: async (opts) => {
+        if (opts.role === 'main') return ok('<ferret_triage>{"verdict":"needs_changes","allHumanValuesSatisfied":false,"summary":"coverage gap","acceptedFindings":[],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>')
+        if (opts.role !== 'reviewer') return ok('<ferret_fix>{"summary":"noop","filesChanged":[]}</ferret_fix>')
+        reviewerCalls += 1
+        return ok('<ferret_verdict>{"verdict":"ok","valueProofScore":95,"summary":"fine","findings":[],"screenInventory":[{"id":"/admin","title":"Admin","visited":false}]}</ferret_verdict>')
+      }
+    })
+    await service.start({ goal: 'Coverage gap', useChrome: true, maxRounds: 1, chromeReviewCadence: 'every-round', securityMode: 'off', gitCheckpointMode: 'off', enforceDeterministicGate: false })
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'max_rounds', 20_000)
+    const review = done.runs[0]!.rounds[0]!.review!
+    expect(reviewerCalls).toBe(2)
+    expect(review.verdict).toBe('needs_changes')
+    expect(review.coverage?.unvisited).toEqual(['/admin'])
+    expect(review.uncheckedItems?.join('\n')).toContain('Screen /admin')
+  }, 30_000)
 })

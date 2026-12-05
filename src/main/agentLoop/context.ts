@@ -41,6 +41,8 @@ import { assertContained, mkdirContained, readFileNoFollow, writeFileNoFollow } 
 import { ensureGitExclude } from '../sessions/gitexclude'
 
 const execFileAsync = promisify(execFile)
+/** これより古い画面キャッシュは、ラウンドの確認材料として渡さない */
+const STALE_SCREEN_CACHE_MS = 6 * 60 * 60 * 1000
 
 export interface LoopContextCollectorDeps {
   /** 内蔵ブラウザの見えているタブを撮影する（JPEG バイト列と URL/title）。撮れなければ null */
@@ -214,6 +216,81 @@ export async function prepareGitCheckpointBranch(
       startCommit
     }
   }
+}
+
+/** 秘密情報や巨大な生成物らしい未追跡ファイル（開始時の取り込みから外す） */
+const ADOPT_SKIP_PATTERN = /(^|\/)(\.env(\..*)?|\.dev\.vars|\.npmrc|id_rsa[^/]*|id_ed25519[^/]*|credentials[^/]*\.json|service-account[^/]*\.json)$|\.(pem|key|p12|pfx|keystore|jks|mobileprovision|sqlite|sqlite3|db|log|zip|tar|gz|tgz|dmg|exe|mp4|mov)$/i
+
+/**
+ * どの状態からループを始めても、コミットがそれだけでビルドできるようにする。
+ * 開始時に作業ツリーへ残っている未コミットの作業（前の実行が止まって残した新規ファイルを含む）を、
+ * ループ用ブランチの最初のコミットとして取り込む。
+ * 取り込まないと、その新規ファイルは「最初からあった無関係なファイル」として以後ずっとコミットから外れ、
+ * それを import するコードだけがコミットされて、クリーンな checkout ではビルドできない履歴になる。
+ * 秘密情報・巨大なファイルらしいものは取り込まず、その一覧を返す（以後もコミットと削除の対象から外す）。
+ */
+export async function adoptPreexistingWork(
+  root: string,
+  runId: string
+): Promise<{ sha?: string; leftUntracked: string[] }> {
+  const untracked = await listUntrackedFiles(root).catch(() => [] as string[])
+  if (!(await hasGitMarker(root))) return { leftUntracked: untracked }
+  const git = await trustedGit(root).catch(() => null)
+  if (!git) return { leftUntracked: untracked }
+  await ensureGitExclude(root).catch(() => undefined)
+  const run = async (args: string[]): Promise<{ ok: boolean; stdout: string }> => {
+    try {
+      const { stdout } = await execFileAsync(git, [...AUTOMATIC_GIT_CONFIG, ...args], {
+        cwd: root,
+        timeout: 30_000,
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true
+      })
+      return { ok: true, stdout: stdout.trim() }
+    } catch {
+      return { ok: false, stdout: '' }
+    }
+  }
+  const status = await run(['status', '--porcelain'])
+  if (!status.ok || !status.stdout) return { leftUntracked: [] }
+
+  const skip: string[] = []
+  for (const rel of untracked) {
+    const norm = rel.replace(/\\/g, '/')
+    if (norm.startsWith('-') || ADOPT_SKIP_PATTERN.test(norm)) {
+      skip.push(rel)
+      continue
+    }
+    try {
+      const st = await lstat(join(root, ...norm.split('/')))
+      if (!st.isFile() || st.size > 5 * 1024 * 1024) skip.push(rel)
+    } catch {
+      skip.push(rel)
+    }
+  }
+  if (!(await run(['add', '-A'])).ok) return { leftUntracked: untracked }
+  for (let i = 0; i < skip.length; i += 80) {
+    await run(['reset', '-q', 'HEAD', '--', ...skip.slice(i, i + 80)])
+  }
+  const staged = await run(['diff', '--cached', '--name-only'])
+  if (!staged.ok || !staged.stdout.trim()) return { leftUntracked: skip }
+  const safeId = runId.replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 48)
+  const message = `ferret(loop): snapshot of uncommitted work found at the start of run ${safeId}`
+  let committed = await run(['-c', 'commit.gpgsign=false', 'commit', '--no-verify', '-m', message])
+  if (!committed.ok) {
+    committed = await run([
+      '-c', 'commit.gpgsign=false',
+      '-c', 'user.name=Ferret Agent Loop',
+      '-c', 'user.email=ferret-loop@local',
+      'commit', '--no-verify', '-m', message
+    ])
+  }
+  if (!committed.ok) {
+    await run(['reset', '-q'])
+    return { leftUntracked: untracked }
+  }
+  const sha = await run(['rev-parse', '--short', 'HEAD'])
+  return { ...(sha.ok && sha.stdout ? { sha: sha.stdout } : {}), leftUntracked: skip }
 }
 
 /** 再開時に元の安全ブランチ（workingBranch）が存在し別ブランチに居る場合だけ自動で戻す */
@@ -721,6 +798,9 @@ export async function collectLoopRoundContext(input: {
       let n = 0
       for (const page of [...index.pages].reverse()) {
         if (appShots.length >= 4) break
+        // 古いキャッシュを「このラウンドの画面」として渡さない（数日前の画面を最新として読ませてしまう）
+        const capturedMs = Date.parse(page.capturedAt || '')
+        if (!Number.isFinite(capturedMs) || Date.parse(collectedAt) - capturedMs > STALE_SCREEN_CACHE_MS) continue
         if (seenUrls.has(page.url)) continue
         if (!page.file || page.file.includes('..')) continue
         const src = join(screensDir, ...page.file.split('/'))
@@ -743,6 +823,8 @@ export async function collectLoopRoundContext(input: {
     } else if (appShots.length === 0) {
       const latestPath = join(screensDir, SCREENS_LATEST)
       try {
+        const latestStat = await lstat(latestPath)
+        if (Date.parse(collectedAt) - latestStat.mtimeMs > STALE_SCREEN_CACHE_MS) throw new Error('stale screen cache')
         const bytes = await readFileNoFollow(latestPath, null, { maxBytes: 4 * 1024 * 1024 })
         const fileName = 'app-latest.jpg'
         const rel = `${shotsDirRel}/${fileName}`

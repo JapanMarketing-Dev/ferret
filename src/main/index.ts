@@ -2492,14 +2492,16 @@ async function confirmRestartForUpdate(): Promise<boolean> {
   const states = await Promise.all((terminals?.list() ?? []).map((info) => terminals!.agentState(info.id).catch(() => null)))
   const busy = states.filter((s) => s && (s.state === 'working' || s.state === 'blocked')).length
   const recordingNow = !!recording && recording.status.state !== 'idle'
-  if (busy === 0 && !recordingNow) return true
+  // エージェントループの実行中に再起動すると、進行中のステップ（数十分の実装など）が途中で切れる
+  const loopRunning = agentLoopService?.isRunning() === true
+  if (busy === 0 && !recordingNow && !loopRunning) return true
   const options = {
     type: 'question' as const,
     buttons: [t('update.restart.confirm'), t('common.cancel')],
     defaultId: 1,
     cancelId: 1,
     message: t('update.restart.title'),
-    detail: [busy > 0 ? t('update.restart.agents', { count: busy }) : '', recordingNow ? t('update.restart.recording') : ''].filter(Boolean).join('\n')
+    detail: [loopRunning ? t('update.restart.agentLoop') : '', busy > 0 ? t('update.restart.agents', { count: busy }) : '', recordingNow ? t('update.restart.recording') : ''].filter(Boolean).join('\n')
   }
   const { response } = mainWindow && !mainWindow.isDestroyed() ? await dialog.showMessageBox(mainWindow, options) : await dialog.showMessageBox(options)
   return response === 0

@@ -14,6 +14,15 @@ import {
   type LoopAcceptanceTest,
   type LoopMode
 } from './agentLoopAcceptance'
+import {
+  COVERAGE_VERDICT_FIELDS,
+  formatCoverageLine,
+  formatCoveragePromptBlock,
+  parseReportedScreens,
+  type LoopCoverageSummary,
+  type LoopScreenInventory,
+  type ReportedScreen
+} from './agentLoopCoverage'
 
 /**
  * 自律マルチエージェント・ループ（メイン Agent 統括 × サブエージェントによる Chrome レビュー → 精査 → 実装 → 再レビュー）。
@@ -324,6 +333,10 @@ export interface LoopStepResult {
   findings: LoopFinding[]
   lessons: string[]
   /** 実際に検証した画面・機能・ベンチマークの一覧（人間が検証範囲を確認するため） */
+  /** 全画面の確認状況（Ferret がスクショの有無で照合した結果） */
+  coverage?: LoopCoverageSummary
+  /** 見残しがあり、同じラウンドの中で見に戻らせたか */
+  coverageContinued?: boolean
   checkedItems?: string[]
   /** 実際には動かせなかった中核フロー（死角）と理由 */
   uncheckedItems?: string[]
@@ -643,6 +656,8 @@ export interface LoopRun {
   summaryFile?: string
   /** 実行中に OS スリープ防止（Wake Lock）が有効か */
   wakeLockActive?: boolean
+  /** 開始時に作業ツリーに残っていた未コミットの作業を、最初のコミットとして取り込み済みか（取り込んだコミット。無ければ空文字） */
+  baselineSnapshotSha?: string
   executionMode: LoopExecutionMode
   securityMode: LoopSecurityMode
   useGoalCommand?: boolean
@@ -1645,6 +1660,8 @@ export interface ParsedVerdict {
   understandings: string[]
   /** 受け入れテスト先行モードで、レビュー Agent が書いたテスト・確認事項・取り下げ */
   acceptance: AuthoredAcceptance
+  /** 全画面の一覧と、今回見た画面（スクショつき） */
+  screens: ReportedScreen[]
   parseFallback: boolean
 }
 
@@ -1827,7 +1844,8 @@ export function parseStepVerdict(output: string, role: 'reviewer' | 'security'):
     const uncheckedItems = parseStringList(obj.uncheckedAreas ?? obj.uncheckedItems ?? obj.blindSpots, 20, 260)
     const understandings = parseStringList(obj.understandings ?? obj.keyFindings, 20, 320)
     const acceptance = parseAuthoredAcceptance(obj)
-    return { verdict, ...(valueProofScore !== undefined ? { valueProofScore } : {}), summary, findings, lessons, checkedItems, uncheckedItems, understandings, acceptance, parseFallback: false }
+    const screens = parseReportedScreens(obj)
+    return { screens, verdict, ...(valueProofScore !== undefined ? { valueProofScore } : {}), summary, findings, lessons, checkedItems, uncheckedItems, understandings, acceptance, parseFallback: false }
   }
 
   // JSON が得られなかった場合：安全側（needs_changes）として1件の指摘に包む
@@ -1849,6 +1867,7 @@ export function parseStepVerdict(output: string, role: 'reviewer' | 'security'):
     uncheckedItems: [],
     understandings: [],
     acceptance: { tests: [], questions: [], retire: [] },
+    screens: [],
     parseFallback: true
   }
 }
@@ -2127,9 +2146,9 @@ export function parseImplementReport(output: string): ParsedFixReport {
     const testsRun = typeof obj.testsRun === 'string' && obj.testsRun.trim() ? obj.testsRun.trim().slice(0, 500) : undefined
     return { summary, filesChanged, completedItems, remainingItems, ...(testsRun ? { testsRun } : {}) }
   }
-  const lines = text.split('\n').map((l) => l.trim()).filter(Boolean)
-  const summary = lines.slice(-6).join('\n').slice(0, 1000) || 'Implementation step finished.'
-  return { summary, filesChanged: [], completedItems: [], remainingItems: [] }
+  // 構造化された報告が無いときに端末の末尾を要約として使うと、Ferret 自身の催促文や TUI の枠線が
+  // 「実装の要約」として記録・コミットメッセージに入ってしまう。報告なしは報告なしとして扱う
+  return { summary: 'Implementation step finished.', filesChanged: [], completedItems: [], remainingItems: [] }
 }
 
 export interface ParsedLighthouseResult {
@@ -2609,8 +2628,10 @@ export function buildReviewerPrompt(input: {
   lastPostCommandResult?: LoopPostCommandResult
   /** 受け入れテスト先行モード: レビュー Agent に受け入れテストと確認事項を書かせる */
   acceptance?: { state: LoopAcceptanceState; maxNewTests: number; verifyCommand?: string }
+  /** 全画面の確認: Ferret が持つ画面の一覧と照合する */
+  coverage?: { inventory: LoopScreenInventory; runId: string; screensDir: string }
 }): string {
-  const { acceptance } = input
+  const { acceptance, coverage } = input
   const {
     projectName,
     goal,
@@ -2649,6 +2670,7 @@ export function buildReviewerPrompt(input: {
     goal || DEFAULT_AGENT_LOOP_PROMPT,
     '',
     ...formatHumanValuesBlock(systemValueStatement, valueRequirements),
+    ...(coverage ? formatCoveragePromptBlock(coverage.inventory, { runId: coverage.runId, screensDir: coverage.screensDir }) : []),
     ...(acceptance ? formatAcceptanceAuthorBlock(acceptance.state, { maxNewTests: acceptance.maxNewTests, ...(acceptance.verifyCommand ? { verifyCommand: acceptance.verifyCommand } : {}) }) : []),
     ...formatKnowledgePromptBlock(knowledge, 'critic'),
     ...formatEfficiencyStrategyBlock(efficiencyStrategy),
@@ -2788,6 +2810,7 @@ export function buildReviewerPrompt(input: {
     '  "checkedScreens": ["Every localhost screen/route/feature & benchmark screen you actually operated/verified"],',
     '  "uncheckedAreas": ["Core flow you could NOT exercise — why — what would make it checkable"],',
     ...(acceptance ? ACCEPTANCE_VERDICT_FIELDS : []),
+    ...(coverage ? COVERAGE_VERDICT_FIELDS : []),
     '  "understandings": ["Key things you observed/understood about the current system quality and improvements since the previous round"],',
     '  "findings": [',
     '    {',
@@ -3086,6 +3109,8 @@ export function buildImplementerPrompt(input: {
   }
   /** 受け入れテスト先行モード: 通すべきテストと、書き換え禁止のテストファイル */
   acceptance?: { state: LoopAcceptanceState; work: readonly LoopAcceptanceTest[] }
+  /** 実装の途中で中断された（アプリの再起動・停止など）あとの再開。作業ツリーに未コミットの途中成果が残っている */
+  interruptedResume?: { changedFiles: number }
   /** 直前のラウンドがロールバックされたため、同じ指摘を退避パッチからやり直す依頼 */
   rollbackRedo?: {
     round: number
@@ -3121,7 +3146,8 @@ export function buildImplementerPrompt(input: {
     escalation,
     gateRepair,
     rollbackRedo,
-    acceptance
+    acceptance,
+    interruptedResume
   } = input
   const benchmarksList = context.benchmarkUrls.length
     ? context.benchmarkUrls.map((b) => `- ${b.label}: ${b.url}${b.exploreNote ? ` (${b.exploreNote})` : ''}`).join('\n')
@@ -3154,6 +3180,16 @@ export function buildImplementerPrompt(input: {
             : []),
           '- If one finding\'s change is what breaks the gate and you cannot fix it quickly, revert only that finding\'s files (`git checkout -- <files>`) and list it in `remainingItems`, so the other findings survive.',
           ...(gateRepair.outputTail ? ['Gate output (tail):', '```', gateRepair.outputTail.slice(-2400), '```'] : []),
+          ''
+        ]
+      : []),
+    ...(interruptedResume
+      ? [
+          '## RESUME AFTER INTERRUPTION — unfinished, unverified work is in the working tree',
+          `This step was interrupted before it finished (app restart or stop). ${interruptedResume.changedFiles} file(s) of that unfinished work are still uncommitted in the working tree, and nothing of it has been verified: it may not even type-check.`,
+          '- Start with `git status` and `git diff` to see what is already done. Continue from it; do not rewrite what is already correct and do not `git stash` / `git checkout` it away.',
+          '- Finish each finding it started or revert that finding\'s files. Half-edited files must not remain.',
+          '- Ferret commits only if the verification gate passes after this step, so run the gate yourself before you finish.',
           ''
         ]
       : []),
@@ -3758,6 +3794,9 @@ export function formatRoundOverviewMarkdown(
     lines.push(`- **要約**: ${round.review.summary}`)
     if (round.review.checkedItems?.length) {
       lines.push('', '### 検証した画面・対象', ...round.review.checkedItems.map((c) => `- ${c}`))
+    }
+    if (round.review.coverage) {
+      lines.push('', `### 全画面の確認: ${formatCoverageLine(round.review.coverage)}${round.review.coverageContinued ? '（見残しがあったため、同じラウンドで見に戻らせた）' : ''}`)
     }
     if (round.review.uncheckedItems?.length) {
       lines.push('', '### 確認できなかった中核フロー（死角）', ...round.review.uncheckedItems.map((c) => `- ${c}`))
