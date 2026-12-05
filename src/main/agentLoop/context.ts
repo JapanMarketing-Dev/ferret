@@ -331,6 +331,46 @@ export async function createGitCheckpointCommit(
 }
 
 /**
+ * 作業ツリーの未コミット変更（新規ファイルを含む）を、切り詰めずに1つのパッチとして取り出す。
+ * ロールバックの直前に呼び、次のラウンドが `git apply --3way` でそのまま再開できるようにする。
+ * - 一時的に `git add -A` して `git diff --cached --binary HEAD` を取り、最後にステージを元に戻す（作業ツリーは変えない）
+ * - `.ferret/` は `.git/info/exclude` で除外済み。ループ開始前からあった未追跡ファイル（excludePaths）は含めない
+ */
+export async function captureFullWorkspacePatch(
+  root: string,
+  excludePaths: readonly string[] = []
+): Promise<string | null> {
+  if (!(await hasGitMarker(root))) return null
+  const git = await trustedGit(root).catch(() => null)
+  if (!git) return null
+  await ensureGitExclude(root).catch(() => undefined)
+  const run = async (args: string[]): Promise<string | null> => {
+    try {
+      const { stdout } = await execFileAsync(git, [...AUTOMATIC_GIT_CONFIG, ...args], {
+        cwd: root,
+        timeout: 60_000,
+        maxBuffer: 256 * 1024 * 1024,
+        windowsHide: true
+      })
+      return stdout
+    } catch {
+      return null
+    }
+  }
+  if ((await run(['add', '-A'])) === null) return null
+  try {
+    const toUnstage = excludePaths.filter((p) => p && !p.startsWith('-'))
+    for (let i = 0; i < toUnstage.length; i += 80) {
+      await run(['reset', '-q', 'HEAD', '--', ...toUnstage.slice(i, i + 80)])
+    }
+    const patch = await run(['diff', '--cached', '--binary', 'HEAD'])
+    return patch && patch.trim() ? patch : null
+  } finally {
+    await run(['reset', '-q'])
+  }
+}
+
+/**
  * ゼロ退行ロールバックゲート用: 実装後に決定論テストが退行・悪化した場合、
  * 未コミットの変更を直前の緑コミット（HEAD）へ安全に巻き戻す。
  * - ループ開始前から存在した未追跡ファイル（excludePaths）と `.ferret/` は絶対に削除しない。

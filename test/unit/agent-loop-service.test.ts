@@ -1539,7 +1539,8 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
       emitLog: () => undefined,
       runDeterministicGate: async (_cwd, command) => {
         gateAttempt += 1
-        if (gateAttempt === 1) {
+        // 失敗したゲートは1回だけ再実行される（揺れの切り分け）。2回とも失敗して初めて「失敗」と扱う
+        if (gateAttempt <= 2) {
           return {
             command,
             ok: false,
@@ -2123,6 +2124,9 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
     await execFileAsync('git', ['commit', '-m', 'init'], { cwd: root })
 
     let gateCalls = 0
+    const implPrompts: string[] = []
+    const reviewerPromptsSeen: string[] = []
+    const isBroken = async (): Promise<boolean> => (await readFile(join(root, 'app.ts'), 'utf8')).includes('BROKEN_REGRESSION')
     const service = new AgentLoopService({
       getWorkspace: () => ({ root, project }),
       getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
@@ -2130,30 +2134,39 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
       emitLog: () => {},
       discoverModels: async () => ({}),
       runDeterministicTools: async () => [],
+      // 作業ツリーが壊れている間は何度流しても赤（揺れではない本当の退行）
       runDeterministicGate: async () => {
         gateCalls += 1
-        // 1回目(R1 pre-gate): 緑 → 2回目(R1 post-implement): 退行(赤) → 3回目(R2 pre-gate): ロールバック済で緑
-        if (gateCalls === 2) {
+        if (await isBroken()) {
           return { command: 'npm test', ok: false, exitCode: 1, durationMs: 20, outputTail: 'Tests  12 failed | 5 passed' }
         }
         return { command: 'npm test', ok: true, exitCode: 0, durationMs: 20, outputTail: 'Tests  17 passed' }
       },
       runner: async (opts) => {
+        const landed = (await readFile(join(root, 'app.ts'), 'utf8')).includes('2000')
         if (opts.role === 'reviewer') {
-          if (gateCalls >= 3) {
+          reviewerPromptsSeen.push(opts.prompt)
+          if (landed) {
             return { output: '<ferret_verdict>{"verdict":"ok","valueProofScore":95,"summary":"All good","findings":[]}</ferret_verdict>', stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false }
           }
           return { output: '<ferret_verdict>{"verdict":"needs_changes","valueProofScore":60,"summary":"Fix price","findings":[{"id":"F1","severity":"high","category":"bug","title":"Fix price","detail":"Update price"}]}</ferret_verdict>', stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false }
         }
         if (opts.role === 'main') {
-          if (gateCalls >= 3) {
+          if (landed) {
             return { output: '<ferret_triage>{"verdict":"ok","allHumanValuesSatisfied":true,"summary":"Verified","acceptedFindings":[],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>', stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false }
           }
           return { output: '<ferret_triage>{"verdict":"needs_changes","allHumanValuesSatisfied":false,"summary":"Fix F1","acceptedFindings":[{"id":"F1","severity":"high","category":"bug","title":"Fix price","detail":"Update price"}],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>', stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false }
         }
-        // Implementer が app.ts を壊す（post-implement 検証で赤になる）
+        implPrompts.push(opts.prompt)
+        if (opts.prompt.includes('REDO AFTER ROLLBACK')) {
+          // やり直しラウンド: 今度は正しく直す
+          await writeFile(join(root, 'app.ts'), 'export const price = 2000\n')
+          return { output: '<ferret_fix>{"summary":"Fixed price properly","filesChanged":["app.ts"]}</ferret_fix>', stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false }
+        }
+        // 1回目の実装も、ゲート修復の依頼も app.ts を壊したまま（新規ファイルも足す）
         await writeFile(join(root, 'app.ts'), 'export const price = BROKEN_REGRESSION\n')
-        return { output: '<ferret_fix>{"summary":"Edited price","filesChanged":["app.ts"]}</ferret_fix>', stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false }
+        await writeFile(join(root, 'added.ts'), 'export const added = true\n')
+        return { output: '<ferret_fix>{"summary":"Edited price","filesChanged":["app.ts","added.ts"]}</ferret_fix>', stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false }
       }
     })
 
@@ -2166,21 +2179,111 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
       gitCheckpointMode: 'branch'
     })
     const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
-    const r1 = done.runs[0]!.rounds[0]!
+    const rounds = done.runs[0]!.rounds
+    const r1 = rounds[0]!
     expect(r1.qualityGate?.regressionDetected).toBe(true)
     expect(r1.qualityGate?.rolledBack).toBe(true)
     expect(r1.qualityGate?.passed).toBe(false)
     expect(r1.qualityGate?.failedPatchFile).toContain('failed.patch')
-    // app.ts が直前の緑コミット状態へ巻き戻っていること（Windows の core.autocrlf=\r\n も吸収）
+    // ロールバックの前に、変更を残したままゲート失敗だけを直す修復を1回試している
+    expect(r1.qualityGate?.repairAttempted).toBe(true)
+    expect(implPrompts[1]).toContain('GATE REPAIR')
+    expect(implPrompts[1]).toContain('Tests  12 failed | 5 passed')
+    // 退避パッチは切り詰めず、新規ファイルも含む（次のラウンドが git apply で再開できる）
+    const patch = await readFile(join(root, ...r1.qualityGate!.failedPatchFile!.split('/')), 'utf8')
+    expect(patch).toContain('BROKEN_REGRESSION')
+    expect(patch).toContain('added.ts')
+    expect(patch).toContain('new file mode')
+
+    // Round 2: レビューと精査をやり直さず、同じ指摘を退避パッチからやり直す
+    const r2 = rounds[1]!
+    expect(r2.redoOfRound).toBe(1)
+    expect(r2.review).toBeUndefined()
+    expect(r2.triage).toBeUndefined()
+    expect(implPrompts[2]).toContain('REDO AFTER ROLLBACK')
+    expect(implPrompts[2]).toContain('failed.patch')
+    expect(implPrompts[2]).toContain('Fix price')
+    expect(r2.qualityGate?.passed).toBe(true)
+    expect(r2.implement?.commitSha).toBeTruthy()
+    // レビューは R1 と R3 の2回だけ（R2 のやり直しでは呼ばない）
+    expect(reviewerPromptsSeen).toHaveLength(2)
+    expect(rounds).toHaveLength(3)
+
     const restored = await readFile(join(root, 'app.ts'), 'utf8')
-    expect(restored.replace(/\r\n/g, '\n')).toBe('export const price = 1000\n')
-    // 知識ベース（knowledge.json / knowledge.md）へ退行パターンと累計合格率（1/2 = 50%）が蓄積されていること！
-    expect(done.knowledge?.stats.totalRounds).toBe(2)
-    expect(done.knowledge?.stats.passedRounds).toBe(1)
+    expect(restored.replace(/\r\n/g, '\n')).toBe('export const price = 2000\n')
+    // ロールバックで新規ファイルも消え、ステージにも残っていない
+    await expect(readFile(join(root, 'added.ts'), 'utf8')).rejects.toThrow()
+    // 知識ベースへ退行パターンと累計合格率（2/3 = 67%）が蓄積されている
+    expect(done.knowledge?.stats.totalRounds).toBe(3)
+    expect(done.knowledge?.stats.passedRounds).toBe(2)
     expect(done.knowledge?.stats.regressionBlockedRounds).toBe(1)
-    expect(done.knowledge?.stats.qualityPassRate).toBe(50)
+    expect(done.knowledge?.stats.qualityPassRate).toBe(67)
     expect(done.knowledge?.failurePatterns.some((p) => p.domain === 'regression')).toBe(true)
     const kbMd = await readFile(join(root, '.ferret', 'agent-loop', 'knowledge.md'), 'utf8')
-    expect(kbMd).toContain('50%')
+    expect(kbMd).toContain('67%')
+  })
+
+  it('揺れるゲート: 実装後のゲートが1回落ちても再実行で通ればロールバックせず、そのまま反映する', async () => {
+    const { root, project } = await makeWorkspace()
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: root })
+    await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: root })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: root })
+    await writeFile(join(root, 'app.ts'), 'export const price = 1000\n')
+    await execFileAsync('git', ['add', 'app.ts'], { cwd: root })
+    await execFileAsync('git', ['commit', '-m', 'init'], { cwd: root })
+
+    let gateCalls = 0
+    let implCalls = 0
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => {},
+      emitLog: () => {},
+      discoverModels: async () => ({}),
+      runDeterministicTools: async () => [],
+      runDeterministicGate: async () => {
+        gateCalls += 1
+        // 2回目（実装直後）だけ外部通信の揺れで落ちる
+        if (gateCalls === 2) {
+          return { command: 'npm test', ok: false, exitCode: 3, durationMs: 20, outputTail: 'Failed to fetch font from https://fonts.googleapis.com' }
+        }
+        return { command: 'npm test', ok: true, exitCode: 0, durationMs: 20, outputTail: 'Tests  17 passed' }
+      },
+      runner: async (opts) => {
+        const landed = (await readFile(join(root, 'app.ts'), 'utf8')).includes('2000')
+        if (opts.role === 'reviewer') {
+          return landed
+            ? { output: '<ferret_verdict>{"verdict":"ok","valueProofScore":95,"summary":"ok","findings":[]}</ferret_verdict>', stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false }
+            : { output: '<ferret_verdict>{"verdict":"needs_changes","valueProofScore":60,"summary":"Fix price","findings":[{"id":"F1","severity":"high","category":"bug","title":"Fix price","detail":"d"}]}</ferret_verdict>', stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false }
+        }
+        if (opts.role === 'main') {
+          return landed
+            ? { output: '<ferret_triage>{"verdict":"ok","allHumanValuesSatisfied":true,"summary":"ok","acceptedFindings":[],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>', stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false }
+            : { output: '<ferret_triage>{"verdict":"needs_changes","allHumanValuesSatisfied":false,"summary":"Fix F1","acceptedFindings":[{"id":"F1","severity":"high","category":"bug","title":"Fix price","detail":"d"}],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>', stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false }
+        }
+        implCalls += 1
+        await writeFile(join(root, 'app.ts'), 'export const price = 2000\n')
+        return { output: '<ferret_fix>{"summary":"Fixed price","filesChanged":["app.ts"]}</ferret_fix>', stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false }
+      }
+    })
+
+    await service.start({
+      goal: 'Flaky gate test',
+      verifyCommand: 'npm test',
+      rollbackOnRegression: true,
+      chromeReviewCadence: 'every-round',
+      securityMode: 'off',
+      gitCheckpointMode: 'branch'
+    })
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
+    const r1 = done.runs[0]!.rounds[0]!
+    expect(r1.qualityGate?.passed).toBe(true)
+    expect(r1.qualityGate?.rolledBack).toBeFalsy()
+    expect(r1.qualityGate?.repairAttempted).toBeFalsy()
+    expect(r1.implement?.commitSha).toBeTruthy()
+    // 修復の依頼も、やり直しのラウンドも発生していない
+    expect(implCalls).toBe(1)
+    expect(done.runs[0]!.rounds).toHaveLength(2)
+    expect((await readFile(join(root, 'app.ts'), 'utf8')).replace(/\r\n/g, '\n')).toBe('export const price = 2000\n')
   })
 })

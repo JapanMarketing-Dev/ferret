@@ -27,6 +27,9 @@ import {
   isValidLoopRunId,
   localHealthUrlFromTargets,
   mergeLoopLessons,
+  detectGateInfraFailure,
+  shouldTourBenchmarks,
+  AGENT_LOOP_LIMITS,
   recentLessonsExcerpt,
   sanitizeCheckpointSummary,
   modelsForAgent,
@@ -705,5 +708,86 @@ describe('判定のパースとプロンプト生成・教訓の蓄積', () => {
     expect(k2.frontierQueue.filter((q) => q.domain === 'coverage')).toHaveLength(1)
     // JSON が壊れていても uncheckedItems は空配列
     expect(parseStepVerdict('garbage', 'reviewer').uncheckedItems).toEqual([])
+  })
+
+  it('ガードレール: 既定は1ラウンド3件、ゲートの環境起因の失敗を見分け、ベンチマーク巡回を必要なラウンドに絞る', () => {
+    expect(AGENT_LOOP_LIMITS.defaultFindingsPerRound).toBe(3)
+    expect(DEFAULT_AGENT_LOOP_CONFIG.maxFindingsPerRound).toBe(3)
+
+    expect(detectGateInfraFailure({ exitCode: 127, outputTail: '' })).toContain('127')
+    expect(detectGateInfraFailure({ exitCode: 3, outputTail: 'Failed to fetch `Noto Sans JP` from https://fonts.googleapis.com/css2' })).toBeTruthy()
+    expect(detectGateInfraFailure({ exitCode: 1, outputTail: 'Error: getaddrinfo ENOTFOUND registry.npmjs.org' })).toBeTruthy()
+    expect(detectGateInfraFailure({ exitCode: 1, outputTail: 'Tests  12 failed | 5 passed' })).toBeNull()
+    expect(detectGateInfraFailure({ exitCode: 1, outputTail: "error TS2304: Cannot find name 'x'" })).toBeNull()
+    expect(detectGateInfraFailure(undefined)).toBeNull()
+
+    const ctx = { collectedAt: '', appShots: [], benchmarkShots: [], benchmarkUrls: [{ label: 'Bench', url: 'https://example.com' }], errors: [], previousLessonsCount: 0, previousFeedbackSnippet: '', valueUseCaseSummary: '' }
+    const triage = (flag?: boolean) => ({
+      agent: 'claude' as const, model: 'm', verdict: 'needs_changes' as const, allHumanValuesSatisfied: false, summary: 's',
+      acceptedFindings: [], dismissedFindings: [], valueChecks: [], lessons: [], startedAt: '', finishedAt: '', durationMs: 1, exitCode: 0,
+      ...(flag !== undefined ? { benchmarkTourNextRound: flag } : {})
+    })
+    const round = (n: number, flag?: boolean, withTriage = true) => ({ round: n, startedAt: '', context: ctx, ...(withTriage ? { triage: triage(flag) } : {}) })
+    expect(shouldTourBenchmarks([])).toBe(true)
+    expect(shouldTourBenchmarks([round(1, false)])).toBe(false)
+    expect(shouldTourBenchmarks([round(1, false), round(2, true)])).toBe(true)
+    // 申告が無い精査（古い形式・解析失敗）は安全側で巡回する
+    expect(shouldTourBenchmarks([round(1, false), round(2)])).toBe(true)
+    // 精査の無いラウンド（やり直し・ゲート直行）は、その前の申告を引き継ぐ
+    expect(shouldTourBenchmarks([round(1, false), round(2, undefined, false)])).toBe(false)
+
+    const base = { projectName: 'p', goal: 'g', round: 2, maxRounds: 5, context: ctx, steeringNotes: [], lessons: '' }
+    expect(buildReviewerPrompt({ ...base, previousRounds: [round(1, false)] })).toContain('do NOT tour them this round')
+    expect(buildReviewerPrompt({ ...base, previousRounds: [round(1, true)] })).toContain('explore thoroughly in Chrome')
+
+    const parsed = parseMainTriage('<ferret_triage>{"verdict":"needs_changes","allHumanValuesSatisfied":false,"summary":"s","acceptedFindings":[{"id":"F1","severity":"high","category":"bug","title":"t","detail":"d"}],"dismissedFindings":[],"valueChecks":[],"nextRoundBenchmarkTour":false}</ferret_triage>', [], [])
+    expect(parsed.benchmarkTourNextRound).toBe(false)
+  })
+
+  it('ガードレール: 抱き合わせ禁止・時間の上限・ゲート修復とやり直しの指示がプロンプトに入る', () => {
+    const ctx = { collectedAt: '', appShots: [], benchmarkShots: [], benchmarkUrls: [], errors: [], previousLessonsCount: 0, previousFeedbackSnippet: '', valueUseCaseSummary: '' }
+    const review = { role: 'reviewer' as const, agent: 'claude' as const, model: 'fable', verdict: 'needs_changes' as const, summary: 's', findings: [], lessons: [], startedAt: '', finishedAt: '', durationMs: 1, exitCode: 0 }
+    const triage = buildMainTriagePrompt({ projectName: 'p', goal: 'g', round: 1, maxRounds: 3, review, context: ctx, previousRounds: [], steeringNotes: [], lessons: '' })
+    expect(triage).toContain('aim for about 5 minutes')
+    expect(triage).toContain('No bundling')
+    expect(triage).toContain('around 40 changed files')
+    expect(triage).toContain('Protect the gate')
+    expect(triage).toContain('"nextRoundBenchmarkTour"')
+    expect(triage).toContain('at most **3 root-cause findings**')
+
+    const implBase = { projectName: 'p', goal: 'g', round: 2, maxRounds: 3, source: 'review' as const, findings: [], reviewSummary: 's', context: ctx, steeringNotes: [], lessons: '' }
+    const plain = buildImplementerPrompt(implBase)
+    expect(plain).toContain('One finding at a time')
+    expect(plain).toContain('Keep the gate deterministic')
+    expect(plain).not.toContain('GATE REPAIR')
+    expect(plain).not.toContain('REDO AFTER ROLLBACK')
+
+    const repair = buildImplementerPrompt({ ...implBase, gateRepair: { command: 'npm test', exitCode: 3, outputTail: 'fetch failed fonts.googleapis.com', infraHint: 'fetch failed' } })
+    expect(repair).toContain('GATE REPAIR')
+    expect(repair).toContain('`npm test` (exit 3)')
+    expect(repair).toContain('rolls back **everything**')
+    expect(repair).toContain('independent of the network')
+    expect(repair).toContain('fetch failed fonts.googleapis.com')
+
+    const redo = buildImplementerPrompt({ ...implBase, rollbackRedo: { round: 1, reason: '緑ベースラインから退行', failedPatchFile: '.ferret/agent-loop/r/round-1/failed.patch', gateOutputTail: 'exit 3' } })
+    expect(redo).toContain('REDO AFTER ROLLBACK — Round 1 did not land')
+    expect(redo).toContain('git apply --3way --whitespace=nowarn .ferret/agent-loop/r/round-1/failed.patch')
+    expect(redo).toContain('SAME findings')
+  })
+
+  it('ロールバックされたラウンドの変更は累計の変更ファイル・完了件数に数えない', () => {
+    const ctx = { collectedAt: '', appShots: [], benchmarkShots: [], benchmarkUrls: [], errors: [], previousLessonsCount: 0, previousFeedbackSnippet: '', valueUseCaseSummary: '' }
+    const impl = (files: string[]) => ({ agent: 'claude' as const, model: 'm', summary: 's', filesChanged: files, completedItems: ['[F1] done'], startedAt: '', finishedAt: '', durationMs: 1, exitCode: 0 })
+    const progress = summarizeRunProgress({
+      valueRequirements: [],
+      rounds: [
+        { round: 1, startedAt: '', context: ctx, implement: impl(['a.ts', 'b.ts', 'c.ts']), qualityGate: { passed: false, deterministicGreen: false, regressionDetected: true, rolledBack: true, reason: 'r' } },
+        { round: 2, startedAt: '', context: ctx, implement: impl(['a.ts']), qualityGate: { passed: true, deterministicGreen: true, regressionDetected: false, reason: 'ok' } }
+      ]
+    })
+    expect(progress.roundDeltas[0]!.filesChangedCount).toBe(0)
+    expect(progress.roundDeltas[0]!.completedItemsCount).toBe(0)
+    expect(progress.roundDeltas[1]!.filesChangedCount).toBe(1)
+    expect(progress.totalFilesTouched).toEqual(['a.ts'])
   })
 })

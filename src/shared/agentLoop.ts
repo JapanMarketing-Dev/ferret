@@ -359,6 +359,8 @@ export interface LoopTriageResult {
   lessons: string[]
   /** メイン Agent がコードや画面を照合して理解・判断した要点 */
   understandings?: string[]
+  /** 次のラウンドで Reviewer がベンチマークサイトを巡回する必要があるか（画面骨格・料金・公開文言を触ったときだけ true） */
+  benchmarkTourNextRound?: boolean
   triageReportFile?: string
   /** メイン Agent に渡した依頼プロンプトの相対パス */
   promptFile?: string
@@ -384,6 +386,10 @@ export interface LoopPostCommandResult {
   exitCode: number | null
   durationMs: number
   outputTail?: string
+  /** 失敗後に同じコマンドを再実行した回数（揺れるゲートの切り分け用） */
+  retries?: number
+  /** 1回目は失敗し、再実行で通った（ゲート自体が揺れている） */
+  flaky?: boolean
 }
 
 export interface LoopImplementResult {
@@ -449,6 +455,12 @@ export interface LoopRoundQualityGate {
   rolledBack?: boolean
   /** ロールバック時に退避した差分パッチの相対パス */
   failedPatchFile?: string
+  /** ロールバック前に、変更を残したままゲート失敗だけを直す修復を1回試したか */
+  repairAttempted?: boolean
+  /** 失敗の原因がコードではなくゲートの実行環境（外部通信・コマンド不在など）とみられるか */
+  gateInfraSuspected?: boolean
+  /** 退行と判定したときのゲート出力の末尾（次のラウンドのやり直し依頼に渡す） */
+  gateOutputTail?: string
   /** ベースライン時点の失敗件数（出力から抽出できた場合） */
   baselineFailures?: number
   /** 実装後の失敗件数（出力から抽出できた場合） */
@@ -541,6 +553,8 @@ export interface LoopRound {
   gateSkippedReview?: boolean
   /** E2E テストで修正確認を行い、残タスク消化のため Chrome 違和感チェックを省略して高速進行したか */
   e2eSkippedChrome?: boolean
+  /** 直前のラウンドがロールバックされたため、レビューと精査を飛ばして同じ指摘を退避パッチからやり直したラウンド（元のラウンド番号） */
+  redoOfRound?: number
   /** このラウンドの総合まとめ Markdown（画像埋め込み＋検証・理解・依頼・改善: round-N/README.md） */
   readmeFile?: string
 }
@@ -677,7 +691,7 @@ export const AGENT_LOOP_LIMITS = {
   maxDurationHours: 24,
   minFindingsPerRound: 1,
   maxFindingsPerRound: 30,
-  defaultFindingsPerRound: 4,
+  defaultFindingsPerRound: 3,
   maxBenchmarks: 12,
   maxGoalChars: 4000,
   maxSystemValueChars: 12_000,
@@ -712,7 +726,8 @@ export const DEFAULT_FALLBACK_IMPLEMENTER: LoopRoleConfig = {
 export const RECOMMENDED_EFFICIENCY_STRATEGY = [
   '1. 【KPI は時間あたりの品質向上】種類・件数・秒数の決まりは目的にしない。1ラウンドで最も多くの症状を消せる手（根本原因の除去）から打つ。実装後に決定論ゲート（型チェック・単体・結合・E2E）が悪化したら不合格として自動ロールバックし、失敗パターンを知識ベースへ記録する。',
   '2. 【経路は「引き算 → 骨格 → 中身」】旧モデルのコード・データ・二重の正本・不要機能を先に消し、次に主要画面の骨格（ナビ・チャット中心の作業画面）を固め、最後に個別機能と磨き込みを足す。骨格が変わる予定の画面を先に磨かない。',
-  '3. 【指摘は根本原因で束ねる】同じ原因から出る症状は1件にまとめ、1ラウンドは少数の根本原因に集中する（溢れた分は知識ベースのフロンティアへ）。旧資産を「テストが依存しているから」残さない。旧挙動だけを固定するテストは旧資産と一緒に書き換えるか消す。',
+  '3. 【小さく確実に着地させる】同じ原因から出る症状だけを1件にまとめ、無関係な課題を1件に抱き合わせない。1ラウンドは最大3件・変更40ファイル程度を目安にし、1件ずつ仕上げてテストを通してから次へ進む（溢れた分は知識ベースのフロンティアへ）。旧資産を「テストが依存しているから」残さない。',
+  '3.5. 【ゲートを揺らさない】検証コマンドは外部通信・毎回の再ビルドに依存させない。ゲートが製品と無関係な理由で落ちると1ラウンドの成果が全部ロールバックされるので、揺れるゲートの修理は製品の指摘より先に行う。旧モデルで保存された古いデータが原因の症状は、画面ごとに直さず「データの正規化＋状態別のクリーンな Seed」1件で片づける。',
   '4. 【全体を見る】批判的レビュー Agent は実装側の主張を見ず、修正箇所の隣の画面・同じ値を出す全画面・同じ汎用パターン（正規表現判定・一覧内の1件ずつ問い合わせ）への波及、画面の重さ（ナビ項目数・タブ数・警告帯）のベンチマーク比、確認できなかった動的フロー（0件の初回導線・中核パイプライン・決済・AI応答）を毎回報告する。',
   '5. 【確認手段は安く確実なものから】成否と退行は、それを確実に捕まえられる最も安い決定論テスト（単体・結合→画面をまたぐ流れは E2E）で固定する。Chrome は人間目線の違和感とベンチマーク差に使い、指摘には `screens/` のスクショを1対1で添付する。'
 ].join('\n')
@@ -740,7 +755,7 @@ export const DEFAULT_AGENT_LOOP_CONFIG: AgentLoopConfig = {
   gitCheckpointMode: 'branch',
   healthCheckUrl: '',
   devServerCommand: '',
-  maxFindingsPerRound: 4,
+  maxFindingsPerRound: 3,
   verifyCommand: '',
   postImplementCommand: '',
   requireFindingScreenshots: true,
@@ -1888,6 +1903,7 @@ export interface ParsedTriage {
   valueChecks: LoopValueCheck[]
   lessons: string[]
   understandings: string[]
+  benchmarkTourNextRound?: boolean
   parseFallback: boolean
 }
 
@@ -1975,6 +1991,7 @@ export function parseMainTriage(
       valueChecks,
       lessons,
       understandings,
+      ...(typeof obj.nextRoundBenchmarkTour === 'boolean' ? { benchmarkTourNextRound: obj.nextRoundBenchmarkTour } : {}),
       parseFallback: false
     }
   }
@@ -2427,6 +2444,49 @@ function formatHumanValuesBlock(
   return lines
 }
 
+const GATE_INFRA_PATTERNS: readonly RegExp[] = [
+  /command not found/i,
+  /Executable not found/i,
+  /env: [\w.-]+: No such file or directory/i,
+  /\b(?:ENOTFOUND|EAI_AGAIN|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EADDRINUSE|ENETUNREACH)\b/,
+  /getaddrinfo/i,
+  /fetch failed/i,
+  /Failed to fetch/i,
+  /socket hang up/i,
+  /network (?:error|timeout|is unreachable)/i,
+  /fonts\.(?:googleapis|gstatic)\.com/i,
+  /certificate (?:has expired|verify failed)/i
+]
+
+/**
+ * 決定論ゲートの失敗が、製品コードの退行ではなくゲートの実行環境（外部通信・コマンド不在・ポート競合）に
+ * よるものとみられるかを判定する。該当すれば「製品を直す」のではなく「ゲートを外部に依存させない」修復へ向ける。
+ */
+export function detectGateInfraFailure(gate: Pick<LoopPostCommandResult, 'exitCode' | 'outputTail'> | undefined): string | null {
+  if (!gate) return null
+  if (gate.exitCode === 127) return 'exit 127 (command not found)'
+  const text = gate.outputTail ?? ''
+  for (const re of GATE_INFRA_PATTERNS) {
+    const m = re.exec(text)
+    if (m) return m[0]
+  }
+  return null
+}
+
+/**
+ * 今回のラウンドで Reviewer がベンチマークサイトを巡回すべきか。
+ * 巡回は1ラウンドの固定費が大きいので、初回・精査結果が無いとき・直前の精査が「画面骨格／料金／公開文言を触った」と
+ * 申告したときだけ行い、内部ロジック・データ整合だけのラウンドの後は省く（保存済みのスクショは使える）。
+ */
+export function shouldTourBenchmarks(previousRounds: readonly LoopRound[]): boolean {
+  for (let i = previousRounds.length - 1; i >= 0; i--) {
+    const flag = previousRounds[i]!.triage?.benchmarkTourNextRound
+    if (flag !== undefined) return flag
+    if (previousRounds[i]!.triage) return true
+  }
+  return true
+}
+
 /** 対話ターミナルへ貼り付けて依頼する簡潔な1行コマンド文を生成する */
 export function buildTerminalStepRequest(input: {
   role: LoopRole
@@ -2502,6 +2562,7 @@ export function buildReviewerPrompt(input: {
   const feedbackHeader = context.feedbackSources?.length
     ? `## Ferret Feedback & Past Human Preferences (sources: ${context.feedbackSources.join(', ')})`
     : '## Ferret Feedback & Past Human Preferences'
+  const tourBenchmarks = shouldTourBenchmarks(previousRounds)
 
   return [
     `You are the **Independent Adversarial Concept Critic & Review Subagent** for project "${projectName}" (Round ${round}/${maxRounds}).`,
@@ -2529,6 +2590,8 @@ export function buildReviewerPrompt(input: {
     '- **Side effects of previous fixes**: for every area changed in recent rounds, check the sibling screens that show the same value and any generic pattern introduced (string/regex matching on display text, per-row queries inside list endpoints, duplicated guards).',
     '- **Balance and subtraction**: compare the weight of primary screens with the benchmarks (sidebar items, settings tabs, cards/banners above the fold, steps before the core action). Additive bloat and guardrails that leave the user blocked with no available action are value regressions, not polish.',
     '- **Dynamic flows before static screens**: prefer state transitions over re-inspecting the same seed records — first-run with zero items, the core pipeline end to end, plan/billing changes, the AI answer path. Vary the data state instead of over-fitting to fixed audit fixtures.',
+    '- **Stale data vs code**: when a screen shows values from records saved under an abandoned model (old invoices, stored reason text, legacy flags), say so. The finding is "normalize the stored data and rebuild a clean deterministic seed covering each persona/state", not one patch per screen that happens to display it.',
+    '- **Spend time where it changes the verdict**: do not re-inspect screens already verified and untouched since the last round. Cover what changed, what the frontier queue lists, and flows never exercised.',
     '- **Coverage honesty**: list every core flow you could not actually exercise in `uncheckedAreas` ("area — why not — what would make it checkable"). Unchecked is never reported as OK.',
     '',
     ...(requireFindingScreenshots
@@ -2559,9 +2622,17 @@ export function buildReviewerPrompt(input: {
     '### Benchmark Site Screenshots',
     formatShotsBlock(context.benchmarkShots),
     '',
-    '## Benchmark sites to explore thoroughly in Chrome (including logged-in screens)',
-    benchmarksList,
-    'Compare visual polish, workflow clarity, edge-case handling, and end-to-end value delivery across ALL pages (not only the top page). Call out concrete gaps.',
+    ...(tourBenchmarks
+      ? [
+          '## Benchmark sites to explore thoroughly in Chrome (including logged-in screens)',
+          benchmarksList,
+          'Compare visual polish, workflow clarity, edge-case handling, and end-to-end value delivery across ALL pages (not only the top page). Call out concrete gaps.'
+        ]
+      : [
+          '## Benchmark sites (do NOT tour them this round)',
+          benchmarksList,
+          'The last round changed internal logic/data only, so re-touring the benchmark sites would spend review time without new information. Use the saved benchmark screenshots above if you need a reference, and spend the time on the changed areas, the frontier queue and unchecked flows.'
+        ]),
     '',
     '## Runtime Error Logs (browser console / load failures / crashes)',
     formatErrorsBlock(context.errors),
@@ -2710,13 +2781,18 @@ export function buildMainTriagePrompt(input: {
 
   return [
     `You are the **Main Agent (Orchestrator, Finding Validator & Value Gatekeeper)** for project "${projectName}" (Round ${round}/${maxRounds}).`,
-    'Your Review Subagent has just completed a live Chrome inspection and produced a review report. Your job is to:',
+    'Your Review Subagent has just completed a live Chrome inspection and produced a review report.',
+    '**Keep this step short (aim for about 5 minutes).** You are validating and ordering the reviewer\'s findings, not re-auditing the codebase: open only the files a finding cites (or the one place needed to confirm a root cause), decide, and write a brief note. Every minute here is a minute not spent fixing.',
+    'Your job is to:',
     '1. Read the Review Subagent\'s report and verify EVERY finding against the actual codebase and product goals.',
     '2. **Filter & Handle Subtle / Questionable Findings**: If any finding is subtle, a false positive, based on a misunderstanding, overly pedantic, or would actually harm user value, DO NOT blindly forward it to the Implementer. Either dismiss it with a clear reason, refine its direction/acceptanceCriteria so the fix improves real value, or directly handle/verify it yourself if it is a small clarification/check.',
     '3. **Verify Every Human System Value Requirement**: Independently check the Human System Value Specification below. Mark each requirement as `"verified"`, `"failed"`, or `"pending"` with concrete evidence. Set `"allHumanValuesSatisfied": true` ONLY when EVERY human value requirement is genuinely achieved in the live system.',
     '4. **Choose the route before choosing findings** (goal: the most quality gained per unit of time). Work in this order and state the current phase with its reason in `summary` and the triage note: (1) **Subtract** — remove legacy code, legacy data/seed, duplicate sources of truth, and features the concept dropped that keep producing symptoms; (2) **Skeleton** — settle the primary screen structure and navigation the concept and benchmarks call for; (3) **Fill** — wire individual features and polish. Do not schedule polish on a screen whose skeleton is about to change. Deterministic build/test/sync blockers always come first.',
     `5. **Merge by root cause, then cap**: merge findings that share one root cause into a single accepted finding (list the symptoms and every affected screen in \`detail\`). Accept at most **${maxFindingsPerRound} root-cause findings**, highest leverage first; Ferret queues the overflow into the Exploration Knowledge Base Frontier. A broad deletion that removes a root cause is one finding even if it touches many files. Never accept "keep the legacy module because tests depend on it": tests that only lock legacy behaviour are rewritten or deleted with it.`,
-    '6. **Balance and blind spots**: treat additive bloat and blocked-with-no-action guardrails reported by the reviewer as value regressions. If `uncheckedAreas` contains a core value flow, accept a finding that makes it checkable locally (fixture, sandbox mode, deterministic stub) instead of assuming it works.',
+    '   - **No bundling**: merge only findings that literally share one root cause (same source module, same stored data, same rule). Never pack unrelated issues into one finding to fit under the cap — each accepted finding must be completable and verifiable on its own, so a failure in one cannot take the others down with it. A round should stay around 40 changed files; if one root-cause removal needs more than that, make it the only finding of the round.',
+    '   - **Stale data is its own finding**: if symptoms come from records saved under an abandoned model, accept ONE finding for a data normalization migration plus a clean deterministic seed (one persona per state), instead of screen patches.',
+    '   - **Protect the gate**: if the verification gate depends on the network, rebuilds the app on every run, or covers almost nothing behind login, fixing the gate is higher leverage than any product finding — a gate that flakes rolls back a whole round of correct work.',
+    '6. **Balance and blind spots**: a core flow listed in `uncheckedAreas` that is already in the Knowledge Base frontier (reported in an earlier round too) must be accepted now, not deferred again. Treat additive bloat and blocked-with-no-action guardrails reported by the reviewer as value regressions. If `uncheckedAreas` contains a core value flow, accept a finding that makes it checkable locally (fixture, sandbox mode, deterministic stub) instead of assuming it works.',
     ...(lockValuesWithDeterministicTests
       ? [
           '7. **Lock fixes with the cheapest reliable deterministic test**: a functional fix is proven by an automated deterministic test, not by a claim. Use unit/integration tests for logic and single endpoints, and E2E (e.g. `tests/*.e2e.ts` with `npx e2e run --strict-cache`) for post-login, cross-screen and multi-step flows. Before marking a value requirement `"verified"`, confirm it is backed by passing tests and that adjacent workflows did not regress. If a critical flow has no such test, require one in an `acceptedFindings` item.'
@@ -2757,7 +2833,7 @@ export function buildMainTriagePrompt(input: {
     ...(triageReportFile
       ? [
           '## Triage Markdown Note (REQUIRED)',
-          `Write a concise triage summary to \`${triageReportFile}\` explaining which findings you accepted/adjusted for the Implementer, which subtle findings you dismissed or handled yourself (and why), and the verification status of each human value requirement.`,
+          `Write a concise triage summary (about one screen; a table of decisions, no essays) to \`${triageReportFile}\` stating the current phase, which findings you accepted/adjusted for the Implementer, which you dismissed or handled yourself (one line of reason each), and the verification status of each human value requirement.`,
           ''
         ]
       : []),
@@ -2801,12 +2877,14 @@ export function buildMainTriagePrompt(input: {
     '      "note": "Concrete evidence of whether this human value requirement is achieved"',
     '    }',
     '  ],',
+    '  "nextRoundBenchmarkTour": true | false,',
     '  "lessons": ["Reusable lesson for future rounds (optional)"]',
     '}',
     '</ferret_triage>',
     '',
     'Rules:',
     '- Autonomous ADE rule: NEVER pause to ask the human questions. Decide decisively based on product value, codebase evidence, and human lessons.',
+    '- Set `"nextRoundBenchmarkTour": true` only when the findings you accepted change screen structure/navigation, pricing presentation, or public copy; set it to `false` for internal logic, data consistency, test or gate work, so the next review skips re-touring the benchmark sites.',
     '- Return `"verdict": "ok"` ONLY when `"acceptedFindings"` is empty AND `"allHumanValuesSatisfied"` is `true` AND every requirement in `valueChecks` is `"verified"`.',
     '- If any human value requirement is still `"pending"` or `"failed"`, make sure its root cause is either in `"acceptedFindings"` (within the cap, in phase order) or named in the triage note as queued for a later round, so the loop never ends with it silently dropped.'
   ].join('\n')
@@ -2920,6 +2998,21 @@ export function buildImplementerPrompt(input: {
     previousModel: string
     reason: string
   }
+  /** 実装後のゲートが失敗した直後の修復依頼。変更は作業ツリーに残っている（ロールバック前の1回だけ） */
+  gateRepair?: {
+    command: string
+    exitCode: number | null
+    outputTail?: string
+    infraHint?: string | null
+  }
+  /** 直前のラウンドがロールバックされたため、同じ指摘を退避パッチからやり直す依頼 */
+  rollbackRedo?: {
+    round: number
+    reason: string
+    failedPatchFile?: string
+    gateOutputTail?: string
+    infraHint?: string | null
+  }
 }): string {
   const {
     projectName,
@@ -2944,7 +3037,9 @@ export function buildImplementerPrompt(input: {
     lockValuesWithDeterministicTests = true,
     efficiencyStrategy,
     resultFile,
-    escalation
+    escalation,
+    gateRepair,
+    rollbackRedo
   } = input
   const benchmarksList = context.benchmarkUrls.length
     ? context.benchmarkUrls.map((b) => `- ${b.label}: ${b.url}${b.exploreNote ? ` (${b.exploreNote})` : ''}`).join('\n')
@@ -2967,6 +3062,35 @@ export function buildImplementerPrompt(input: {
     `An independent ${sourceActor} identified issues that must be fixed completely so the next Chrome review and Main Agent verification pass.`,
     '- Subscription-only rule: Operate strictly within this subscribed CLI session. Never invoke paid pay-per-token API keys.',
     '',
+    ...(gateRepair
+      ? [
+          '## GATE REPAIR — your changes are still in the working tree (do this first, nothing else)',
+          `Ferret ran the verification gate after your implementation and it failed: \`${gateRepair.command}\` (exit ${gateRepair.exitCode ?? '?'}).`,
+          'If the gate is still failing after this repair, Ferret rolls back **everything** you changed this round. Do not start over, do not add scope, do not touch findings that already work. Find why the gate fails and make it pass.',
+          ...(gateRepair.infraHint
+            ? [`- The output looks like a failure of the gate\'s own environment (\`${gateRepair.infraHint}\`), not of the product: make the gate independent of the network and of fresh rebuilds (local assets, reuse the existing build, deterministic start script) instead of changing product behaviour.`]
+            : []),
+          '- If one finding\'s change is what breaks the gate and you cannot fix it quickly, revert only that finding\'s files (`git checkout -- <files>`) and list it in `remainingItems`, so the other findings survive.',
+          ...(gateRepair.outputTail ? ['Gate output (tail):', '```', gateRepair.outputTail.slice(-2400), '```'] : []),
+          ''
+        ]
+      : []),
+    ...(rollbackRedo
+      ? [
+          `## REDO AFTER ROLLBACK — Round ${rollbackRedo.round} did not land`,
+          `Round ${rollbackRedo.round} implemented the findings below, but the verification gate failed and Ferret rolled the whole change back: ${rollbackRedo.reason}`,
+          'Nothing from that round is in the repository. These are the SAME findings, not new ones.',
+          ...(rollbackRedo.failedPatchFile
+            ? [`- The complete rolled-back change is saved as a patch: \`${rollbackRedo.failedPatchFile}\`. Start from it instead of rewriting: \`git apply --3way --whitespace=nowarn ${rollbackRedo.failedPatchFile}\` (apply per file with \`--include\` if part of it conflicts).`]
+            : []),
+          '- First fix what made the gate fail, then run the gate command yourself and confirm it passes before finishing.',
+          ...(rollbackRedo.infraHint
+            ? [`- The failure looked like the gate\'s own environment (\`${rollbackRedo.infraHint}\`): remove the gate\'s dependency on the network / fresh rebuilds rather than changing product behaviour.`]
+            : []),
+          ...(rollbackRedo.gateOutputTail ? ['Gate output from the rolled-back round (tail):', '```', rollbackRedo.gateOutputTail.slice(-2400), '```'] : []),
+          ''
+        ]
+      : []),
     ...(escalation
       ? [
           '## Escalation Notice (Previous Implementer Stalled)',
@@ -3039,6 +3163,8 @@ export function buildImplementerPrompt(input: {
     '   - Before finishing, search for every other call site and screen that uses the changed logic or shows the same value, and make them consistent. Fixing the reported screen alone is not done.',
     '   - Do not infer state by matching display strings or regexes on rendered text; use the underlying data. Do not add per-row queries inside list endpoints (N+1); batch them.',
     '   - Leave unrelated refactors out.',
+    '   - **One finding at a time**: finish a finding, run the tests that cover it, then start the next. Do not interleave findings — if the round has to be cut short, completed findings must stand on their own.',
+    '   - **Keep the gate deterministic**: anything you add to the verification path (test start scripts, fixtures, E2E setup) must run offline and must not rebuild the app or download assets on every run. A gate that fails for reasons unrelated to the product rolls back all of this round\'s work.',
     ...(deferredFindingsCount > 0
       ? [`   - Note: ${deferredFindingsCount} lower-priority finding(s) were intentionally deferred to subsequent rounds so you can finish this focused batch **100% cleanly** without timing out or leaving half-finished edits.`]
       : []),
@@ -3233,10 +3359,13 @@ export function summarizeRunProgress(run: Pick<LoopRun, 'rounds' | 'valueRequire
       ...(r.implement?.filesChanged ?? []),
       ...(r.implement?.gitChangedFiles ?? [])
     ]
+    // ロールバックされたラウンドの変更はリポジトリに残っていないので、累計の「変更ファイル」に数えない
+    const landed = !r.qualityGate?.rolledBack
     const roundFileSet = new Set<string>()
     for (const f of implFiles) {
       const clean = f.trim()
       if (!clean) continue
+      if (!landed) continue
       roundFileSet.add(clean)
       allFiles.add(clean)
     }
@@ -3249,7 +3378,7 @@ export function summarizeRunProgress(run: Pick<LoopRun, 'rounds' | 'valueRequire
       ...(findingsCount !== undefined && prevFindingsCount !== undefined ? { findingsDelta: findingsCount - prevFindingsCount } : {}),
       resolvedFromPrevious,
       filesChangedCount: roundFileSet.size,
-      completedItemsCount: r.implement?.completedItems?.length ?? 0,
+      completedItemsCount: landed ? (r.implement?.completedItems?.length ?? 0) : 0,
       ...(r.implement?.summary ? { implementSummary: r.implement.summary } : {}),
       ...(r.implement?.timedOut ? { implementTimedOut: true } : {})
     })
@@ -3431,7 +3560,7 @@ export function formatMorningSummaryMarkdown(run: LoopRun): string {
         ? `${r.review.valueProofScore}${delta?.scoreDelta ? ` (${delta.scoreDelta > 0 ? '+' : ''}${delta.scoreDelta})` : ''}`
         : '—'
       const filesCount = new Set([...(r.implement?.filesChanged ?? []), ...(r.implement?.gitChangedFiles ?? [])]).size
-      const filesCell = filesCount > 0 ? `${filesCount} files` : '—'
+      const filesCell = r.qualityGate?.rolledBack ? '0（ロールバック）' : filesCount > 0 ? `${filesCount} files` : '—'
       const headline = esc(
         r.qualityGate?.rolledBack
           ? `退行防止ロールバック: ${r.qualityGate.reason}`
@@ -3507,6 +3636,12 @@ export function formatRoundOverviewMarkdown(
   }
 
   lines.push('## ① 何を検証したか', '')
+  if (round.redoOfRound !== undefined) {
+    lines.push(`- **Round ${round.redoOfRound} のやり直し**: 前ラウンドはゲート失敗でロールバックされ何も反映されていないため、レビューと精査を飛ばし、同じ指摘を退避パッチから再開`)
+  }
+  if (round.qualityGate?.repairAttempted) {
+    lines.push(`- **ロールバック前の修復**: 実装後のゲートが失敗したため、変更を残したまま修復を1回実施 → ${round.qualityGate.rolledBack ? '直らずロールバック' : '通過'}`)
+  }
   if (round.context.deterministicGate) {
     const g = round.context.deterministicGate
     lines.push(`- **決定論的プレゲート**: \`${g.command}\` → **${g.ok ? '合格' : `失敗 (exit ${g.exitCode ?? '?'})`}** (${(g.durationMs / 1000).toFixed(1)}s)${round.gateSkippedReview ? ' — レビューをスキップして即修正へ直行' : ''}`)

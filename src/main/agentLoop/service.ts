@@ -26,6 +26,7 @@ import {
   createEmptyExplorationKnowledge,
   createLoopRunId,
   detectNetworkError,
+  detectGateInfraFailure,
   detectQuotaExhausted,
   detectReviewStagnation,
   enrichFindingsWithRoundScreenshots,
@@ -86,6 +87,7 @@ import { ensureGitExclude } from '../sessions/gitexclude'
 import {
   collectLoopRoundContext,
   collectSavedRoundScreenshots,
+  captureFullWorkspacePatch,
   createGitCheckpointCommit,
   detectDefaultPostImplementCommand,
   detectDefaultVerifyCommand,
@@ -1192,6 +1194,10 @@ export class AgentLoopService {
                   : `Deterministic pre-gate command \`${gateRes.command}\` failed with exit code ${gateRes.exitCode ?? '?'}.`,
                 acceptanceCriteria: `Command \`${gateRes.command}\` exits with code 0.`
               }
+              const preGateInfra = detectGateInfraFailure(gateRes)
+              if (preGateInfra) {
+                gateFinding.detail = `${gateFinding.detail}\n\nThis looks like a failure of the gate's own environment (${preGateInfra}), not of the product. Make the gate independent of the network, of missing commands and of fresh rebuilds instead of changing product behaviour.`
+              }
               const gateSummary = `Deterministic verification gate failed (\`${gateRes.command}\`, exit ${gateRes.exitCode ?? '?'}). Skipped Chrome review to fix deterministically first.`
 
               if (run.currentRound >= run.maxRounds) {
@@ -1361,7 +1367,46 @@ export class AgentLoopService {
           // 2-B. 通常モード（E2E・決定論テストで修正判定を行い、Claude Chrome は必要な節目で「人の代わりの違和感チェック」として実行）
           const cadence = run.chromeReviewCadence ?? config.chromeReviewCadence ?? 'smart'
           const prevRound = run.rounds.length >= 2 ? run.rounds[run.rounds.length - 2] : undefined
-          const prevHasRemainingQueue = Boolean(
+          // 2-A'. 直前のラウンドがロールバックされた場合: リポジトリは前ラウンド開始時点に戻っているので、
+          // レビューと精査をやり直さず、同じ指摘を退避パッチから再開させる（連続では行わない）。
+          // ここを通常経路に流すと「前ラウンドは成功した」前提の残タスクを誤って起票し、同じ作業を一から繰り返す。
+          const prevRolledBack = prevRound?.qualityGate?.rolledBack === true
+          if (prevRolledBack && prevRound && prevRound.redoOfRound === undefined && run.executionMode !== 'supervised' && run.currentRound < run.maxRounds) {
+            const prevIssues = combineRoundIssues(prevRound)
+            if (prevIssues.findings.length > 0) {
+              roundObj.redoOfRound = prevRound.round
+              const prevGate = prevRound.qualityGate!
+              await this.runImplementStep(
+                root,
+                run,
+                roundObj,
+                prevIssues.source,
+                prevIssues.findings,
+                `[Redo of Round ${prevRound.round} — rolled back, nothing landed] ${prevIssues.summary}`,
+                extraEnv,
+                signal,
+                {
+                  useGoalCommand,
+                  executionEngine,
+                  rollbackRedo: {
+                    round: prevRound.round,
+                    reason: prevGate.reason,
+                    ...(prevGate.failedPatchFile ? { failedPatchFile: prevGate.failedPatchFile } : {}),
+                    ...(prevGate.gateOutputTail ? { gateOutputTail: prevGate.gateOutputTail } : {}),
+                    ...(prevGate.gateInfraSuspected ? { infraHint: 'gate environment (network / missing command / rebuild)' } : {})
+                  }
+                }
+              )
+              if (signal.aborted) return
+              roundObj.finishedAt = this.now().toISOString()
+              consecutiveRoundErrors = 0
+              await this.persistMorningSummary(root, run)
+              run.currentRound += 1
+              continue
+            }
+          }
+
+          const prevHasRemainingQueue = !prevRolledBack && Boolean(
             (prevRound?.implement?.deferredFindingsCount ?? 0) > 0
             || (prevRound?.implement?.remainingItems?.length ?? 0) > 0
           )
@@ -1879,6 +1924,7 @@ export class AgentLoopService {
       valueChecks: parsed.valueChecks,
       lessons: parsed.lessons,
       ...(parsed.understandings.length > 0 ? { understandings: parsed.understandings } : {}),
+      ...(parsed.benchmarkTourNextRound !== undefined ? { benchmarkTourNextRound: parsed.benchmarkTourNextRound } : {}),
       ...(ensuredTriage ? { triageReportFile: ensuredTriage } : {}),
       promptFile,
       resultFile,
@@ -1907,7 +1953,11 @@ export class AgentLoopService {
     reviewSummary: string,
     extraEnv: Record<string, string>,
     signal: AbortSignal,
-    opts?: { useGoalCommand?: boolean; executionEngine?: LoopExecutionEngine }
+    opts?: {
+      useGoalCommand?: boolean
+      executionEngine?: LoopExecutionEngine
+      rollbackRedo?: { round: number; reason: string; failedPatchFile?: string; gateOutputTail?: string; infraHint?: string | null }
+    }
   ): Promise<LoopImplementResult> {
     await this.syncSteeringFromDisk(root, run)
     const stagnation = detectReviewStagnation(run.rounds.slice(0, -1), roundObj.review)
@@ -1930,7 +1980,7 @@ export class AgentLoopService {
       this.readLessons(root),
       this.readKnowledge(root)
     ])
-    const prompt = buildImplementerPrompt({
+    const promptInput: Parameters<typeof buildImplementerPrompt>[0] = {
       projectName: run.projectName,
       goal: run.goal,
       round: roundObj.round,
@@ -1962,6 +2012,10 @@ export class AgentLoopService {
             }
           }
         : {})
+    }
+    const prompt = buildImplementerPrompt({
+      ...promptInput,
+      ...(opts?.rollbackRedo ? { rollbackRedo: opts.rollbackRedo } : {})
     })
 
     await this.writeStepPrompt(root, promptFile, prompt)
@@ -1978,31 +2032,32 @@ export class AgentLoopService {
       resultFile,
       engine: opts?.executionEngine
     })
-    const execRes = await this.runner({
+    const runImplementer = (stepPrompt: string, stepPromptFile: string, stepResultFile: string) => this.runner({
       agent: roleCfg.agent,
       role: 'implementer',
       model: roleCfg.model,
       extraArgs: roleCfg.extraArgs,
-      prompt,
+      prompt: stepPrompt,
       cwd: root,
       agentsPrefs: this.deps.getAgentPrefs(),
       extraEnv,
       useGoalCommand: !!opts?.useGoalCommand,
       executionEngine: opts?.executionEngine,
-      promptFile,
-      resultFile,
+      promptFile: stepPromptFile,
+      resultFile: stepResultFile,
       signal,
       onChunk: (chunk) => this.appendLiveLog('implementer', chunk),
       onPtyReady: (ptyId) => this.setLiveLogPty('implementer', ptyId),
       registerControls: (ctrl) => this.stepControls.set('implementer', ctrl)
     })
+    const execRes = await runImplementer(prompt, promptFile, resultFile)
     this.stepControls.delete('implementer')
     this.clearLiveLogs('implementer')
 
     if (execRes.aborted) throw new Error('Aborted')
 
     // クォータ枯渇・タイムアウト時でも途中成果とログ・git 差分・チェックポイントを確実に保存する
-    const [logFile, git] = await Promise.all([
+    const [logFile, gitFirst] = await Promise.all([
       this.writeStepLog(root, run.id, roundObj.round, 'implementer', execRes.output, execRes.stderr),
       readGitSnapshot(root)
     ])
@@ -2015,7 +2070,8 @@ export class AgentLoopService {
       ? (execRes.networkError || (parsed.filesChanged.length === 0 && parsed.summary === 'Implementation step finished.' ? (detectNetworkError(execRes.stderr) || detectNetworkError(execRes.output)) : null))
       : null
     const networkInterrupted = Boolean(networkMessage)
-    const gitChangedFiles = git.changedFiles ?? []
+    let git = gitFirst
+    let gitChangedFiles = git.changedFiles ?? []
     const filesChanged = parsed.filesChanged.length > 0 ? parsed.filesChanged : gitChangedFiles
     const summary = quotaExhausted
       ? `[Stopped: quota reached — partial progress saved (${filesChanged.length} file(s))] ${quotaMessage}`
@@ -2027,18 +2083,19 @@ export class AgentLoopService {
               : `Reached step time limit with partial progress saved (${filesChanged.length} file(s) modified). Continuing to the next round to verify and complete remaining fixes.`)
           : parsed.summary
     // 完全な差分は round-N/changes.diff に退避し、run JSON の肥大化（50ラウンド超）を防ぐ
-    const diffFile = git.diffSnippet
+    let diffFile = git.diffSnippet
       ? await this.writeStepDiff(root, run.id, roundObj.round, git.diffSnippet)
       : null
-    const inlineDiff = git.diffSnippet ? git.diffSnippet.slice(0, AGENT_LOOP_LIMITS.maxInlineDiffChars) : undefined
+    let inlineDiff = git.diffSnippet ? git.diffSnippet.slice(0, AGENT_LOOP_LIMITS.maxInlineDiffChars) : undefined
 
     // ゼロ退行プロモーションゲート: チェックポイントコミット前に決定論検証（型・単体テスト・E2E）を実行し、
     // 緑ベースラインからの退行や失敗数悪化があれば変更パッチを退避して自動ロールバックする。
     const gitMode = run.gitCheckpointMode ?? 'branch'
     const rollbackEnabled = run.rollbackOnRegression !== false
     const verifyCmd = run.verifyCommand?.trim()
-    const postVerifyGate = !quotaExhausted && !networkInterrupted && !signal.aborted && verifyCmd && gitChangedFiles.length > 0
-      ? await this.executeDeterministicGate(root, verifyCmd, signal, roundObj.context.serverHealth?.url ?? run.healthCheckUrl)
+    const gateHealthUrl = roundObj.context.serverHealth?.url ?? run.healthCheckUrl
+    let postVerifyGate = !quotaExhausted && !networkInterrupted && !signal.aborted && verifyCmd && gitChangedFiles.length > 0
+      ? await this.executeDeterministicGate(root, verifyCmd, signal, gateHealthUrl)
       : undefined
 
     let qualityGate = evaluateRoundQualityGate({
@@ -2048,13 +2105,69 @@ export class AgentLoopService {
       implementQuotaExhausted: quotaExhausted
     })
 
+    // ロールバック前の修復（1回だけ）: 変更を作業ツリーに残したまま、ゲートの失敗だけを直させる。
+    // 全か無かのロールバックは、最後の1箇所（テストの起動スクリプトなど）の失敗で1ラウンド分の正しい変更を捨ててしまう。
+    let repairAttempted = false
+    if (
+      qualityGate.regressionDetected && rollbackEnabled && gitMode !== 'off' && gitChangedFiles.length > 0
+      && postVerifyGate && verifyCmd && !execRes.timedOut && !quotaExhausted && !networkInterrupted && !signal.aborted
+    ) {
+      repairAttempted = true
+      const repairPromptFile = `${roundRel}/implementer-repair-prompt.md`
+      const repairResultFile = `${roundRel}/implementer-repair-result.json`
+      const repairPrompt = buildImplementerPrompt({
+        ...promptInput,
+        resultFile: repairResultFile,
+        gateRepair: {
+          command: postVerifyGate.command,
+          exitCode: postVerifyGate.exitCode,
+          ...(postVerifyGate.outputTail ? { outputTail: postVerifyGate.outputTail } : {}),
+          infraHint: detectGateInfraFailure(postVerifyGate)
+        }
+      })
+      await this.writeStepPrompt(root, repairPromptFile, repairPrompt)
+      this.startLiveLog(run.id, roundObj.round, 'implementer', roleCfg.agent, roleCfg.model, this.now().toISOString(), {
+        promptFile: repairPromptFile,
+        resultFile: repairResultFile,
+        engine: opts?.executionEngine
+      })
+      const repairRes = await runImplementer(repairPrompt, repairPromptFile, repairResultFile)
+      this.stepControls.delete('implementer')
+      this.clearLiveLogs('implementer')
+      if (repairRes.aborted) throw new Error('Aborted')
+      const repairStopped = Boolean(
+        repairRes.quotaExhausted || detectQuotaExhausted(repairRes.stderr) || detectQuotaExhausted(repairRes.output)
+      )
+      if (!repairStopped && !signal.aborted) {
+        git = await readGitSnapshot(root)
+        gitChangedFiles = git.changedFiles ?? []
+        if (git.diffSnippet) {
+          diffFile = await this.writeStepDiff(root, run.id, roundObj.round, git.diffSnippet)
+          inlineDiff = git.diffSnippet.slice(0, AGENT_LOOP_LIMITS.maxInlineDiffChars)
+        }
+        if (gitChangedFiles.length > 0) {
+          postVerifyGate = await this.executeDeterministicGate(root, verifyCmd, signal, gateHealthUrl)
+          qualityGate = evaluateRoundQualityGate({
+            baselineGate: roundObj.context.deterministicGate,
+            postGate: postVerifyGate,
+            implementTimedOut: execRes.timedOut,
+            implementQuotaExhausted: quotaExhausted
+          })
+        }
+      }
+    }
+    const gateInfraHint = qualityGate.regressionDetected ? detectGateInfraFailure(postVerifyGate) : null
+
     let checkpoint: { sha?: string; message?: string } = {}
     let postCommandResult: LoopPostCommandResult | undefined
 
     if (qualityGate.regressionDetected && rollbackEnabled && gitMode !== 'off' && gitChangedFiles.length > 0) {
+      // 退避パッチは切り詰めず、新規ファイルも含めて丸ごと保存する（次のラウンドが git apply でそのまま再開できるように）
       const failedPatchRel = `${AGENT_LOOP_DIR}/${run.id}/round-${roundObj.round}/failed.patch`
-      if (git.diffSnippet) {
-        const savedPatch = await this.writeContainedMarkdown(root, failedPatchRel, git.diffSnippet.slice(0, AGENT_LOOP_LIMITS.maxDiffFileChars))
+      const fullPatch = await captureFullWorkspacePatch(root, run.baselineUntrackedFiles ?? []).catch(() => null)
+      const patchText = fullPatch || (git.diffSnippet ? git.diffSnippet.slice(0, AGENT_LOOP_LIMITS.maxDiffFileChars) : '')
+      if (patchText) {
+        const savedPatch = await this.writeContainedMarkdown(root, failedPatchRel, patchText)
         if (savedPatch) qualityGate.failedPatchFile = savedPatch
       }
       const rolledBack = await rollbackUncommittedChanges(root, run.baselineUntrackedFiles ?? []).catch(() => false)
@@ -2077,6 +2190,14 @@ export class AgentLoopService {
           implementQuotaExhausted: quotaExhausted
         })
       }
+    }
+    if (repairAttempted) qualityGate.repairAttempted = true
+    if (qualityGate.regressionDetected && postVerifyGate?.outputTail) {
+      qualityGate.gateOutputTail = postVerifyGate.outputTail.slice(-3000)
+    }
+    if (gateInfraHint) {
+      qualityGate.gateInfraSuspected = true
+      qualityGate.reason = `${qualityGate.reason}（ゲートの実行環境が原因の可能性: ${gateInfraHint}）`
     }
     roundObj.qualityGate = qualityGate
 
@@ -2469,7 +2590,30 @@ export class AgentLoopService {
     }
   }
 
+  /**
+   * 決定論ゲートを実行し、失敗したら同じコマンドをもう1回だけ流す。
+   * 1回の失敗で「退行」と決めると、外部通信や起動の揺れだけで1ラウンド分の正しい変更が全部ロールバックされる。
+   * 2回目で通った場合は flaky として記録し、合否は2回目の結果で判定する。
+   */
   private async executeDeterministicGate(
+    root: string,
+    rawCommand: string,
+    signal: AbortSignal,
+    healthUrl?: string
+  ): Promise<LoopPostCommandResult> {
+    const first = await this.executeDeterministicGateOnce(root, rawCommand, signal, healthUrl)
+    if (first.ok || signal.aborted) return first
+    const second = await this.executeDeterministicGateOnce(root, rawCommand, signal, healthUrl)
+    if (signal.aborted) return first
+    return {
+      ...second,
+      durationMs: first.durationMs + second.durationMs,
+      retries: 1,
+      ...(second.ok ? { flaky: true } : {})
+    }
+  }
+
+  private async executeDeterministicGateOnce(
     root: string,
     rawCommand: string,
     signal: AbortSignal,
