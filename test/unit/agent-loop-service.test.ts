@@ -2178,7 +2178,8 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
       securityMode: 'off',
       gitCheckpointMode: 'branch'
     })
-    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
+    // git を何度も起動する3ラウンド。Windows の CI では既定の8秒に収まらないので長めに待つ
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved', 50_000)
     const rounds = done.runs[0]!.rounds
     const r1 = rounds[0]!
     expect(r1.qualityGate?.regressionDetected).toBe(true)
@@ -2221,7 +2222,7 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
     expect(done.knowledge?.failurePatterns.some((p) => p.domain === 'regression')).toBe(true)
     const kbMd = await readFile(join(root, '.ferret', 'agent-loop', 'knowledge.md'), 'utf8')
     expect(kbMd).toContain('67%')
-  })
+  }, 60_000)
 
   it('揺れるゲート: 実装後のゲートが1回落ちても再実行で通ればロールバックせず、そのまま反映する', async () => {
     const { root, project } = await makeWorkspace()
@@ -2275,7 +2276,7 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
       securityMode: 'off',
       gitCheckpointMode: 'branch'
     })
-    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved', 50_000)
     const r1 = done.runs[0]!.rounds[0]!
     expect(r1.qualityGate?.passed).toBe(true)
     expect(r1.qualityGate?.rolledBack).toBeFalsy()
@@ -2285,5 +2286,5 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
     expect(implCalls).toBe(1)
     expect(done.runs[0]!.rounds).toHaveLength(2)
     expect((await readFile(join(root, 'app.ts'), 'utf8')).replace(/\r\n/g, '\n')).toBe('export const price = 2000\n')
-  })
+  }, 60_000)
 })
