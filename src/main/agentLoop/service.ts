@@ -71,6 +71,7 @@ import {
   collectLoopRoundContext,
   collectSavedRoundScreenshots,
   createGitCheckpointCommit,
+  detectDefaultVerifyCommand,
   listUntrackedFiles,
   prepareGitCheckpointBranch,
   probeLocalHealth,
@@ -106,6 +107,8 @@ export interface AgentLoopServiceDeps extends LoopContextCollectorDeps {
   restartDevServer?: (root: string, command: string) => Promise<boolean>
   /** テストで差し替え可能な実装後ビルド・実機反映コマンド実行 */
   runPostImplementCommand?: (root: string, command: string, signal: AbortSignal) => Promise<LoopPostCommandResult>
+  /** テストで差し替え可能な決定論的プレゲート（verifyCommand）実行 */
+  runDeterministicGate?: (root: string, command: string, signal: AbortSignal) => Promise<LoopPostCommandResult>
   /** ステップ失敗時のリトライ回数（既定 2） */
   stepRetryCount?: number
   /** リトライ待機ミリ秒（既定 5000。テスト時は短縮可） */
@@ -313,6 +316,8 @@ export class AgentLoopService {
     const projectBenchmarks = benchmarksFromProjectTargets(project?.urls)
     const benchmarks = mergedBenchmarks(projectBenchmarks, config.benchmarks)
     const effectiveHealthUrl = sanitizeLocalHealthUrl(config.healthCheckUrl) || localHealthUrlFromTargets(project?.urls)
+    const effectiveVerifyCommand = config.verifyCommand
+      || (config.enforceDeterministicGate ? await detectDefaultVerifyCommand(root).catch(() => '') : '')
     const nowDate = this.now()
     const createdAt = nowDate.toISOString()
     const deadlineAt = config.maxDurationHours > 0
@@ -346,9 +351,11 @@ export class AgentLoopService {
       ...(effectiveHealthUrl ? { healthCheckUrl: effectiveHealthUrl } : {}),
       ...(config.devServerCommand ? { devServerCommand: config.devServerCommand } : {}),
       maxFindingsPerRound: config.maxFindingsPerRound,
-      ...(config.verifyCommand ? { verifyCommand: config.verifyCommand } : {}),
+      ...(effectiveVerifyCommand ? { verifyCommand: effectiveVerifyCommand } : {}),
       ...(config.postImplementCommand ? { postImplementCommand: config.postImplementCommand } : {}),
       requireFindingScreenshots: config.requireFindingScreenshots,
+      enforceDeterministicGate: config.enforceDeterministicGate,
+      lockValuesWithDeterministicTests: config.lockValuesWithDeterministicTests,
       ...(config.efficiencyStrategy ? { efficiencyStrategy: config.efficiencyStrategy } : {}),
       executionMode: config.executionMode,
       securityMode: config.securityMode,
@@ -493,6 +500,8 @@ export class AgentLoopService {
       if (config.verifyCommand) run.verifyCommand = config.verifyCommand
       if (config.postImplementCommand) run.postImplementCommand = config.postImplementCommand
       run.requireFindingScreenshots = config.requireFindingScreenshots
+      run.enforceDeterministicGate = config.enforceDeterministicGate
+      run.lockValuesWithDeterministicTests = config.lockValuesWithDeterministicTests
       if (config.efficiencyStrategy) run.efficiencyStrategy = config.efficiencyStrategy
     }
     const hours = run.maxDurationHours ?? config.maxDurationHours
@@ -877,6 +886,8 @@ export class AgentLoopService {
       }
 
       let consecutiveRoundErrors = 0
+      let consecutiveStagnantGateSkips = 0
+      const enforceGate = run.enforceDeterministicGate ?? config.enforceDeterministicGate ?? true
 
       while (run.currentRound <= run.maxRounds) {
         if (signal.aborted) return
@@ -932,6 +943,67 @@ export class AgentLoopService {
         await this.publish()
 
         try {
+          // 1.5 決定論的プレゲート（型チェック / 単体テスト / npx e2e run --strict-cache 等）
+          // 壊れた状態で Chrome レビューに 20 分費やすのを防ぎ、失敗時は即座に Implementer へ差し戻す
+          const gateCmd = run.verifyCommand?.trim()
+            || (enforceGate ? await detectDefaultVerifyCommand(root).catch(() => '') : '')
+          if (enforceGate && gateCmd && consecutiveStagnantGateSkips < 2) {
+            const gateRes = await this.executeDeterministicGate(root, gateCmd, signal)
+            if (signal.aborted) return
+            roundObj.context.deterministicGate = gateRes
+            if (!gateRes.ok) {
+              roundObj.gateSkippedReview = true
+              await this.persistRoundReadme(root, run, roundObj)
+              await this.writeRun(root, run)
+              await this.publish()
+
+              const gateFinding: LoopFinding = {
+                id: 'GATE-1',
+                severity: 'critical',
+                category: 'error',
+                title: `Deterministic verification gate failed: ${gateRes.command}`,
+                detail: gateRes.outputTail
+                  ? `Deterministic pre-gate failed (exit ${gateRes.exitCode ?? '?'}):\n${gateRes.outputTail.slice(-1400)}`
+                  : `Deterministic pre-gate command \`${gateRes.command}\` failed with exit code ${gateRes.exitCode ?? '?'}.`,
+                acceptanceCriteria: `Command \`${gateRes.command}\` exits with code 0.`
+              }
+              const gateSummary = `Deterministic verification gate failed (\`${gateRes.command}\`, exit ${gateRes.exitCode ?? '?'}). Skipped Chrome review to fix deterministically first.`
+
+              if (run.currentRound >= run.maxRounds) {
+                roundObj.finishedAt = this.now().toISOString()
+                await this.finishRun(root, run, 'max_rounds', gateSummary)
+                return
+              }
+              if (run.executionMode === 'supervised') {
+                await this.pauseForApproval(root, run, 'implement')
+                return
+              }
+
+              const implRes = await this.runImplementStep(
+                root,
+                run,
+                roundObj,
+                'review',
+                [gateFinding],
+                gateSummary,
+                extraEnv,
+                signal,
+                { useGoalCommand, executionEngine }
+              )
+              if (signal.aborted) return
+              const touchedCount = new Set([...implRes.filesChanged, ...(implRes.gitChangedFiles ?? [])]).size
+              consecutiveStagnantGateSkips = touchedCount > 0 ? 0 : consecutiveStagnantGateSkips + 1
+              roundObj.finishedAt = this.now().toISOString()
+              consecutiveRoundErrors = 0
+              await this.persistMorningSummary(root, run)
+              run.currentRound += 1
+              continue
+            }
+            consecutiveStagnantGateSkips = 0
+            await this.writeRun(root, run)
+            await this.publish()
+          }
+
           // 2-A. 並列モード（1. レビュー + 3. セキュリティを同時実行 → メイン精査 → まとめて 2. 実装で修正）
           if (run.securityMode === 'parallel') {
             run.status = 'reviewing_and_security'
@@ -1341,6 +1413,7 @@ export class AgentLoopService {
       systemValueStatement: run.systemValueStatement,
       valueRequirements: run.valueRequirements,
       maxFindingsPerRound: run.maxFindingsPerRound ?? AGENT_LOOP_LIMITS.defaultFindingsPerRound,
+      lockValuesWithDeterministicTests: run.lockValuesWithDeterministicTests ?? true,
       efficiencyStrategy: run.efficiencyStrategy
     })
 
@@ -1483,6 +1556,7 @@ export class AgentLoopService {
       deferredFindingsCount,
       verifyCommand: run.verifyCommand,
       postImplementCommand: run.postImplementCommand,
+      lockValuesWithDeterministicTests: run.lockValuesWithDeterministicTests ?? true,
       efficiencyStrategy: run.efficiencyStrategy,
       resultFile,
       ...(escalated && stagnation.reason
@@ -1879,6 +1953,23 @@ export class AgentLoopService {
     }
   }
 
+  private async executeDeterministicGate(
+    root: string,
+    rawCommand: string,
+    signal: AbortSignal
+  ): Promise<LoopPostCommandResult> {
+    if (this.deps.runDeterministicGate) {
+      return this.deps.runDeterministicGate(root, rawCommand, signal).catch((err): LoopPostCommandResult => ({
+        command: rawCommand,
+        ok: false,
+        exitCode: null,
+        durationMs: 0,
+        outputTail: err instanceof Error ? err.message : String(err)
+      }))
+    }
+    return this.executeChainedCommand(root, rawCommand, signal)
+  }
+
   /**
    * 実装＋チェックポイントコミット直後にビルド・実機反映コマンド（例: `npm run build && npm run dev:sync -- HEAD`）を安全実行する。
    * シェルは使わず `&&` で区切った各コマンドを `tokenizeStartupCommand` + `resolveTrustedExecutable` で直接実行する。
@@ -1897,6 +1988,14 @@ export class AgentLoopService {
         outputTail: err instanceof Error ? err.message : String(err)
       }))
     }
+    return this.executeChainedCommand(root, rawCommand, signal)
+  }
+
+  private async executeChainedCommand(
+    root: string,
+    rawCommand: string,
+    signal: AbortSignal
+  ): Promise<LoopPostCommandResult> {
     const started = Date.now()
     const segments = rawCommand
       .split(/\s*&&\s*/)

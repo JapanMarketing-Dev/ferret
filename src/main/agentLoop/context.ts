@@ -750,3 +750,61 @@ export async function collectSavedRoundScreenshots(
   } catch { /* screens フォルダ未作成等（想定内） */ }
   return { appShots, benchmarkShots }
 }
+
+async function hasRegularMarker(root: string, relPath: string): Promise<boolean> {
+  const abs = join(root, ...relPath.split('/'))
+  try {
+    assertContained(root, abs)
+    const st = await lstat(abs)
+    return !st.isSymbolicLink() && (st.isFile() || st.isDirectory())
+  } catch {
+    return false
+  }
+}
+
+/**
+ * `verifyCommand` が未設定のプロジェクトで、`package.json` や `.e2e/cache` から
+ * 決定論的プレゲート用の安全な既定検証コマンドを自動検出する。
+ * （例: `pnpm run typecheck && npx e2e run --strict-cache` / `npx tsc --noEmit`）
+ */
+export async function detectDefaultVerifyCommand(root: string): Promise<string> {
+  const pkgPath = join(root, 'package.json')
+  try {
+    assertContained(root, pkgPath)
+  } catch {
+    return ''
+  }
+  const rawPkg = await safeReadText(pkgPath, 256 * 1024)
+  if (!rawPkg) return ''
+  let pkg: {
+    scripts?: Record<string, unknown>
+    dependencies?: Record<string, unknown>
+    devDependencies?: Record<string, unknown>
+  }
+  try {
+    pkg = JSON.parse(rawPkg) as typeof pkg
+  } catch {
+    return ''
+  }
+  const scripts = pkg.scripts && typeof pkg.scripts === 'object' ? pkg.scripts : {}
+  const allDeps: Record<string, unknown> = {
+    ...(pkg.dependencies && typeof pkg.dependencies === 'object' ? pkg.dependencies : {}),
+    ...(pkg.devDependencies && typeof pkg.devDependencies === 'object' ? pkg.devDependencies : {})
+  }
+  const hasPnpm = await hasRegularMarker(root, 'pnpm-lock.yaml')
+  const pm = hasPnpm ? 'pnpm' : 'npm'
+  const parts: string[] = []
+
+  if (typeof scripts.typecheck === 'string' && scripts.typecheck.trim()) {
+    parts.push(`${pm} run typecheck`)
+  } else if ((await hasRegularMarker(root, 'tsconfig.json')) && Boolean(allDeps.typescript)) {
+    parts.push('npx tsc --noEmit')
+  }
+
+  // e2e.com (e2e-inc/e2e) の Replay Cache (.e2e/cache) が存在する場合は LLM呼出0・決定論リプレイを自動組み込み
+  if (Boolean(allDeps.e2e) && (await hasRegularMarker(root, '.e2e/cache'))) {
+    parts.push('npx e2e run --strict-cache')
+  }
+
+  return parts.join(' && ')
+}

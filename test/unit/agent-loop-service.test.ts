@@ -16,7 +16,7 @@ import {
   type LoopRole
 } from '@shared/agentLoop'
 import { DEFAULT_AGENT_PREFERENCES, type Project } from '@shared/types'
-import { summarizeCrossProjectFeedback } from '../../src/main/agentLoop/context'
+import { detectDefaultVerifyCommand, summarizeCrossProjectFeedback } from '../../src/main/agentLoop/context'
 import { parseAgyModelsOutput, parseClaudeSettingsModels, parseCodexModelsCache } from '../../src/main/agentLoop/models'
 import { AgentLoopService } from '../../src/main/agentLoop/service'
 import { cleanupObsoleteSkills, syncAgentLoopSkill } from '../../src/main/agentLoop/skill'
@@ -1462,6 +1462,7 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
     await service.start({
       goal: 'Screenshot pairing test',
       verifyCommand: 'npx tsc --noEmit && npx vitest run',
+      enforceDeterministicGate: false,
       requireFindingScreenshots: true,
       efficiencyStrategy: 'ビルドと実機反映を最優先で通すこと',
       securityMode: 'off',
@@ -1497,5 +1498,113 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
     const roundMd = await readFile(join(root, ...round1.readmeFile!.split('/')), 'utf8')
     expect(roundMd).toContain('![F1: Pricing CTA low contrast](screens/F1-pricing.png)')
     expect(roundMd).toContain('![F1 Benchmark](screens/F1-benchmark-base44.png)')
+  })
+
+  it('決定論的プレゲート（e2e.com --strict-cache / typecheck 自動検出）: 失敗時は Chrome レビューをスキップして即修正へ回し、合格後にレビューへ進む', async () => {
+    const { root, project } = await makeWorkspace()
+    await writeFile(join(root, 'pnpm-lock.yaml'), 'lockfileVersion: 9\n', 'utf8')
+    await writeFile(
+      join(root, 'package.json'),
+      JSON.stringify({
+        name: 'demo-app',
+        scripts: { typecheck: 'tsc --noEmit' },
+        devDependencies: { e2e: '^0.5.0', typescript: '^5.8.0' }
+      }),
+      'utf8'
+    )
+    await mkdir(join(root, '.e2e', 'cache'), { recursive: true })
+
+    // package.json + .e2e/cache から自動検出されること
+    const detected = await detectDefaultVerifyCommand(root)
+    expect(detected).toBe('pnpm run typecheck && npx e2e run --strict-cache')
+
+    let gateAttempt = 0
+    let reviewCalls = 0
+    let triageCalls = 0
+    const implPrompts: string[] = []
+    const reviewPrompts: string[] = []
+
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => undefined,
+      emitLog: () => undefined,
+      runDeterministicGate: async (_cwd, command) => {
+        gateAttempt += 1
+        if (gateAttempt === 1) {
+          return {
+            command,
+            ok: false,
+            exitCode: 1,
+            durationMs: 30,
+            outputTail: "src/billing.ts(12,5): error TS2304: Cannot find name 'monthlyChargeJpy'"
+          }
+        }
+        return {
+          command,
+          ok: true,
+          exitCode: 0,
+          durationMs: 25,
+          outputTail: 'typecheck 0 errors · e2e strict-cache 8 passed'
+        }
+      },
+      runner: async (input) => {
+        if (input.role === 'reviewer') {
+          reviewCalls += 1
+          reviewPrompts.push(input.prompt)
+          return {
+            output: '<ferret_verdict>{"verdict":"ok","valueProofScore":98,"summary":"Live UX verified","findings":[]}</ferret_verdict>',
+            stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+          }
+        }
+        if (input.role === 'main') {
+          triageCalls += 1
+          return {
+            output: '<ferret_triage>{"verdict":"ok","allHumanValuesSatisfied":true,"summary":"All met","acceptedFindings":[],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>',
+            stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+          }
+        }
+        implPrompts.push(input.prompt)
+        return {
+          output: '<ferret_fix>{"summary":"Fixed TS2304 and added e2e strict-cache test","filesChanged":["src/billing.ts"]}</ferret_fix>',
+          stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+        }
+      }
+    })
+
+    // verifyCommand を空で開始しても Agent Loop が自動で決定論ゲートをセットして実行する
+    await service.start({
+      goal: 'Deterministic pre-gate test',
+      securityMode: 'off',
+      useMainAgentTriage: true,
+      gitCheckpointMode: 'off'
+    })
+
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
+    const run = done.runs[0]!
+
+    expect(run.verifyCommand).toBe('pnpm run typecheck && npx e2e run --strict-cache')
+    expect(run.rounds).toHaveLength(2)
+
+    // Round 1: ゲート失敗 → Chrome レビューも Main 精査もスキップして即 Implementer へ直行
+    expect(run.rounds[0]!.gateSkippedReview).toBe(true)
+    expect(run.rounds[0]!.review).toBeUndefined()
+    expect(run.rounds[0]!.triage).toBeUndefined()
+    expect(run.rounds[0]!.implement?.delegatedFindings?.[0]?.id).toBe('GATE-1')
+    expect(implPrompts[0]).toContain("TS2304: Cannot find name 'monthlyChargeJpy'")
+    expect(implPrompts[0]).toContain('npx e2e run --strict-cache')
+
+    // Round 2: ゲート合格 → Chrome レビュー1回だけ実行して完了
+    expect(run.rounds[1]!.gateSkippedReview).toBeUndefined()
+    expect(run.rounds[1]!.context.deterministicGate?.ok).toBe(true)
+    expect(reviewCalls).toBe(1)
+    expect(triageCalls).toBe(1)
+    expect(reviewPrompts[0]).toContain('Deterministic Pre-Gate Result')
+    expect(reviewPrompts[0]).toContain('PASSED')
+
+    // Round 1 README.md にも決定論ゲートスキップが記録されていること
+    const r1Md = await readFile(join(root, ...run.rounds[0]!.readmeFile!.split('/')), 'utf8')
+    expect(r1Md).toContain('決定論的プレゲート')
+    expect(r1Md).toContain('レビューをスキップして即修正へ直行')
   })
 })

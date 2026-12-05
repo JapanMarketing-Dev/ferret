@@ -147,6 +147,10 @@ export interface AgentLoopConfig {
   postImplementCommand: string
   /** ブラウザチェック時にすべての指摘へスクリーンショットを1対1でセット添付する（既定 true） */
   requireFindingScreenshots: boolean
+  /** 決定論的プレゲート: 各ラウンドの Chrome レビュー前に検証コマンド（型/テスト/e2e --strict-cache）を自動実行し、失敗時はレビューを省いて即修正へ回す（既定 true） */
+  enforceDeterministicGate: boolean
+  /** 価値要件の決定論的テスト固定: 達成した価値要件・修正済み導線を e2e.com（npx e2e run --strict-cache）や Playwright / Vitest で固定し二度とデグレさせない（既定 true） */
+  lockValuesWithDeterministicTests: boolean
   /** より速く的確に価値を上げるための実行方針・優先順位ルール（保存して毎ラウンド全 Agent へ渡す） */
   efficiencyStrategy: string
   /** auto: 全価値達成・OK まで自動で回す / supervised: レビュー・監査ごとに人の確認を挟む */
@@ -215,6 +219,8 @@ export interface LoopRoundContext {
   gitDiffStat?: string
   /** ラウンド開始前（または実装後）の localhost 死活監視結果 */
   serverHealth?: LoopServerHealth
+  /** ラウンド開始前に Ferret が自動実行した決定論的プレゲート（型/テスト/e2e --strict-cache）の結果 */
+  deterministicGate?: LoopPostCommandResult
 }
 
 export interface LoopDelegatedItem {
@@ -374,6 +380,8 @@ export interface LoopRound {
   security?: LoopStepResult
   /** このラウンドで回復不能なエラーが発生した場合のメモ（連続失敗上限までは次ラウンドへ継続） */
   error?: string
+  /** 決定論的プレゲート失敗により Chrome レビューをスキップして直接 Implementer へ回したか */
+  gateSkippedReview?: boolean
   /** このラウンドの総合まとめ Markdown（画像埋め込み＋検証・理解・依頼・改善: round-N/README.md） */
   readmeFile?: string
 }
@@ -416,6 +424,8 @@ export interface LoopRun {
   verifyCommand?: string
   postImplementCommand?: string
   requireFindingScreenshots?: boolean
+  enforceDeterministicGate?: boolean
+  lockValuesWithDeterministicTests?: boolean
   efficiencyStrategy?: string
   /** ループ開始時点に元々存在していた未追跡ファイル一覧（Git チェックポイントで巻き込みコミットしないため） */
   baselineUntrackedFiles?: string[]
@@ -534,10 +544,11 @@ export const DEFAULT_FALLBACK_IMPLEMENTER: LoopRoleConfig = {
 
 /** 速く・的確に価値を上げるための推奨実行方針プリセット（保存して毎ラウンド全 Agent へ注入） */
 export const RECOMMENDED_EFFICIENCY_STRATEGY = [
-  '1. 【ビルド・実機反映を最優先】型エラー・テスト失敗・ビルド不可・localhost未反映がある場合は、新しいUI改修より先にそれらを0件へ解消し、必ず実機サーバーへ最新コードを反映する。',
-  '2. 【小さく完全に仕上げる】1ラウンドで手を広げすぎず、重大度上位のまとまりだけを「型チェック緑 → テスト緑 → ビルド緑 → 実機反映」まで100%完了させてから次ラウンドへ渡す（中途半端な未配線コード・存在しない関数呼び出しを残さない）。',
-  '3. 【スクショ×指摘を必ずセット】ブラウザ確認した全画面・全指摘についてスクリーンショットを `screens/` に保存し、各指摘に `screenshot` と `screenUrl` を1対1で紐づける。修正側はそのスクショを直接見て根治する。',
-  '4. 【空費ゼロ】実機サーバーが古い・ビルドが壊れているときに `/tmp` へコピーして型チェックを外すような回避策で時間を浪費せず、即座に Critical 指摘として報告して修正側へ返す。'
+  '1. 【決定論的ゲート最優先】型エラー・単体テスト・E2E（`npx e2e run --strict-cache` / Playwright）・ビルド・localhost実機反映が壊れている間は、新UIより先にそれらを100%緑へ戻す。',
+  '2. 【達成した価値を決定論的テストで固定】価値要件（V1〜V12）や重要バグを直すたびに、Playwright または e2e（https://e2e.com/ の Replay Cache `.e2e/cache/` + `npx e2e run --strict-cache`、LLM呼出0で毎回決定論再現）で回帰テストを追加・更新し、二度とデグレさせない。',
+  '3. 【小さく完全に仕上げる】1ラウンドで手を広げすぎず、重大度上位のまとまりだけを「型チェック緑 → テスト緑 → ビルド緑 → 実機反映」まで100%完了させてから次ラウンドへ渡す。',
+  '4. 【スクショ×指摘を1対1セット】ブラウザ確認した全画面・全指摘についてスクリーンショットを `screens/` に保存し、各指摘に `screenshot` と `screenUrl` を紐づける。',
+  '5. 【空費ゼロ】実機サーバーが古い・ビルドが壊れているときに `/tmp` へコピーして型チェックを外す回避策は禁止。即座に Critical 指摘として報告し、修正側へ返す。'
 ].join('\n')
 
 export const DEFAULT_AGENT_LOOP_CONFIG: AgentLoopConfig = {
@@ -556,6 +567,8 @@ export const DEFAULT_AGENT_LOOP_CONFIG: AgentLoopConfig = {
   verifyCommand: '',
   postImplementCommand: '',
   requireFindingScreenshots: true,
+  enforceDeterministicGate: true,
+  lockValuesWithDeterministicTests: true,
   efficiencyStrategy: '',
   executionMode: 'auto',
   securityMode: 'off',
@@ -895,6 +908,12 @@ export function sanitizeAgentLoopConfig(raw: unknown): AgentLoopConfig {
   const requireFindingScreenshots = typeof r.requireFindingScreenshots === 'boolean'
     ? r.requireFindingScreenshots
     : DEFAULT_AGENT_LOOP_CONFIG.requireFindingScreenshots
+  const enforceDeterministicGate = typeof r.enforceDeterministicGate === 'boolean'
+    ? r.enforceDeterministicGate
+    : DEFAULT_AGENT_LOOP_CONFIG.enforceDeterministicGate
+  const lockValuesWithDeterministicTests = typeof r.lockValuesWithDeterministicTests === 'boolean'
+    ? r.lockValuesWithDeterministicTests
+    : DEFAULT_AGENT_LOOP_CONFIG.lockValuesWithDeterministicTests
   const efficiencyStrategy = typeof r.efficiencyStrategy === 'string'
     ? r.efficiencyStrategy.trim().slice(0, AGENT_LOOP_LIMITS.maxEfficiencyStrategyChars)
     : ''
@@ -928,6 +947,8 @@ export function sanitizeAgentLoopConfig(raw: unknown): AgentLoopConfig {
     verifyCommand,
     postImplementCommand,
     requireFindingScreenshots,
+    enforceDeterministicGate,
+    lockValuesWithDeterministicTests,
     efficiencyStrategy,
     executionMode,
     securityMode,
@@ -1901,6 +1922,8 @@ export function buildReviewerPrompt(input: {
   reviewReportFile?: string
   screensDir?: string
   requireFindingScreenshots?: boolean
+  enforceDeterministicGate?: boolean
+  lockValuesWithDeterministicTests?: boolean
   efficiencyStrategy?: string
   resultFile?: string
   lastImplementCommitSha?: string
@@ -1995,6 +2018,16 @@ export function buildReviewerPrompt(input: {
             : `- WARNING: ${context.serverHealth.url} is UNREACHABLE (${context.serverHealth.error || 'no response'}). Flag this as a critical runtime/build issue if the app failed to start.`
         ]
       : []),
+    ...(context.deterministicGate
+      ? [
+          '',
+          '## Deterministic Pre-Gate Result (Already Run by Ferret)',
+          `- Command: \`${context.deterministicGate.command}\` → **${context.deterministicGate.ok ? 'PASSED' : `FAILED (exit ${context.deterministicGate.exitCode ?? '?'})`}** (${(context.deterministicGate.durationMs / 1000).toFixed(1)}s)`,
+          context.deterministicGate.ok
+            ? '- Deterministic checks are GREEN. Focus your Chrome review time on real user flows, visual polish, benchmark gaps, and untested edge cases (with 1-to-1 screenshots) rather than re-running checks that already passed.'
+            : '- Deterministic checks FAILED. Prioritize confirming any runtime impact quickly.'
+        ]
+      : []),
     '',
     ...(context.valueUseCaseSummary ? ['## Value Use Cases (.ferret/value-usecases/)', context.valueUseCaseSummary, ''] : []),
     ...(context.gitDiffStat ? ['## Recent Git Changes', '```', context.gitDiffStat, '```', ''] : []),
@@ -2085,6 +2118,7 @@ export function buildMainTriagePrompt(input: {
   systemValueStatement?: string
   valueRequirements?: readonly LoopValueRequirement[]
   maxFindingsPerRound?: number
+  lockValuesWithDeterministicTests?: boolean
   efficiencyStrategy?: string
 }): string {
   const {
@@ -2103,6 +2137,7 @@ export function buildMainTriagePrompt(input: {
     systemValueStatement,
     valueRequirements,
     maxFindingsPerRound = AGENT_LOOP_LIMITS.defaultFindingsPerRound,
+    lockValuesWithDeterministicTests = true,
     efficiencyStrategy
   } = input
 
@@ -2113,6 +2148,11 @@ export function buildMainTriagePrompt(input: {
     '2. **Filter & Handle Subtle / Questionable Findings**: If any finding is subtle, a false positive, based on a misunderstanding, overly pedantic, or would actually harm user value, DO NOT blindly forward it to the Implementer. Either dismiss it with a clear reason, refine its direction/acceptanceCriteria so the fix improves real value, or directly handle/verify it yourself if it is a small clarification/check.',
     '3. **Verify Every Human System Value Requirement**: Independently check the Human System Value Specification below. Mark each requirement as `"verified"`, `"failed"`, or `"pending"` with concrete evidence. Set `"allHumanValuesSatisfied": true` ONLY when EVERY human value requirement is genuinely achieved in the live system.',
     `4. **Keep Each Round Focused (Max ~${maxFindingsPerRound} Findings per Round — Anti-Thrash Rule)**: Do NOT overload a single Implementer run with 20–30 unrelated items—overloading causes half-finished edits, broken builds, and multi-round rework. Prioritize and cap \`acceptedFindings\` to the **top ${maxFindingsPerRound} highest-impact, cohesive findings** in strict order: (a) build/typecheck/test/live-server-sync blockers first, (b) critical/high value, billing, security, or crash defects next, (c) UI/copy polish after the build and live server are green. Lower-priority items will naturally be tackled in the next round once this batch is 100% green and synced.`,
+    ...(lockValuesWithDeterministicTests
+      ? [
+          '5. **Lock Achieved Values with Deterministic Tests (`e2e.com` / Playwright / Unit)**: When marking critical value flows (`V1..V12`) as `"verified"`, check whether a deterministic automated test covers them so future rounds cannot silently regress them. If a critical value flow (billing, auth, core workflow, approval gate) has no deterministic test yet, include a concrete finding asking the Implementer to lock it with a deterministic test (preferring `e2e` from https://e2e.com/ using Replay Cache `.e2e/cache/` + `npx e2e run --strict-cache`, or the project\'s existing Playwright / Vitest suite).'
+        ]
+      : []),
     '- Subscription-only rule: Operate strictly within this subscribed CLI session. Never invoke paid pay-per-token API keys.',
     '',
     '## Mission / Loop Prompt',
@@ -2293,6 +2333,7 @@ export function buildImplementerPrompt(input: {
   deferredFindingsCount?: number
   verifyCommand?: string
   postImplementCommand?: string
+  lockValuesWithDeterministicTests?: boolean
   efficiencyStrategy?: string
   resultFile?: string
   escalation?: {
@@ -2320,6 +2361,7 @@ export function buildImplementerPrompt(input: {
     deferredFindingsCount = 0,
     verifyCommand,
     postImplementCommand,
+    lockValuesWithDeterministicTests = true,
     efficiencyStrategy,
     resultFile,
     escalation
@@ -2409,6 +2451,11 @@ export function buildImplementerPrompt(input: {
       : []),
     '2. NEVER stop to ask the human questions or propose plans before editing — execute autonomously at full capability and verify everything.',
     '3. **Zero Half-Wired Code (Anti-Rework Rule)**: Before finishing, verify EVERY newly referenced function, component, import, API route, and type actually exists and compiles cleanly. Never leave broken imports, non-existent helper calls, or un-updated test assertions for specs you intentionally changed.',
+    ...(lockValuesWithDeterministicTests
+      ? [
+          '3.5. **Deterministic Value-Locking Rule (`e2e.com` / Playwright / Unit)**: For every bug fix or Human Value Requirement (`V1..V12`) you complete, add or update a deterministic test so it NEVER regresses in future rounds. For browser end-to-end flows, prefer deterministic Playwright assertions (`screen.getByRole` / `expect`) or `e2e` (https://e2e.com/, `e2e-inc/e2e`, Apache-2.0: author with `screen`/`expect` + `agent.act` once, commit `.e2e/cache/`, and replay deterministically via `npx e2e run --strict-cache` with 0 LLM calls). Ferret automatically runs the deterministic pre-gate before the next Chrome review—keeping it 100% green saves an entire review cycle!'
+        ]
+      : []),
     '4. **Mandatory Verification Order Before Finishing**:',
     ...(verifyCommand
       ? [`   a. Run the configured verification command until **100% GREEN**: \`${verifyCommand}\``]
@@ -2688,6 +2735,10 @@ export function formatMorningSummaryMarkdown(run: LoopRun): string {
     if (r.context.serverHealth) {
       lines.push(`- **localhost 監視**: ${r.context.serverHealth.url} — ${r.context.serverHealth.ok ? 'OK' : `NG (${r.context.serverHealth.error || 'unreachable'})`}${r.context.serverHealth.restarted ? '（自動再起動済）' : ''}`)
     }
+    if (r.context.deterministicGate) {
+      const g = r.context.deterministicGate
+      lines.push(`- **決定論的プレゲート**: \`${g.command}\` → **${g.ok ? '合格' : `失敗 (exit ${g.exitCode ?? '?'})`}**${r.gateSkippedReview ? '（Chrome レビューをスキップして即修正へ直行）' : ''}`)
+    }
     if (r.review) {
       lines.push(`- **① 検証 (${r.review.agent})**: ${r.review.summary}${r.review.valueProofScore !== undefined ? ` [Score ${r.review.valueProofScore}/100]` : ''}`)
       if (r.review.checkedItems?.length) lines.push(`  - 検証対象: ${r.review.checkedItems.join(', ')}`)
@@ -2776,6 +2827,13 @@ export function formatRoundOverviewMarkdown(
   }
 
   lines.push('## ① 何を検証したか', '')
+  if (round.context.deterministicGate) {
+    const g = round.context.deterministicGate
+    lines.push(`- **決定論的プレゲート**: \`${g.command}\` → **${g.ok ? '合格' : `失敗 (exit ${g.exitCode ?? '?'})`}** (${(g.durationMs / 1000).toFixed(1)}s)${round.gateSkippedReview ? ' — レビューをスキップして即修正へ直行' : ''}`)
+    if (!g.ok && g.outputTail) {
+      lines.push('', '```', g.outputTail.slice(0, 2000), '```', '')
+    }
+  }
   if (round.review) {
     lines.push(`- **担当**: \`${round.review.agent}\` (${round.review.model || 'default'}) / 判定: \`${round.review.verdict}\` / ${(round.review.durationMs / 1000).toFixed(1)}s`)
     lines.push(`- **要約**: ${round.review.summary}`)

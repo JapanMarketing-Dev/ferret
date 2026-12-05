@@ -1054,6 +1054,26 @@ export function AgentLoop({
                 <label className="aloop__check">
                   <input
                     type="checkbox"
+                    checked={draft.enforceDeterministicGate ?? true}
+                    onChange={(e) => persistDraft({ ...draft, enforceDeterministicGate: e.target.checked })}
+                    data-testid="agent-loop-opt-deterministic-gate"
+                  />
+                  {t('agentLoop.optDeterministicGate')}
+                </label>
+
+                <label className="aloop__check">
+                  <input
+                    type="checkbox"
+                    checked={draft.lockValuesWithDeterministicTests ?? true}
+                    onChange={(e) => persistDraft({ ...draft, lockValuesWithDeterministicTests: e.target.checked })}
+                    data-testid="agent-loop-opt-lock-values"
+                  />
+                  {t('agentLoop.optLockValuesTests')}
+                </label>
+
+                <label className="aloop__check">
+                  <input
+                    type="checkbox"
                     checked={draft.autoCaptureBenchmarks}
                     onChange={(e) => persistDraft({ ...draft, autoCaptureBenchmarks: e.target.checked })}
                   />
@@ -2009,6 +2029,15 @@ function RoundCard({
                 ? (round.context.serverHealth.restarted ? t('agentLoop.health.restarted') : t('agentLoop.health.ok'))
                 : t('agentLoop.health.down')}
             </Badge>
+          )}
+          {round.context.deterministicGate && (
+            <span title={round.context.deterministicGate.command}>
+              <Badge tone={round.context.deterministicGate.ok ? 'success' : 'danger'}>
+                {round.context.deterministicGate.ok
+                  ? t('agentLoop.gate.ok')
+                  : (round.gateSkippedReview ? t('agentLoop.gate.failedFastTrack') : t('agentLoop.gate.failed'))}
+              </Badge>
+            </span>
           )}
           {round.implement?.commitSha && (
             <Badge tone="neutral">{t('agentLoop.commitCheckpoint', { sha: round.implement.commitSha })}</Badge>
