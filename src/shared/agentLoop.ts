@@ -732,6 +732,33 @@ export const RECOMMENDED_EFFICIENCY_STRATEGY = [
   '5. 【確認手段は安く確実なものから】成否と退行は、それを確実に捕まえられる最も安い決定論テスト（単体・結合→画面をまたぐ流れは E2E）で固定する。Chrome は人間目線の違和感とベンチマーク差に使い、指摘には `screens/` のスクショを1対1で添付する。'
 ].join('\n')
 
+/** これまでの版が「推奨を適用」で書き込んだ既定方針の見出し。保存済みの方針が既定のままかを見分けるために使う */
+const STOCK_STRATEGY_HEADINGS: ReadonlySet<string> = new Set([
+  'ビルド・実機反映を最優先', '小さく完全に仕上げる', 'スクショ×指摘を必ずセット', '空費ゼロ',
+  '決定論的ゲート最優先', '決定論的ゲート＋ツール群最優先', '達成した価値を決定論的テストで固定', 'スクショ×指摘を1対1セット',
+  'ゼロ退行・1ループ品質合格率を最優先KPIにする', '1ラウンド最大4件・単一ドメイン垂直完結（詰め込み・生煮え禁止）',
+  '完全独立・敵対的レビュー×局所最適化の防止', '修正確認は E2E・決定論テスト、Claude Chrome は人の違和感チェックに専念',
+  'スクショ×指摘を1対1セット＆探索知識の累積',
+  'KPI は時間あたりの品質向上', '経路は「引き算 → 骨格 → 中身」', '指摘は根本原因で束ねる', '小さく確実に着地させる',
+  'ゲートを揺らさない', '全体を見る', '確認手段は安く確実なものから'
+])
+
+/**
+ * 保存済みの方針が「どれかの版の既定の推奨方針そのまま」かを判定する（見出しがすべて既定のもの）。
+ * 既定のままなら空として扱い、常にいまの版の推奨方針を使う。人が書き足した見出しが1つでもあれば独自の方針として残す。
+ */
+export function isStockEfficiencyStrategy(text: string): boolean {
+  const headings = Array.from(String(text ?? '').matchAll(/【([^】]+)】/g), (m) => m[1]!.trim())
+  return headings.length >= 3 && headings.every((h) => STOCK_STRATEGY_HEADINGS.has(h))
+}
+
+/** 実際に各 Agent へ渡す方針。未入力・既定のままなら、いまの版の推奨方針を使う */
+export function resolveEfficiencyStrategy(saved: string | undefined | null): string {
+  const text = String(saved ?? '').trim()
+  if (!text || isStockEfficiencyStrategy(text)) return RECOMMENDED_EFFICIENCY_STRATEGY
+  return text
+}
+
 export const DEFAULT_DETERMINISTIC_TOOLS: LoopDeterministicToolsConfig = {
   gitleaks: true,
   osv: true,
@@ -1133,9 +1160,11 @@ export function sanitizeAgentLoopConfig(raw: unknown): AgentLoopConfig {
     ? r.lockValuesWithDeterministicTests
     : DEFAULT_AGENT_LOOP_CONFIG.lockValuesWithDeterministicTests
   const deterministicTools = sanitizeDeterministicTools(r.deterministicTools)
-  const efficiencyStrategy = typeof r.efficiencyStrategy === 'string'
+  // 古い版の既定方針がそのまま保存されている場合は空に戻す（空 = いまの版の推奨方針を使う）
+  const rawEfficiencyStrategy = typeof r.efficiencyStrategy === 'string'
     ? r.efficiencyStrategy.trim().slice(0, AGENT_LOOP_LIMITS.maxEfficiencyStrategyChars)
     : ''
+  const efficiencyStrategy = isStockEfficiencyStrategy(rawEfficiencyStrategy) ? '' : rawEfficiencyStrategy
   const executionMode: LoopExecutionMode = r.executionMode === 'supervised' ? 'supervised' : 'auto'
   const securityMode: LoopSecurityMode =
     r.securityMode === 'on-approve' || r.securityMode === 'parallel' || r.securityMode === 'every-round' || r.securityMode === 'off'
@@ -2298,8 +2327,7 @@ function formatFindingsBlock(findings: readonly LoopFinding[], embedImagesRoundP
 }
 
 function formatEfficiencyStrategyBlock(efficiencyStrategy?: string): string[] {
-  const text = efficiencyStrategy?.trim()
-  if (!text) return []
+  const text = resolveEfficiencyStrategy(efficiencyStrategy)
   return [
     '## Human Efficiency & Value-Acceleration Strategy (MUST FOLLOW)',
     text,

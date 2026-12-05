@@ -27,6 +27,9 @@ import {
   isValidLoopRunId,
   localHealthUrlFromTargets,
   mergeLoopLessons,
+  isStockEfficiencyStrategy,
+  resolveEfficiencyStrategy,
+  RECOMMENDED_EFFICIENCY_STRATEGY,
   detectGateInfraFailure,
   shouldTourBenchmarks,
   AGENT_LOOP_LIMITS,
@@ -789,5 +792,37 @@ describe('判定のパースとプロンプト生成・教訓の蓄積', () => {
     expect(progress.roundDeltas[0]!.completedItemsCount).toBe(0)
     expect(progress.roundDeltas[1]!.filesChangedCount).toBe(1)
     expect(progress.totalFilesTouched).toEqual(['a.ts'])
+  })
+
+  it('既定の方針: 未入力・古い版の既定のままなら、いまの推奨方針が全 Agent に渡る（独自の方針は残す）', () => {
+    const oldStock = [
+      '1. 【ゼロ退行・1ループ品質合格率を最優先KPIにする】古い本文',
+      '2. 【1ラウンド最大4件・単一ドメイン垂直完結（詰め込み・生煮え禁止）】古い本文',
+      '3. 【完全独立・敵対的レビュー×局所最適化の防止】古い本文'
+    ].join('\n')
+    const custom = '1. 【修正できたかの判定は E2E・決定論テストで行う（局所最適化の禁止）】独自\n2. 【小さく完全に仕上げる】\n3. 【スクショ×指摘を1対1セット】'
+    expect(isStockEfficiencyStrategy(RECOMMENDED_EFFICIENCY_STRATEGY)).toBe(true)
+    expect(isStockEfficiencyStrategy(oldStock)).toBe(true)
+    expect(isStockEfficiencyStrategy(custom)).toBe(false)
+    expect(isStockEfficiencyStrategy('自由記述の方針')).toBe(false)
+    expect(isStockEfficiencyStrategy('')).toBe(false)
+
+    expect(resolveEfficiencyStrategy('')).toBe(RECOMMENDED_EFFICIENCY_STRATEGY)
+    expect(resolveEfficiencyStrategy(undefined)).toBe(RECOMMENDED_EFFICIENCY_STRATEGY)
+    expect(resolveEfficiencyStrategy(oldStock)).toBe(RECOMMENDED_EFFICIENCY_STRATEGY)
+    expect(resolveEfficiencyStrategy(custom)).toBe(custom)
+
+    // 保存済みの設定: 古い既定は空に戻り、独自の方針はそのまま
+    expect(sanitizeAgentLoopConfig({ efficiencyStrategy: oldStock }).efficiencyStrategy).toBe('')
+    expect(sanitizeAgentLoopConfig({ efficiencyStrategy: custom }).efficiencyStrategy).toBe(custom)
+    expect(sanitizeAgentLoopConfig({}).maxFindingsPerRound).toBe(3)
+
+    // 方針が空でも、推奨方針がプロンプトに入る
+    const ctx = { collectedAt: '', appShots: [], benchmarkShots: [], benchmarkUrls: [], errors: [], previousLessonsCount: 0, previousFeedbackSnippet: '', valueUseCaseSummary: '' }
+    const reviewer = buildReviewerPrompt({ projectName: 'p', goal: 'g', round: 1, maxRounds: 3, context: ctx, previousRounds: [], steeringNotes: [], lessons: '' })
+    expect(reviewer).toContain('【ゲートを揺らさない】')
+    const impl = buildImplementerPrompt({ projectName: 'p', goal: 'g', round: 1, maxRounds: 3, source: 'review', findings: [], reviewSummary: 's', context: ctx, steeringNotes: [], lessons: '', efficiencyStrategy: custom })
+    expect(impl).toContain('独自')
+    expect(impl).not.toContain('【ゲートを揺らさない】')
   })
 })

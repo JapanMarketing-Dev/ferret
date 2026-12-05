@@ -2211,7 +2211,7 @@ export const en = {
   'settings.e2e.keySaved': 'Saved encrypted ({{envVar}})',
   'agentLoop.postImplementPlaceholder': 'Post-implement build & live-sync command (optional, e.g. npm run build && npm run dev:sync -- HEAD)',
   'agentLoop.strategy.applyRecommended': 'Apply fast-value strategy',
-  'agentLoop.strategy.placeholder': 'Saved strategy & priority rules for faster, sharper value improvements (automatically injected into every agent each round)…',
+  'agentLoop.strategy.placeholder': 'Leave empty to use Ferret\'s recommended strategy (sent to every agent each round). Write here only for project-specific rules and priorities…',
   'agentLoop.postCommandOk': 'Live sync OK',
   'agentLoop.postCommandFailed': 'Live sync failed',
   'agentLoop.deferredBadge': '+{{count}} deferred to next round',

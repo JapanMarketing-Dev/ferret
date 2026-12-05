@@ -2566,7 +2566,7 @@ export class AgentLoopService {
       run.lockValuesWithDeterministicTests = latest.lockValuesWithDeterministicTests
       run.deterministicTools = latest.deterministicTools
       run.chromeReviewCadence = latest.chromeReviewCadence
-      if (latest.efficiencyStrategy) run.efficiencyStrategy = latest.efficiencyStrategy
+      run.efficiencyStrategy = latest.efficiencyStrategy || undefined
       if (latest.postImplementCommand) {
         run.postImplementCommand = latest.postImplementCommand
       } else if (!run.postImplementCommand) {

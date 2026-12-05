@@ -1137,7 +1137,8 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
     // 完了すると空に戻る
     releaseReviewer()
     activeWorkspace = { root: rootA, project: { ...projectA, id: 'proj-a' } }
-    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
+    // 最終状態の書き出しは実行中の印を外す前に行われるので、「approved かつ実行中なし」まで待つ
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved' && (s.runningProjectIds ?? []).length === 0)
     expect(done.runningProjectIds).toEqual([])
     expect(done.runningProjectRoots).toEqual([])
   })

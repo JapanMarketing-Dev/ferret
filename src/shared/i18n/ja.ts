@@ -2205,7 +2205,7 @@ export const ja: Messages = {
   'settings.e2e.keySaved': '暗号化保存済み（{{envVar}}）',
   'agentLoop.postImplementPlaceholder': '実装後の自動ビルド・実機反映コマンド（任意。例: npm run build && npm run dev:sync -- HEAD）',
   'agentLoop.strategy.applyRecommended': '高速・的確ルールをセット',
-  'agentLoop.strategy.placeholder': 'より速く的確に価値を上げるための進め方・優先順位ルール（保存され毎ラウンド全 Agent に自動で渡されます）…',
+  'agentLoop.strategy.placeholder': '空のままなら Ferret の推奨方針が毎ラウンド全 Agent に渡されます。このプロジェクト独自の進め方・優先順位があるときだけ書いてください…',
   'agentLoop.postCommandOk': '実機反映 OK',
   'agentLoop.postCommandFailed': '実機反映 失敗',
   'agentLoop.deferredBadge': '他 {{count}} 件は次ラウンド',
