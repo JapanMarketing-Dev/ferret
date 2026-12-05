@@ -575,7 +575,7 @@ export class ProjectWatcher {
       this.reviewDocs.add(docKind)
       this.timer ??= setTimeout(() => this.flush(), CHANGE_BATCH_MS)
     }
-    if (this.onAgentLoopChanged && (rel === '.ferret/agent-loop/config.json' || rel === '.ferret/agent-loop/lessons.md')) {
+    if (this.onAgentLoopChanged && (rel === '.ferret/agent-loop/config.json' || rel === '.ferret/agent-loop/lessons.md' || rel === '.ferret/agent-loop/control.json')) {
       this.agentLoopDirty = true
       this.timer ??= setTimeout(() => this.flush(), CHANGE_BATCH_MS)
     }

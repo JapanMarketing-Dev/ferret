@@ -7,6 +7,64 @@
  * ターミナル（ferret-agent-loop skill）から書き換えるだけで、次のステップから効く。Ferret の更新は要らない。
  */
 
+/** ターミナルからループを動かすための依頼ファイルと、その結果 */
+export const AGENT_LOOP_CONTROL_FILE = '.ferret/agent-loop/control.json'
+export const AGENT_LOOP_CONTROL_RESULT_FILE = '.ferret/agent-loop/control-result.json'
+/** これより古い依頼は実行しない（置きっぱなしのファイルで後から勝手に動かさない） */
+export const AGENT_LOOP_CONTROL_MAX_AGE_MS = 10 * 60 * 1000
+
+export type LoopControlAction = 'start' | 'stop' | 'resume' | 'steer' | 'answer'
+
+export interface LoopControlRequest {
+  id: string
+  action: LoopControlAction
+  /** Ferret のターミナルにだけ渡している合言葉（$FERRET_LOOP_TOKEN。起動ごとに変わる）。これが合う依頼だけを受ける */
+  token: string
+  at: string
+  runId?: string
+  note?: string
+  questionId?: string
+  answer?: string
+  /** start のときだけ: この実行に限って上書きする設定 */
+  config?: Record<string, unknown>
+}
+
+export interface LoopControlResult {
+  id: string
+  action: string
+  ok: boolean
+  message: string
+  runId?: string
+  handledAt: string
+}
+
+export function parseLoopControlRequest(raw: unknown): LoopControlRequest | null {
+  if (!raw || typeof raw !== 'object') return null
+  const r = raw as Record<string, unknown>
+  const str = (v: unknown, max: number): string => (typeof v === 'string' ? v.trim().slice(0, max) : '')
+  const id = str(r.id, 80)
+  const action = str(r.action, 20)
+  const token = str(r.token, 200)
+  const at = str(r.at, 40)
+  if (!id || !token || !at) return null
+  if (action !== 'start' && action !== 'stop' && action !== 'resume' && action !== 'steer' && action !== 'answer') return null
+  const runId = str(r.runId, 80)
+  const note = str(r.note, 4000)
+  const questionId = str(r.questionId, 40)
+  const answer = str(r.answer, 600)
+  return {
+    id,
+    action,
+    token,
+    at,
+    ...(runId ? { runId } : {}),
+    ...(note ? { note } : {}),
+    ...(questionId ? { questionId } : {}),
+    ...(answer ? { answer } : {}),
+    ...(r.config && typeof r.config === 'object' && !Array.isArray(r.config) ? { config: r.config as Record<string, unknown> } : {})
+  }
+}
+
 export type GuardrailRole = 'reviewer' | 'main' | 'implementer' | 'security'
 
 export interface LoopGuardrails {

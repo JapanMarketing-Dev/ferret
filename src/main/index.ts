@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { sanitizeGithubPreferences } from '@shared/repoCreate'
 import { MAX_TEXT_FILE_SIZE, type FsEntry } from '@shared/files'
 // 静的に読む（動的 import にすると、browser.ts の静的 import と1つにまとめられたときに使わない export として消され、
@@ -780,7 +780,8 @@ const fileWatcher = new ProjectWatcher((event) => {
   send(kind === 'value-usecases' ? 'valueUseCase:changed' : 'visualReview:changed')
   scheduleFeedbackSkillSync()
 }, () => {
-  void agentLoopService?.publish().catch(() => undefined)
+  // ターミナル（ferret-agent-loop skill）からの開始・停止などの依頼があれば実行してから、画面へ反映する
+  void getAgentLoop().handleControlFile().then(() => agentLoopService?.publish()).catch(() => undefined)
 })
 
 /** Office の文書の形式を変える LibreOffice（1つを使い回す。作業フォルダは利用者のデータの下） */
@@ -1832,6 +1833,8 @@ let screenCache: ScreenCache | null = null
 /** 内蔵ブラウザのランタイムエラー（console error/warn・読み込み失敗・クラッシュ）の収集 */
 const browserErrors = new BrowserErrorCollector()
 let browserErrorPublishTimer: ReturnType<typeof setTimeout> | null = null
+/** Ferret のターミナルにだけ渡す合言葉。これを書いた依頼ファイルだけが Agent Loop を開始・停止できる */
+const loopControlToken = randomBytes(24).toString('hex')
 let agentLoopService: AgentLoopService | null = null
 
 function getAgentLoop(): AgentLoopService {
@@ -1844,6 +1847,7 @@ function getAgentLoop(): AgentLoopService {
         return { root: workspace.folderPath, project }
       },
       getAgentPrefs: () => currentSettings().agents,
+      isLoopControlToken: (token) => token.length === loopControlToken.length && timingSafeEqual(Buffer.from(token), Buffer.from(loopControlToken)),
       getDefaultLoopPrompt: () => currentSettings().agentLoopPrompt?.trim() || DEFAULT_AGENT_LOOP_PROMPT,
       getE2EPreferences: () => currentSettings().e2eTesting,
       runner: createTerminalAgentStepRunner(() => terminals),
@@ -4620,7 +4624,9 @@ async function main(): Promise<void> {
       // このタブのプロジェクトを開いている間だけ動かせる（プロジェクトをまたいで、見ている別のプロジェクトの内蔵ブラウザを動かさない）
       ...(await (await browserAutomation()).env(cdpScopeOf(workspace.projectId) ?? undefined).catch((err: unknown) => { reportHandled(err, { area: 'browser', op: 'automation env' }); return {} })),
       // このタブの印。Agent がビジュアルレビューの計画に書き、承認・フィードバックをこのタブへ送り返す（skill ferret-visual-review）
-      FERRET_TERMINAL_ID: meta.sessionId
+      FERRET_TERMINAL_ID: meta.sessionId,
+      // Agent Loop をターミナルから動かすための合言葉（skill ferret-agent-loop。起動ごとに変わる）
+      FERRET_LOOP_TOKEN: loopControlToken
     }
   }
   // タブが閉じたら、そのタブに渡した中継の合言葉を無効にする（残った子プロセスが使い続けられないように）

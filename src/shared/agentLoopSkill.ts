@@ -194,6 +194,30 @@ Read the file, change only the keys you need inside \`"guardrails"\`, keep every
 - \`promptRemove\` — each string (8+ characters) removes every built-in request line that contains it. \`promptReplace\` — \`[{ "find": "...", "with": "..." }]\` rewrites built-in wording. Copy the offending text from \`<role>-prompt.md\`. The output format block (\`<ferret_…>\`) is never changed.
 - Top-level keys that are also live for a running loop: \`maxFindingsPerRound\`, \`verifyCommand\`, \`postImplementCommand\`, \`chromeReviewCadence\`, \`loopMode\`, \`efficiencyStrategy\`, \`roles\`, \`rollbackOnRegression\`, \`enforceDeterministicGate\`.
 
+### Start, stop, resume, steer and answer from the terminal
+
+You can drive the loop itself without the human clicking anything. Write a request to \`${AGENT_LOOP_DIR}/control.json\` in the project that is open in Ferret; Ferret runs it within a few seconds and writes the outcome to \`${AGENT_LOOP_DIR}/control-result.json\`.
+
+\`\`\`bash
+node -e '
+const fs = require("fs");
+fs.writeFileSync(".ferret/agent-loop/control.json", JSON.stringify({
+  id: String(Date.now()),            // new id for every request
+  token: process.env.FERRET_LOOP_TOKEN, // only terminals opened in Ferret have it
+  at: new Date().toISOString(),      // requests older than 10 minutes are refused
+  action: "start"                    // start | stop | resume | steer | answer
+}, null, 2));
+' && sleep 5 && cat .ferret/agent-loop/control-result.json
+\`\`\`
+
+- \`"action": "start"\` — starts a new run with the saved config. Optional \`"config": { ... }\` overrides config keys for this run only (for example \`{ "maxRounds": 5, "goal": "..." }\`). Refused while a loop is running.
+- \`"action": "stop"\` — stops the running loop. Work in progress stays in the working tree; resuming continues that same step.
+- \`"action": "resume"\` — resumes \`"runId"\` (or the latest unfinished run), with an optional \`"note"\` passed to the agents.
+- \`"action": "steer"\` with \`"note": "..."\` — adds a one-off instruction to the running loop (use guardrails \`instructions…\` for rules that should stay).
+- \`"action": "answer"\` with \`"questionId"\` and \`"answer"\` — answers an open question from \`questions.md\`.
+- Always read \`control-result.json\` and report \`ok\` / \`message\` / \`runId\` to the human. If \`$FERRET_LOOP_TOKEN\` is empty, this terminal was not opened in Ferret (or Ferret is older than this skill): say so instead of retrying.
+- Starting a loop spends the human's subscription quota for hours. Start one when the human asked for it (or asked you to keep the loop going), not on your own initiative.
+
 ### How to use it
 
 1. When the human reports a problem with a run, first find the cause in that run's files (which prompt line, which gate result, which skipped step) — do not guess.

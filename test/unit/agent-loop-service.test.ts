@@ -2783,4 +2783,64 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
     expect(prompts.main[0] ?? '').not.toContain('LIVE-IMPLEMENTER-RULE')
     expect((await service.getState()).config.guardrails.instructionsImplementer).toBe('LIVE-IMPLEMENTER-RULE: one file per change')
   }, 30_000)
+
+  it('ターミナルからの依頼ファイルでループを開始・追加指示・停止でき、合言葉の無い依頼・古い依頼・処理済みの依頼は実行しない', async () => {
+    const { root, project } = await makeWorkspace()
+    const ok = (output: string) => ({ output, stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false })
+    const dir = join(root, '.ferret', 'agent-loop')
+    await mkdir(dir, { recursive: true })
+    let releaseReview!: () => void
+    const reviewHold = new Promise<void>((resolve) => { releaseReview = resolve })
+    let reviewStarted!: () => void
+    const reviewStartedPromise = new Promise<void>((resolve) => { reviewStarted = resolve })
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      isLoopControlToken: (token) => token === 'secret-token',
+      emitState: () => {},
+      emitLog: () => {},
+      discoverModels: async () => ({}),
+      runDeterministicTools: async () => [],
+      runner: async (opts) => {
+        if (opts.role === 'reviewer') {
+          reviewStarted()
+          await Promise.race([reviewHold, new Promise<void>((resolve) => opts.signal.addEventListener('abort', () => resolve(), { once: true }))])
+          if (opts.signal.aborted) return { output: '', stderr: '', exitCode: null, durationMs: 10, aborted: true, timedOut: false }
+          return ok('<ferret_verdict>{"verdict":"ok","valueProofScore":95,"summary":"ok","findings":[]}</ferret_verdict>')
+        }
+        return ok('<ferret_triage>{"verdict":"ok","allHumanValuesSatisfied":true,"summary":"ok","acceptedFindings":[],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>')
+      }
+    })
+    const request = async (body: Record<string, unknown>) => {
+      await writeFile(join(dir, 'control.json'), JSON.stringify(body))
+      await service.handleControlFile()
+      return JSON.parse(await readFile(join(dir, 'control-result.json'), 'utf8')) as { id: string; ok: boolean; message: string; runId?: string }
+    }
+    const now = () => new Date().toISOString()
+
+    // 合言葉が違う（リポジトリに置かれただけのファイル）→ 実行しない
+    expect(await request({ id: 'r1', token: 'guess', at: now(), action: 'start' })).toMatchObject({ id: 'r1', ok: false })
+    expect((await service.getState()).runs).toHaveLength(0)
+    // 古い依頼 → 実行しない
+    expect(await request({ id: 'r2', token: 'secret-token', at: new Date(Date.now() - 3600_000).toISOString(), action: 'start' })).toMatchObject({ id: 'r2', ok: false })
+    expect((await service.getState()).runs).toHaveLength(0)
+
+    // 開始（この実行だけの設定つき）
+    const started = await request({ id: 'r3', token: 'secret-token', at: now(), action: 'start', config: { goal: 'From terminal', maxRounds: 2, securityMode: 'off', gitCheckpointMode: 'off', enforceDeterministicGate: false } })
+    expect(started).toMatchObject({ id: 'r3', ok: true })
+    expect(started.runId).toBeTruthy()
+    await reviewStartedPromise
+    // 同じ依頼をもう一度読んでも、二重には実行しない
+    await service.handleControlFile()
+    expect((await service.getState()).runs).toHaveLength(1)
+    // 実行中の開始は断る
+    expect(await request({ id: 'r4', token: 'secret-token', at: now(), action: 'start' })).toMatchObject({ ok: false, runId: started.runId })
+    // 追加指示
+    expect(await request({ id: 'r5', token: 'secret-token', at: now(), action: 'steer', note: 'Look at the billing screen first' })).toMatchObject({ ok: true })
+    expect((await service.getState()).runs[0]!.steeringNotes.map((n) => n.text)).toContain('Look at the billing screen first')
+    // 停止
+    expect(await request({ id: 'r6', token: 'secret-token', at: now(), action: 'stop' })).toMatchObject({ ok: true, runId: started.runId })
+    await waitForStatus(service, (s) => s.activeRunId === null && s.runs[0]?.status === 'stopped', 10_000)
+    releaseReview()
+  }, 30_000)
 })

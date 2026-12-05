@@ -108,8 +108,13 @@ import {
   type ReportedScreen
 } from '@shared/agentLoopCoverage'
 import {
+  AGENT_LOOP_CONTROL_FILE,
+  AGENT_LOOP_CONTROL_MAX_AGE_MS,
+  AGENT_LOOP_CONTROL_RESULT_FILE,
   DEFAULT_LOOP_GUARDRAILS,
   applyPromptGuardrails,
+  parseLoopControlRequest,
+  type LoopControlResult,
   type GuardrailRole,
   type LoopGuardrails
 } from '@shared/agentLoopGuardrails'
@@ -151,6 +156,8 @@ import { runHeadlessAgentStep, type AgentStepControls, type AgentStepRunner } fr
 export interface AgentLoopServiceDeps extends LoopContextCollectorDeps {
   getWorkspace: () => { root: string | null; project: Project | null }
   getAgentPrefs: () => AgentPreferences
+  /** Ferret のターミナルに渡している合言葉（$FERRET_LOOP_TOKEN）と合うか（開始・停止の依頼が、Ferret の中から出たものかを確かめる） */
+  isLoopControlToken?: (token: string) => boolean
   /** 設定（Settings.agentLoopPrompt）に保存された既定プロンプトを返す */
   getDefaultLoopPrompt?: () => string
   /** 設定（Settings.e2eTesting）に保存された Ferret 全体の E2E AI / 実行設定を返す */
@@ -660,6 +667,78 @@ export class AgentLoopService {
   }
 
   /** 実行中または待機中のループへ人の指示（ステアリング）を差し込む */
+  private controlQueue: Promise<void> = Promise.resolve()
+
+  /**
+   * ターミナル（ferret-agent-loop skill）からの依頼ファイル `.ferret/agent-loop/control.json` を読み、
+   * 開始・停止・再開・追加指示・確認事項への回答を実行する。結果は `control-result.json` に書く。
+   * - Ferret のターミナルにだけ渡している合言葉が書かれた依頼だけを受ける（リポジトリに置かれたファイルでは動かない）
+   * - 10分より古い依頼、すでに処理した依頼（同じ id）は実行しない
+   */
+  handleControlFile(): Promise<void> {
+    this.controlQueue = this.controlQueue.then(() => this.processControlFile()).catch(() => undefined)
+    return this.controlQueue
+  }
+
+  private async processControlFile(): Promise<void> {
+    const { root } = this.deps.getWorkspace()
+    if (!root) return
+    const rawText = await this.readContainedOptional(root, AGENT_LOOP_CONTROL_FILE)
+    if (!rawText.trim()) return
+    let parsed: unknown
+    try { parsed = JSON.parse(rawText) } catch { return }
+    const req = parseLoopControlRequest(parsed)
+    if (!req) return
+    let lastId = ''
+    try { lastId = String((JSON.parse(await this.readContainedOptional(root, AGENT_LOOP_CONTROL_RESULT_FILE)) as { id?: unknown }).id ?? '') } catch { /* まだ結果なし */ }
+    if (lastId === req.id) return
+
+    const finish = async (ok: boolean, message: string, runId?: string): Promise<void> => {
+      const result: LoopControlResult = { id: req.id, action: req.action, ok, message, ...(runId ? { runId } : {}), handledAt: this.now().toISOString() }
+      await this.writeContainedMarkdown(root, AGENT_LOOP_CONTROL_RESULT_FILE, `${JSON.stringify(result, null, 2)}\n`)
+    }
+    const age = this.now().getTime() - Date.parse(req.at)
+    if (!Number.isFinite(age) || age > AGENT_LOOP_CONTROL_MAX_AGE_MS || age < -60_000) {
+      await finish(false, 'Request is too old (or its "at" is not a valid current time). Write a new request with a new id and the current time.')
+      return
+    }
+    if (!this.deps.isLoopControlToken?.(req.token)) {
+      await finish(false, 'token does not match. Use the value of $FERRET_LOOP_TOKEN from a terminal opened in this Ferret session (it changes when Ferret restarts).')
+      return
+    }
+    try {
+      if (req.action === 'start') {
+        if (this.active) { await finish(false, 'A loop is already running. Stop it first, or steer it.', this.active.runId); return }
+        const state = await this.start(req.config ? (req.config as Partial<AgentLoopConfig>) : undefined)
+        await finish(Boolean(state.activeRunId), state.activeRunId ? 'Started.' : 'Start was not accepted (see the Agent Loop tab).', state.activeRunId ?? undefined)
+      } else if (req.action === 'stop') {
+        const runId = this.active?.runId
+        await this.stop()
+        await finish(true, runId ? 'Stopped.' : 'No loop was running.', runId)
+      } else if (req.action === 'resume') {
+        if (this.active) { await finish(false, 'A loop is already running.', this.active.runId); return }
+        const runs = await this.listRuns(root)
+        const target = req.runId ? runs.find((r) => r.id === req.runId) : runs.find((r) => r.status !== 'approved')
+        if (!target) { await finish(false, 'No run to resume.'); return }
+        const state = await this.resumeRun(target.id, req.note ? { note: req.note } : undefined)
+        await finish(state.activeRunId === target.id, state.activeRunId === target.id ? 'Resumed.' : 'Resume was not accepted.', target.id)
+      } else if (req.action === 'steer') {
+        const runId = req.runId ?? this.active?.runId
+        if (!runId || !req.note) { await finish(false, 'steer needs a note and a running loop (or runId).'); return }
+        await this.steer(runId, req.note)
+        await finish(true, 'Steering note added; agents see it from their next step.', runId)
+      } else {
+        if (!req.questionId || !req.answer) { await finish(false, 'answer needs questionId and answer.'); return }
+        const before = (await this.readAcceptance(root)).questions.find((q) => q.id === req.questionId)
+        if (!before) { await finish(false, `Unknown question ${req.questionId}.`); return }
+        await this.answerQuestion(req.questionId, req.answer)
+        await finish(true, 'Answer saved.')
+      }
+    } catch (err) {
+      await finish(false, err instanceof Error ? err.message.slice(0, 500) : String(err).slice(0, 500))
+    }
+  }
+
   /** エージェントループが実行中か（「再起動して更新」の前の確認に使う） */
   isRunning(): boolean {
     return this.active !== null
