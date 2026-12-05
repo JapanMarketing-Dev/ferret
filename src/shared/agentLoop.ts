@@ -36,6 +36,7 @@ export type LoopDocRequest =
   | { kind: 'summary'; runId: string }
   | { kind: 'round'; runId: string; round: number }
   | { kind: 'implement'; runId: string; round: number }
+  | { kind: 'deterministic'; runId: string; round: number }
 
 /** 設定に未入力のときに使う既定のループプロンプト（毎回同じ依頼で回せる） */
 export const DEFAULT_AGENT_LOOP_PROMPT =
@@ -48,6 +49,56 @@ export type LoopExecutionMode = 'auto' | 'supervised'
 export type LoopExecutionEngine = 'terminal' | 'headless'
 export type LoopSecurityMode = 'on-approve' | 'parallel' | 'every-round' | 'off'
 export type LoopGitCheckpointMode = 'off' | 'commit' | 'branch'
+
+export type LoopDeterministicToolId = 'gitleaks' | 'osv' | 'semgrep' | 'trivy' | 'lighthouse' | 'lint'
+export const LOOP_DETERMINISTIC_TOOL_IDS: readonly LoopDeterministicToolId[] = [
+  'gitleaks',
+  'osv',
+  'semgrep',
+  'trivy',
+  'lighthouse',
+  'lint'
+]
+
+export interface LoopDeterministicToolsConfig {
+  /** 秘密鍵・APIキー漏洩検知（gitleaks — Critical ブロック） */
+  gitleaks: boolean
+  /** 依存パッケージ既知脆弱性スキャン（osv-scanner） */
+  osv: boolean
+  /** 静的セキュリティ解析 SAST（semgrep — ERROR のみ） */
+  semgrep: boolean
+  /** IaC / Docker / 設定ミス検知（trivy fs --scanners misconfig） */
+  trivy: boolean
+  /** Core Web Vitals 性能・アクセシビリティ計測（lighthouse） */
+  lighthouse: boolean
+  /** 超高速静的リント（oxlint / biome） */
+  lint: boolean
+  /** Lighthouse Performance 最低スコア (0-100, 既定 70) */
+  lighthouseMinPerformance: number
+  /** Lighthouse Accessibility 最低スコア (0-100, 既定 85) */
+  lighthouseMinAccessibility: number
+}
+
+export type LoopDeterministicCheckStatus = 'passed' | 'failed' | 'skipped' | 'error'
+
+export interface LoopDeterministicCheckResult {
+  tool: LoopDeterministicToolId
+  label: string
+  category: 'security' | 'performance' | 'quality'
+  status: LoopDeterministicCheckStatus
+  command: string
+  durationMs: number
+  summary: string
+  issueCount?: number
+  outputTail?: string
+  scores?: {
+    performance?: number
+    accessibility?: number
+    bestPractices?: number
+    seo?: number
+  }
+  failingAudits?: string[]
+}
 
 export interface LoopServerHealth {
   url: string
@@ -151,6 +202,8 @@ export interface AgentLoopConfig {
   enforceDeterministicGate: boolean
   /** 価値要件の決定論的テスト固定: 達成した価値要件・修正済み導線を e2e.com（npx e2e run --strict-cache）や Playwright / Vitest で固定し二度とデグレさせない（既定 true） */
   lockValuesWithDeterministicTests: boolean
+  /** ネイティブ決定論ツール群（セキュリティ・性能・品質: gitleaks / osv-scanner / semgrep / trivy / lighthouse / oxlint・biome） */
+  deterministicTools: LoopDeterministicToolsConfig
   /** より速く的確に価値を上げるための実行方針・優先順位ルール（保存して毎ラウンド全 Agent へ渡す） */
   efficiencyStrategy: string
   /** auto: 全価値達成・OK まで自動で回す / supervised: レビュー・監査ごとに人の確認を挟む */
@@ -221,6 +274,10 @@ export interface LoopRoundContext {
   serverHealth?: LoopServerHealth
   /** ラウンド開始前に Ferret が自動実行した決定論的プレゲート（型/テスト/e2e --strict-cache）の結果 */
   deterministicGate?: LoopPostCommandResult
+  /** ラウンド開始前に並列実行した決定論ツール群（セキュリティ・性能・品質）の結果 */
+  deterministicChecks?: LoopDeterministicCheckResult[]
+  /** 決定論ツール群レポートの相対パス（.ferret/agent-loop/<runId>/round-<n>/deterministic-checks.md） */
+  deterministicChecksFile?: string
 }
 
 export interface LoopDelegatedItem {
@@ -426,6 +483,7 @@ export interface LoopRun {
   requireFindingScreenshots?: boolean
   enforceDeterministicGate?: boolean
   lockValuesWithDeterministicTests?: boolean
+  deterministicTools?: LoopDeterministicToolsConfig
   efficiencyStrategy?: string
   /** ループ開始時点に元々存在していた未追跡ファイル一覧（Git チェックポイントで巻き込みコミットしないため） */
   baselineUntrackedFiles?: string[]
@@ -502,6 +560,8 @@ export interface AgentLoopState {
   runningProjectIds?: string[]
   /** 現在エージェントループが実行中のプロジェクトルート一覧 */
   runningProjectRoots?: string[]
+  /** ローカルマシンで検出された決定論ツールの利用可否（gitleaks / osv-scanner / semgrep / trivy / lighthouse / oxlint・biome） */
+  availableDeterministicTools?: Partial<Record<LoopDeterministicToolId, boolean>>
 }
 
 export const AGENT_LOOP_LIMITS = {
@@ -544,12 +604,23 @@ export const DEFAULT_FALLBACK_IMPLEMENTER: LoopRoleConfig = {
 
 /** 速く・的確に価値を上げるための推奨実行方針プリセット（保存して毎ラウンド全 Agent へ注入） */
 export const RECOMMENDED_EFFICIENCY_STRATEGY = [
-  '1. 【決定論的ゲート最優先】型エラー・単体テスト・E2E（`npx e2e run --strict-cache` / Playwright）・ビルド・localhost実機反映が壊れている間は、新UIより先にそれらを100%緑へ戻す。',
+  '1. 【決定論的ゲート＋ツール群最優先】型エラー・単体テスト・E2E（`npx e2e run --strict-cache` / Playwright）・決定論セキュリティ/性能/品質チェック（gitleaks / osv-scanner / semgrep / trivy / Lighthouse / oxlint）・ビルド・localhost実機反映が壊れている間は、新UIより先にそれらを100%緑へ戻す。',
   '2. 【達成した価値を決定論的テストで固定】価値要件（V1〜V12）や重要バグを直すたびに、Playwright または e2e（https://e2e.com/ の Replay Cache `.e2e/cache/` + `npx e2e run --strict-cache`、LLM呼出0で毎回決定論再現）で回帰テストを追加・更新し、二度とデグレさせない。',
   '3. 【小さく完全に仕上げる】1ラウンドで手を広げすぎず、重大度上位のまとまりだけを「型チェック緑 → テスト緑 → ビルド緑 → 実機反映」まで100%完了させてから次ラウンドへ渡す。',
   '4. 【スクショ×指摘を1対1セット】ブラウザ確認した全画面・全指摘についてスクリーンショットを `screens/` に保存し、各指摘に `screenshot` と `screenUrl` を紐づける。',
   '5. 【空費ゼロ】実機サーバーが古い・ビルドが壊れているときに `/tmp` へコピーして型チェックを外す回避策は禁止。即座に Critical 指摘として報告し、修正側へ返す。'
 ].join('\n')
+
+export const DEFAULT_DETERMINISTIC_TOOLS: LoopDeterministicToolsConfig = {
+  gitleaks: true,
+  osv: true,
+  semgrep: true,
+  trivy: true,
+  lighthouse: true,
+  lint: true,
+  lighthouseMinPerformance: 70,
+  lighthouseMinAccessibility: 85
+}
 
 export const DEFAULT_AGENT_LOOP_CONFIG: AgentLoopConfig = {
   goal: '',
@@ -569,6 +640,7 @@ export const DEFAULT_AGENT_LOOP_CONFIG: AgentLoopConfig = {
   requireFindingScreenshots: true,
   enforceDeterministicGate: true,
   lockValuesWithDeterministicTests: true,
+  deterministicTools: { ...DEFAULT_DETERMINISTIC_TOOLS },
   efficiencyStrategy: '',
   executionMode: 'auto',
   securityMode: 'off',
@@ -850,10 +922,30 @@ export function localHealthUrlFromTargets(targets: readonly ProjectTarget[] | un
   return ''
 }
 
+export function sanitizeDeterministicTools(raw: unknown): LoopDeterministicToolsConfig {
+  if (!raw || typeof raw !== 'object') return { ...DEFAULT_DETERMINISTIC_TOOLS }
+  const r = raw as Partial<Record<keyof LoopDeterministicToolsConfig, unknown>>
+  const clampScore = (val: unknown, fallback: number): number => {
+    if (typeof val !== 'number' || !Number.isFinite(val)) return fallback
+    return Math.max(0, Math.min(100, Math.round(val)))
+  }
+  return {
+    gitleaks: typeof r.gitleaks === 'boolean' ? r.gitleaks : DEFAULT_DETERMINISTIC_TOOLS.gitleaks,
+    osv: typeof r.osv === 'boolean' ? r.osv : DEFAULT_DETERMINISTIC_TOOLS.osv,
+    semgrep: typeof r.semgrep === 'boolean' ? r.semgrep : DEFAULT_DETERMINISTIC_TOOLS.semgrep,
+    trivy: typeof r.trivy === 'boolean' ? r.trivy : DEFAULT_DETERMINISTIC_TOOLS.trivy,
+    lighthouse: typeof r.lighthouse === 'boolean' ? r.lighthouse : DEFAULT_DETERMINISTIC_TOOLS.lighthouse,
+    lint: typeof r.lint === 'boolean' ? r.lint : DEFAULT_DETERMINISTIC_TOOLS.lint,
+    lighthouseMinPerformance: clampScore(r.lighthouseMinPerformance, DEFAULT_DETERMINISTIC_TOOLS.lighthouseMinPerformance),
+    lighthouseMinAccessibility: clampScore(r.lighthouseMinAccessibility, DEFAULT_DETERMINISTIC_TOOLS.lighthouseMinAccessibility)
+  }
+}
+
 export function sanitizeAgentLoopConfig(raw: unknown): AgentLoopConfig {
   if (!raw || typeof raw !== 'object') {
     return {
       ...DEFAULT_AGENT_LOOP_CONFIG,
+      deterministicTools: { ...DEFAULT_DETERMINISTIC_TOOLS },
       valueRequirements: [],
       fallbackImplementer: { ...DEFAULT_FALLBACK_IMPLEMENTER },
       benchmarks: [],
@@ -914,6 +1006,7 @@ export function sanitizeAgentLoopConfig(raw: unknown): AgentLoopConfig {
   const lockValuesWithDeterministicTests = typeof r.lockValuesWithDeterministicTests === 'boolean'
     ? r.lockValuesWithDeterministicTests
     : DEFAULT_AGENT_LOOP_CONFIG.lockValuesWithDeterministicTests
+  const deterministicTools = sanitizeDeterministicTools(r.deterministicTools)
   const efficiencyStrategy = typeof r.efficiencyStrategy === 'string'
     ? r.efficiencyStrategy.trim().slice(0, AGENT_LOOP_LIMITS.maxEfficiencyStrategyChars)
     : ''
@@ -949,6 +1042,7 @@ export function sanitizeAgentLoopConfig(raw: unknown): AgentLoopConfig {
     requireFindingScreenshots,
     enforceDeterministicGate,
     lockValuesWithDeterministicTests,
+    deterministicTools,
     efficiencyStrategy,
     executionMode,
     securityMode,
@@ -1804,6 +1898,204 @@ export function parseImplementReport(output: string): ParsedFixReport {
   return { summary, filesChanged: [], completedItems: [], remainingItems: [] }
 }
 
+export interface ParsedLighthouseResult {
+  ok: boolean
+  scores: {
+    performance?: number
+    accessibility?: number
+    bestPractices?: number
+    seo?: number
+  }
+  failingAudits: string[]
+  summary: string
+}
+
+/** Lighthouse JSON レポートからカテゴリ別スコア（0-100）と主要失敗項目を抽出する純粋関数 */
+export function parseLighthouseReportJson(
+  rawJson: string,
+  minPerformance = DEFAULT_DETERMINISTIC_TOOLS.lighthouseMinPerformance,
+  minAccessibility = DEFAULT_DETERMINISTIC_TOOLS.lighthouseMinAccessibility
+): ParsedLighthouseResult | null {
+  let data: Record<string, unknown>
+  try {
+    const parsed = JSON.parse(rawJson)
+    if (!parsed || typeof parsed !== 'object') return null
+    data = parsed as Record<string, unknown>
+  } catch {
+    return null
+  }
+  const cats = (data.categories && typeof data.categories === 'object'
+    ? (data.categories as Record<string, { score?: number | null }>)
+    : {})
+  const toScore = (key: string): number | undefined => {
+    const s = cats[key]?.score
+    if (typeof s !== 'number' || !Number.isFinite(s)) return undefined
+    return Math.round(Math.max(0, Math.min(1, s)) * 100)
+  }
+  const scores = {
+    ...(toScore('performance') !== undefined ? { performance: toScore('performance') } : {}),
+    ...(toScore('accessibility') !== undefined ? { accessibility: toScore('accessibility') } : {}),
+    ...(toScore('best-practices') !== undefined ? { bestPractices: toScore('best-practices') } : {}),
+    ...(toScore('seo') !== undefined ? { seo: toScore('seo') } : {})
+  }
+  const auditsRaw = (data.audits && typeof data.audits === 'object'
+    ? (data.audits as Record<string, { title?: string; score?: number | null; scoreDisplayMode?: string; displayValue?: string }>)
+    : {})
+  const failingAudits: string[] = []
+  for (const audit of Object.values(auditsRaw)) {
+    if (!audit || typeof audit !== 'object') continue
+    if (audit.scoreDisplayMode === 'notApplicable' || audit.scoreDisplayMode === 'informative' || audit.scoreDisplayMode === 'manual') continue
+    if (typeof audit.score === 'number' && audit.score < 0.9 && typeof audit.title === 'string' && audit.title.trim()) {
+      const val = typeof audit.displayValue === 'string' && audit.displayValue.trim() ? ` (${audit.displayValue.trim()})` : ''
+      failingAudits.push(`${audit.title.trim()}${val}`)
+    }
+  }
+  const topFailing = failingAudits.slice(0, 6)
+  const perfFail = scores.performance !== undefined && scores.performance < minPerformance
+  const a11yFail = scores.accessibility !== undefined && scores.accessibility < minAccessibility
+  const ok = !perfFail && !a11yFail
+  const parts = [
+    scores.performance !== undefined ? `Perf ${scores.performance}${perfFail ? ` (<${minPerformance})` : ''}` : '',
+    scores.accessibility !== undefined ? `A11y ${scores.accessibility}${a11yFail ? ` (<${minAccessibility})` : ''}` : '',
+    scores.bestPractices !== undefined ? `BP ${scores.bestPractices}` : '',
+    scores.seo !== undefined ? `SEO ${scores.seo}` : ''
+  ].filter(Boolean)
+  const summary = parts.length ? parts.join(' / ') : 'Lighthouse report parsed'
+  return { ok, scores, failingAudits: topFailing, summary }
+}
+
+/** 決定論ツール群の失敗結果から、エージェントループが即修正できる構造化 LoopFinding を生成する */
+export function findingsFromDeterministicChecks(checks: readonly LoopDeterministicCheckResult[]): LoopFinding[] {
+  const out: LoopFinding[] = []
+  for (const c of checks) {
+    if (c.status !== 'failed') continue
+    const tail = c.outputTail ? `\n\`\`\`\n${c.outputTail.slice(0, 1400)}\n\`\`\`` : ''
+    if (c.tool === 'gitleaks') {
+      out.push({
+        id: 'DET-GITLEAKS',
+        severity: 'critical',
+        category: 'security',
+        title: 'Secret leak detected by gitleaks',
+        detail: `${c.summary} — Remove hardcoded secrets/API keys immediately, rotate/scrub them, and replace with environment variables.${tail}`,
+        acceptanceCriteria: `Re-running \`${c.command}\` exits 0 with 0 leaks.`
+      })
+    } else if (c.tool === 'osv') {
+      out.push({
+        id: 'DET-OSV',
+        severity: 'high',
+        category: 'security',
+        title: 'Vulnerable dependencies detected by osv-scanner',
+        detail: `${c.summary} — Upgrade affected dependencies or apply safe overrides to eliminate known CVEs.${tail}`,
+        acceptanceCriteria: `Re-running \`${c.command}\` exits 0 with no actionable vulnerabilities.`
+      })
+    } else if (c.tool === 'semgrep') {
+      out.push({
+        id: 'DET-SEMGREP',
+        severity: 'high',
+        category: 'security',
+        title: 'Static security errors detected by semgrep',
+        detail: `${c.summary} — Fix the reported high-severity security code patterns (XSS, injection, insecure deserialization/auth, etc.).${tail}`,
+        acceptanceCriteria: `Re-running \`${c.command}\` exits 0 with 0 ERROR findings.`
+      })
+    } else if (c.tool === 'trivy') {
+      out.push({
+        id: 'DET-TRIVY',
+        severity: 'high',
+        category: 'security',
+        title: 'Infrastructure / config security misconfigurations detected by trivy',
+        detail: `${c.summary} — Fix HIGH/CRITICAL misconfigurations in Dockerfiles, IaC, or deployment configs.${tail}`,
+        acceptanceCriteria: `Re-running \`${c.command}\` exits 0 with 0 HIGH/CRITICAL misconfigurations.`
+      })
+    } else if (c.tool === 'lighthouse') {
+      const perfLow = c.scores?.performance !== undefined && c.summary.includes('Perf') && c.summary.includes('(<')
+      const auditsText = c.failingAudits?.length ? ` Failing audits: ${c.failingAudits.join('; ')}.` : ''
+      out.push({
+        id: 'DET-LIGHTHOUSE',
+        severity: perfLow ? 'high' : 'medium',
+        category: perfLow ? 'value' : 'ui',
+        title: `Lighthouse score below threshold (${c.summary})`,
+        detail: `Deterministic Lighthouse audit failed threshold (${c.summary}).${auditsText} Optimize bundle/LCP/CLS/render-blocking assets and fix accessibility violations.`,
+        acceptanceCriteria: 'Lighthouse Performance and Accessibility scores meet configured thresholds.'
+      })
+    } else if (c.tool === 'lint') {
+      out.push({
+        id: 'DET-LINT',
+        severity: 'medium',
+        category: 'bug',
+        title: `Static correctness lint errors detected (${c.label})`,
+        detail: `${c.summary} — Fix deterministic correctness lint errors reported below.${tail}`,
+        acceptanceCriteria: `Re-running \`${c.command}\` exits 0.`
+      })
+    }
+  }
+  return out
+}
+
+/** 決定論ツール群の結果を Markdown レポート（round-N/deterministic-checks.md）として整形する */
+export function formatDeterministicChecksMarkdown(
+  round: number,
+  checks: readonly LoopDeterministicCheckResult[]
+): string {
+  const esc = (s: string) => s.replaceAll('|', '&#124;').replace(/\r?\n/g, ' ').trim()
+  const passed = checks.filter((c) => c.status === 'passed').length
+  const failed = checks.filter((c) => c.status === 'failed').length
+  const skipped = checks.filter((c) => c.status === 'skipped').length
+  const errors = checks.filter((c) => c.status === 'error').length
+  const lines: string[] = [
+    `# Round ${round} 決定論ツール群チェック結果`,
+    '',
+    `- **集計**: 合格 ${passed} / 失敗 ${failed}${errors ? ` / 実行エラー ${errors}` : ''}${skipped ? ` / スキップ ${skipped}` : ''}（合計 ${checks.length} ツール・LLM 呼出 0）`,
+    '',
+    '| ツール | 分類 | 結果 | 所要時間 | サマリー |',
+    '| --- | --- | --- | --- | --- |'
+  ]
+  for (const c of checks) {
+    const icon = c.status === 'passed' ? '✅ 合格' : c.status === 'failed' ? '❌ 失敗' : c.status === 'error' ? '⚠️ エラー' : '⏭ スキップ'
+    const dur = c.durationMs > 0 ? `${(c.durationMs / 1000).toFixed(1)}s` : '—'
+    lines.push(`| ${esc(c.label)} | ${c.category} | ${icon} | ${dur} | ${esc(c.summary)} |`)
+  }
+  lines.push('')
+  const failedOrErr = checks.filter((c) => c.status === 'failed' || c.status === 'error')
+  if (failedOrErr.length > 0) {
+    lines.push('## 検出された詳細', '')
+    for (const c of failedOrErr) {
+      lines.push(`### ${c.label} (${c.status})`, '')
+      lines.push(`- **コマンド**: \`${c.command}\``)
+      lines.push(`- **要約**: ${c.summary}`)
+      if (c.failingAudits?.length) {
+        lines.push('- **主要失敗項目**:', ...c.failingAudits.map((a) => `  - ${a}`))
+      }
+      if (c.outputTail) {
+        lines.push('', '```', c.outputTail.slice(0, 3000), '```')
+      }
+      lines.push('')
+    }
+  }
+  return `${lines.join('\n').trimEnd()}\n`
+}
+
+function formatDeterministicChecksPromptBlock(
+  checks?: readonly LoopDeterministicCheckResult[],
+  reportFile?: string
+): string[] {
+  if (!checks || checks.length === 0) return []
+  const executed = checks.filter((c) => c.status !== 'skipped')
+  if (executed.length === 0) return []
+  const lines: string[] = [
+    '',
+    '## Deterministic Security, Performance & Quality Tool Suite (0-LLM Checks by Ferret)',
+    ...(reportFile ? [`- Full report: \`${reportFile}\``] : [])
+  ]
+  for (const c of executed) {
+    const mark = c.status === 'passed' ? 'PASS' : c.status === 'failed' ? 'FAIL' : 'ERROR'
+    lines.push(`- [${mark}] **${c.label}** (${c.category}, ${(c.durationMs / 1000).toFixed(1)}s): ${c.summary}`)
+    if (c.status === 'failed' && c.failingAudits?.length) {
+      lines.push(`  - Failing audits: ${c.failingAudits.join('; ')}`)
+    }
+  }
+  return lines
+}
+
 // ───────────────────────── プロンプト生成 ─────────────────────────
 
 function formatErrorsBlock(errors: readonly BrowserErrorEntry[]): string {
@@ -1954,6 +2246,7 @@ export function buildReviewerPrompt(input: {
   requireFindingScreenshots?: boolean
   enforceDeterministicGate?: boolean
   lockValuesWithDeterministicTests?: boolean
+  deterministicTools?: LoopDeterministicToolsConfig
   efficiencyStrategy?: string
   resultFile?: string
   lastImplementCommitSha?: string
@@ -2058,6 +2351,7 @@ export function buildReviewerPrompt(input: {
             : '- Deterministic checks FAILED. Prioritize confirming any runtime impact quickly.'
         ]
       : []),
+    ...formatDeterministicChecksPromptBlock(context.deterministicChecks, context.deterministicChecksFile),
     '',
     ...(context.valueUseCaseSummary ? ['## Value Use Cases (.ferret/value-usecases/)', context.valueUseCaseSummary, ''] : []),
     ...(context.gitDiffStat ? ['## Recent Git Changes', '```', context.gitDiffStat, '```', ''] : []),
@@ -2202,6 +2496,7 @@ export function buildMainTriagePrompt(input: {
     '',
     '## Runtime Error Logs',
     formatErrorsBlock(context.errors),
+    ...formatDeterministicChecksPromptBlock(context.deterministicChecks, context.deterministicChecksFile),
     '',
     ...(context.gitDiffStat ? ['## Current Git Status / Diff Stat', '```', context.gitDiffStat, '```', ''] : []),
     ...(previousRounds.length ? ['## Previous Rounds', formatPreviousRoundsBlock(previousRounds), ''] : []),
@@ -2457,6 +2752,7 @@ export function buildImplementerPrompt(input: {
     '',
     '## Runtime Error Logs to Resolve',
     formatErrorsBlock(context.errors),
+    ...formatDeterministicChecksPromptBlock(context.deterministicChecks, context.deterministicChecksFile),
     ...(context.serverHealth && !context.serverHealth.ok
       ? [
           '',
@@ -2552,6 +2848,7 @@ export function buildSecurityPrompt(input: {
     ...(gitDiffSnippet ? ['## Git Diff Excerpt', '```diff', gitDiffSnippet.slice(0, AGENT_LOOP_LIMITS.maxDiffChars), '```', ''] : []),
     '## Runtime Error Logs',
     formatErrorsBlock(context.errors),
+    ...formatDeterministicChecksPromptBlock(context.deterministicChecks, context.deterministicChecksFile),
     '',
     ...(previousRounds.length ? ['## Previous Rounds', formatPreviousRoundsBlock(previousRounds), ''] : []),
     '## Output Format (REQUIRED)',
@@ -2756,6 +3053,7 @@ export function formatMorningSummaryMarkdown(run: LoopRun): string {
     lines.push(`### [Round ${r.round}](round-${r.round}/README.md)`)
     const roundLinks: string[] = [
       `[まとめ](round-${r.round}/README.md)`,
+      ...(r.context.deterministicChecksFile ? [`[決定論ツール MD](round-${r.round}/deterministic-checks.md)`] : []),
       ...(r.review?.reportFile ? [`[レビュー MD](round-${r.round}/review-report.md)`] : []),
       ...(r.triage?.triageReportFile ? [`[精査 MD](round-${r.round}/triage.md)`] : []),
       ...(r.implement?.reportFile ? [`[実装レポート MD](round-${r.round}/implement-report.md)`] : []),
@@ -2768,6 +3066,14 @@ export function formatMorningSummaryMarkdown(run: LoopRun): string {
     if (r.context.deterministicGate) {
       const g = r.context.deterministicGate
       lines.push(`- **決定論的プレゲート**: \`${g.command}\` → **${g.ok ? '合格' : `失敗 (exit ${g.exitCode ?? '?'})`}**${r.gateSkippedReview ? '（Chrome レビューをスキップして即修正へ直行）' : ''}`)
+    }
+    if (r.context.deterministicChecks?.length) {
+      const executed = r.context.deterministicChecks.filter((c) => c.status !== 'skipped')
+      const passed = executed.filter((c) => c.status === 'passed').length
+      const failed = executed.filter((c) => c.status === 'failed')
+      if (executed.length > 0) {
+        lines.push(`- **決定論ツール群**: ${passed}/${executed.length} 合格${failed.length ? `（失敗: ${failed.map((f) => `${f.label}: ${f.summary}`).join(' / ')}）` : ''}`)
+      }
     }
     if (r.review) {
       lines.push(`- **① 検証 (${r.review.agent})**: ${r.review.summary}${r.review.valueProofScore !== undefined ? ` [Score ${r.review.valueProofScore}/100]` : ''}`)
@@ -2840,6 +3146,7 @@ export function formatRoundOverviewMarkdown(
     '',
     '## 関連ファイル',
     '',
+    ...(round.context.deterministicChecksFile ? ['- [決定論ツール群チェック結果 MD](deterministic-checks.md)'] : []),
     `- [レビュー依頼プロンプト](reviewer-prompt.md) / [レビュー MD](review-report.md) / [結果 JSON](reviewer-result.json)`,
     ...(round.triage ? [`- [メイン精査プロンプト](main-prompt.md) / [精査 MD](triage.md) / [結果 JSON](main-result.json)`] : []),
     `- [実装依頼プロンプト](implementer-prompt.md) / [実装レポート MD](implement-report.md) / [完全差分 (.diff)](changes.diff)`,
@@ -2862,6 +3169,17 @@ export function formatRoundOverviewMarkdown(
     lines.push(`- **決定論的プレゲート**: \`${g.command}\` → **${g.ok ? '合格' : `失敗 (exit ${g.exitCode ?? '?'})`}** (${(g.durationMs / 1000).toFixed(1)}s)${round.gateSkippedReview ? ' — レビューをスキップして即修正へ直行' : ''}`)
     if (!g.ok && g.outputTail) {
       lines.push('', '```', g.outputTail.slice(0, 2000), '```', '')
+    }
+  }
+  if (round.context.deterministicChecks?.length) {
+    const executed = round.context.deterministicChecks.filter((c) => c.status !== 'skipped')
+    if (executed.length > 0) {
+      const passed = executed.filter((c) => c.status === 'passed').length
+      lines.push(`- **決定論ツール群（セキュリティ・性能・品質）**: ${passed}/${executed.length} 合格${round.context.deterministicChecksFile ? '（詳細: [deterministic-checks.md](deterministic-checks.md)）' : ''}`)
+      for (const c of executed) {
+        const icon = c.status === 'passed' ? '✅' : c.status === 'failed' ? '❌' : '⚠️'
+        lines.push(`  - ${icon} **${c.label}** (${c.category}): ${c.summary}`)
+      }
     }
   }
   if (round.review) {

@@ -36,6 +36,7 @@ import {
   AGENT_LOOP_LIMITS,
   DEFAULT_AGENT_LOOP_CONFIG,
   DEFAULT_AGENT_LOOP_PROMPT,
+  DEFAULT_DETERMINISTIC_TOOLS,
   RECOMMENDED_EFFICIENCY_STRATEGY,
   computeFindingsTrend,
   defaultModelForAgent,
@@ -48,6 +49,7 @@ import {
   summarizeRunProgress,
   type AgentLoopConfig,
   type AgentLoopState,
+  type LoopDeterministicToolId,
   type LoopDocRequest,
   type LoopExecutionEngine,
   type LoopExecutionMode,
@@ -1081,6 +1083,87 @@ export function AgentLoop({
                 </label>
               </div>
 
+              {/* ── 4.2 ネイティブ決定論ツール群（セキュリティ・性能・品質） ── */}
+              {(() => {
+                const det = draft.deterministicTools ?? DEFAULT_DETERMINISTIC_TOOLS
+                const avail = state.availableDeterministicTools
+                const items: Array<{ key: LoopDeterministicToolId; labelKey: 'agentLoop.detTools.gitleaks' | 'agentLoop.detTools.osv' | 'agentLoop.detTools.semgrep' | 'agentLoop.detTools.trivy' | 'agentLoop.detTools.lighthouse' | 'agentLoop.detTools.lint' }> = [
+                  { key: 'gitleaks', labelKey: 'agentLoop.detTools.gitleaks' },
+                  { key: 'osv', labelKey: 'agentLoop.detTools.osv' },
+                  { key: 'semgrep', labelKey: 'agentLoop.detTools.semgrep' },
+                  { key: 'trivy', labelKey: 'agentLoop.detTools.trivy' },
+                  { key: 'lighthouse', labelKey: 'agentLoop.detTools.lighthouse' },
+                  { key: 'lint', labelKey: 'agentLoop.detTools.lint' }
+                ]
+                const updateDet = (patch: Partial<typeof det>) => {
+                  persistDraft({ ...draft, deterministicTools: { ...det, ...patch } })
+                }
+                return (
+                  <div className="aloop__benchmarks" data-testid="agent-loop-deterministic-tools">
+                    <div className="aloop__card-head">
+                      <span className="aloop__role-name">
+                        <ShieldCheck size={13} strokeWidth={1.75} />
+                        {t('agentLoop.detTools.title')}
+                      </span>
+                    </div>
+                    <p className="aloop__muted" style={{ margin: '2px 0 6px' }}>{t('agentLoop.detTools.hint')}</p>
+                    <div className="aloop__controls-row">
+                      {items.map(({ key, labelKey }) => {
+                        const installed = avail ? avail[key] : undefined
+                        return (
+                          <label key={key} className="aloop__check">
+                            <input
+                              type="checkbox"
+                              checked={det[key]}
+                              onChange={(e) => updateDet({ [key]: e.target.checked })}
+                              data-testid={`agent-loop-det-${key}`}
+                            />
+                            {t(labelKey)}
+                            {installed === false && (
+                              <span className="aloop__muted">({t('agentLoop.detTools.notInstalled')})</span>
+                            )}
+                          </label>
+                        )
+                      })}
+                      {det.lighthouse && (
+                        <>
+                          <label className="aloop__control-group">
+                            <span>{t('agentLoop.detTools.lhPerf')}</span>
+                            <input
+                              type="number"
+                              min={0}
+                              max={100}
+                              className="aloop__input"
+                              style={{ width: 64 }}
+                              value={det.lighthouseMinPerformance}
+                              onChange={(e) => updateDet({
+                                lighthouseMinPerformance: Math.max(0, Math.min(100, Number(e.target.value) || 0))
+                              })}
+                              data-testid="agent-loop-det-lh-perf"
+                            />
+                          </label>
+                          <label className="aloop__control-group">
+                            <span>{t('agentLoop.detTools.lhA11y')}</span>
+                            <input
+                              type="number"
+                              min={0}
+                              max={100}
+                              className="aloop__input"
+                              style={{ width: 64 }}
+                              value={det.lighthouseMinAccessibility}
+                              onChange={(e) => updateDet({
+                                lighthouseMinAccessibility: Math.max(0, Math.min(100, Number(e.target.value) || 0))
+                              })}
+                              data-testid="agent-loop-det-lh-a11y"
+                            />
+                          </label>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                )
+              })()}
+
               {draft.autoFallbackOnStall && (() => {
                 const fb = draft.fallbackImplementer
                 const fbModels = modelsForAgent(fb.agent, state.agentModels)
@@ -2039,6 +2122,29 @@ function RoundCard({
               </Badge>
             </span>
           )}
+          {round.context.deterministicChecks && round.context.deterministicChecks.some((c) => c.status !== 'skipped') && (() => {
+            const executed = round.context.deterministicChecks.filter((c) => c.status !== 'skipped')
+            const passed = executed.filter((c) => c.status === 'passed').length
+            const failed = executed.filter((c) => c.status === 'failed').length
+            const tooltip = executed.map((c) => `${c.label}: ${c.summary}`).join('\n')
+            return (
+              <button
+                type="button"
+                className="aloop__pill-btn"
+                title={tooltip}
+                onClick={() => onOpenPreparedDoc(
+                  { kind: 'deterministic', runId, round: round.round },
+                  `Round ${round.round} Deterministic Tools (MD)`
+                )}
+                data-testid={`agent-loop-round-det-${round.round}`}
+              >
+                <ShieldCheck size={12} />
+                {failed > 0
+                  ? t('agentLoop.detTools.roundFailed', { failed })
+                  : t('agentLoop.detTools.roundOk', { passed, total: executed.length })}
+              </button>
+            )
+          })()}
           {round.implement?.commitSha && (
             <Badge tone="neutral">{t('agentLoop.commitCheckpoint', { sha: round.implement.commitSha })}</Badge>
           )}

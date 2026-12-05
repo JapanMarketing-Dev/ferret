@@ -14,6 +14,7 @@ import {
   AGENT_MODEL_CATALOG,
   DEFAULT_AGENT_LOOP_CONFIG,
   DEFAULT_AGENT_LOOP_PROMPT,
+  DEFAULT_DETERMINISTIC_TOOLS,
   applyValueChecks,
   benchmarksFromProjectTargets,
   buildImplementerPrompt,
@@ -25,8 +26,10 @@ import {
   detectQuotaExhausted,
   detectReviewStagnation,
   enrichFindingsWithRoundScreenshots,
+  findingsFromDeterministicChecks,
   formatAgentLoopIndexMarkdown,
   formatBrowserErrorsMarkdown,
+  formatDeterministicChecksMarkdown,
   formatFerretFeedbackMarkdown,
   formatImplementReportMarkdown,
   formatMorningSummaryMarkdown,
@@ -48,6 +51,8 @@ import {
   type AgentLoopConfig,
   type AgentLoopState,
   type FerretFeedbackOverview,
+  type LoopDeterministicCheckResult,
+  type LoopDeterministicToolId,
   type LoopDocRequest,
   type LoopExecutionEngine,
   type LoopFinding,
@@ -82,6 +87,11 @@ import {
   readGitSnapshot,
   type LoopContextCollectorDeps
 } from './context'
+import {
+  detectAvailableDeterministicTools,
+  runDeterministicToolSuite,
+  type RunDeterministicSuiteInput
+} from './deterministicTools'
 import { discoverAgentModels } from './models'
 import { runHeadlessAgentStep, type AgentStepControls, type AgentStepRunner } from './runner'
 
@@ -112,6 +122,10 @@ export interface AgentLoopServiceDeps extends LoopContextCollectorDeps {
   runPostImplementCommand?: (root: string, command: string, signal: AbortSignal) => Promise<LoopPostCommandResult>
   /** テストで差し替え可能な決定論的プレゲート（verifyCommand）実行 */
   runDeterministicGate?: (root: string, command: string, signal: AbortSignal) => Promise<LoopPostCommandResult>
+  /** テストで差し替え可能な決定論ツール利用可否検出 */
+  detectDeterministicTools?: (cwd: string) => Promise<Partial<Record<LoopDeterministicToolId, boolean>>>
+  /** テストで差し替え可能な決定論ツール群並列実行 */
+  runDeterministicTools?: (input: RunDeterministicSuiteInput) => Promise<LoopDeterministicCheckResult[]>
   /** ステップ失敗時のリトライ回数（既定 2） */
   stepRetryCount?: number
   /** リトライ待機ミリ秒（既定 5000。テスト時は短縮可） */
@@ -251,9 +265,10 @@ export class AgentLoopService {
     const projectId = project?.id ?? null
     const projectBenchmarks = benchmarksFromProjectTargets(project?.urls)
     const browserErrors = this.deps.getBrowserErrors ? this.deps.getBrowserErrors(projectId).slice(0, 50) : []
-    const [agentModels, ferretFeedback] = await Promise.all([
+    const [agentModels, ferretFeedback, availableDeterministicTools] = await Promise.all([
       this.fetchModels(false).catch(() => ({})),
-      this.fetchFeedbackOverview().catch(() => ({ path: null, themesCount: 0, preview: '' }))
+      this.fetchFeedbackOverview().catch(() => ({ path: null, themesCount: 0, preview: '' })),
+      this.detectDeterministicToolsAvailability(root ?? process.cwd()).catch(() => ({}))
     ])
     const runningProjectIds = this.active?.projectId ? [this.active.projectId] : []
     const runningProjectRoots = this.active?.root ? [this.active.root] : []
@@ -274,7 +289,8 @@ export class AgentLoopService {
         defaultPrompt: this.resolveDefaultPrompt(),
         skipPermissions: Boolean(this.deps.getAgentPrefs().skipPermissions),
         runningProjectIds,
-        runningProjectRoots
+        runningProjectRoots,
+        availableDeterministicTools
       }
     }
     const [config, runs, lessons] = await Promise.all([
@@ -306,7 +322,8 @@ export class AgentLoopService {
       defaultPrompt: this.resolveDefaultPrompt(),
       skipPermissions: Boolean(this.deps.getAgentPrefs().skipPermissions),
       runningProjectIds,
-      runningProjectRoots
+      runningProjectRoots,
+      availableDeterministicTools
     }
   }
 
@@ -378,6 +395,7 @@ export class AgentLoopService {
       requireFindingScreenshots: config.requireFindingScreenshots,
       enforceDeterministicGate: config.enforceDeterministicGate,
       lockValuesWithDeterministicTests: config.lockValuesWithDeterministicTests,
+      deterministicTools: config.deterministicTools,
       ...(config.efficiencyStrategy ? { efficiencyStrategy: config.efficiencyStrategy } : {}),
       executionMode: config.executionMode,
       securityMode: config.securityMode,
@@ -559,6 +577,7 @@ export class AgentLoopService {
       run.requireFindingScreenshots = config.requireFindingScreenshots
       run.enforceDeterministicGate = config.enforceDeterministicGate
       run.lockValuesWithDeterministicTests = config.lockValuesWithDeterministicTests
+      run.deterministicTools = config.deterministicTools
       if (config.efficiencyStrategy) run.efficiencyStrategy = config.efficiencyStrategy
     }
     const hours = run.maxDurationHours ?? config.maxDurationHours
@@ -794,6 +813,16 @@ export class AgentLoopService {
       if (!roundObj?.implement) return null
       return this.persistImplementReport(root, run.id, roundObj.round, roundObj.implement)
     }
+    if (req.kind === 'deterministic') {
+      if (!isValidLoopRunId(req.runId)) return null
+      const run = await this.readRun(root, req.runId)
+      if (!run) return null
+      const roundObj = run.rounds.find((r) => r.round === req.round)
+      if (!roundObj?.context.deterministicChecks?.length) return null
+      const rel = roundObj.context.deterministicChecksFile ?? `${AGENT_LOOP_DIR}/${run.id}/round-${roundObj.round}/deterministic-checks.md`
+      await this.writeContainedMarkdown(root, rel, formatDeterministicChecksMarkdown(roundObj.round, roundObj.context.deterministicChecks))
+      return rel
+    }
     return null
   }
 
@@ -883,6 +912,16 @@ export class AgentLoopService {
           if (!summary) {
             summary = `${pendingValues.length} human value requirement(s) still not verified.`
           }
+        }
+        // 決定論ツール群（gitleaks / osv-scanner / semgrep / trivy / lighthouse / oxlint）が失敗している間は承認せず必ず修正へ渡す
+        const detFindings = findingsFromDeterministicChecks(roundObj.context.deterministicChecks ?? [])
+        if (detFindings.length > 0) {
+          verdict = 'needs_changes'
+          const existingIds = new Set(findings.map((f) => f.id))
+          const missing = detFindings.filter((f) => !existingIds.has(f.id))
+          findings = [...missing, ...findings]
+          const detNote = `Deterministic tool suite flagged ${detFindings.length} issue(s): ${detFindings.map((f) => f.id).join(', ')}.`
+          summary = summary ? `${summary} / ${detNote}` : detNote
         }
         return { verdict, findings, summary }
       }
@@ -1126,6 +1165,62 @@ export class AgentLoopService {
               continue
             }
             consecutiveStagnantGateSkips = 0
+            await this.writeRun(root, run)
+            await this.publish()
+          }
+
+          // 1.6 ネイティブ決定論ツール群（セキュリティ・性能・品質: gitleaks / osv-scanner / semgrep / trivy / lighthouse / oxlint・biome）
+          const detToolsCfg = run.deterministicTools ?? config.deterministicTools ?? DEFAULT_DETERMINISTIC_TOOLS
+          const detChecks = await this.executeDeterministicToolSuite({
+            root,
+            config: detToolsCfg,
+            liveUrl: serverHealth?.ok ? serverHealth.url : undefined,
+            signal
+          })
+          if (signal.aborted) return
+          if (detChecks.length > 0) {
+            roundObj.context.deterministicChecks = detChecks
+            const detReportRel = `${AGENT_LOOP_DIR}/${run.id}/round-${roundObj.round}/deterministic-checks.md`
+            await this.writeContainedMarkdown(root, detReportRel, formatDeterministicChecksMarkdown(roundObj.round, detChecks))
+            roundObj.context.deterministicChecksFile = detReportRel
+            const detFindings = findingsFromDeterministicChecks(detChecks)
+            const hasCriticalDet = detFindings.some((f) => f.severity === 'critical')
+            if (hasCriticalDet && consecutiveStagnantGateSkips < 2) {
+              roundObj.gateSkippedReview = true
+              await this.persistRoundReadme(root, run, roundObj)
+              await this.writeRun(root, run)
+              await this.publish()
+
+              const detSummary = `Critical deterministic tool check failed (${detFindings.filter((f) => f.severity === 'critical').map((f) => f.title).join(', ')}). Skipped Chrome review to fix deterministically first.`
+              if (run.currentRound >= run.maxRounds) {
+                roundObj.finishedAt = this.now().toISOString()
+                await this.finishRun(root, run, 'max_rounds', detSummary)
+                return
+              }
+              if (run.executionMode === 'supervised') {
+                await this.pauseForApproval(root, run, 'implement')
+                return
+              }
+              const implRes = await this.runImplementStep(
+                root,
+                run,
+                roundObj,
+                'security',
+                detFindings,
+                detSummary,
+                extraEnv,
+                signal,
+                { useGoalCommand, executionEngine }
+              )
+              if (signal.aborted) return
+              const touchedCount = new Set([...implRes.filesChanged, ...(implRes.gitChangedFiles ?? [])]).size
+              consecutiveStagnantGateSkips = touchedCount > 0 ? 0 : consecutiveStagnantGateSkips + 1
+              roundObj.finishedAt = this.now().toISOString()
+              consecutiveRoundErrors = 0
+              await this.persistMorningSummary(root, run)
+              run.currentRound += 1
+              continue
+            }
             await this.writeRun(root, run)
             await this.publish()
           }
@@ -2673,7 +2768,16 @@ export class AgentLoopService {
         ...r,
         context: {
           ...r.context,
-          previousFeedbackSnippet: r.context.previousFeedbackSnippet.slice(0, 1200)
+          previousFeedbackSnippet: r.context.previousFeedbackSnippet.slice(0, 1200),
+          ...(r.context.deterministicChecks
+            ? {
+                deterministicChecks: r.context.deterministicChecks.map((c) => (
+                  c.outputTail && c.outputTail.length > 1200
+                    ? { ...c, outputTail: c.outputTail.slice(c.outputTail.length - 1200) }
+                    : c
+                ))
+              }
+            : {})
         },
         ...(r.implement && r.implement.gitDiffSnippet && r.implement.gitDiffSnippet.length > AGENT_LOOP_LIMITS.maxInlineDiffChars
           ? { implement: { ...r.implement, gitDiffSnippet: r.implement.gitDiffSnippet.slice(0, AGENT_LOOP_LIMITS.maxInlineDiffChars) } }
@@ -2726,5 +2830,26 @@ export class AgentLoopService {
         return []
       }
     })
+  }
+
+  private async detectDeterministicToolsAvailability(
+    cwd: string
+  ): Promise<Partial<Record<LoopDeterministicToolId, boolean>>> {
+    if (this.deps.detectDeterministicTools) {
+      return this.deps.detectDeterministicTools(cwd)
+    }
+    if (this.deps.runner) return {}
+    return detectAvailableDeterministicTools(cwd)
+  }
+
+  private async executeDeterministicToolSuite(
+    input: RunDeterministicSuiteInput
+  ): Promise<LoopDeterministicCheckResult[]> {
+    if (this.deps.runDeterministicTools) {
+      return this.deps.runDeterministicTools(input)
+    }
+    // テスト環境で mock runner のみが差し込まれている場合は外部バイナリを誤って叩かない
+    if (this.deps.runner) return []
+    return runDeterministicToolSuite(input)
   }
 }

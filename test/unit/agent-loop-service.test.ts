@@ -10,9 +10,13 @@ import {
   AGENT_LOOP_LESSONS_FILE,
   detectNetworkError,
   detectQuotaExhausted,
+  findingsFromDeterministicChecks,
+  formatDeterministicChecksMarkdown,
   isLoopRunning,
+  parseLighthouseReportJson,
   selectPrioritizedFindingsBatch,
   type AgentLoopState,
+  type LoopDeterministicCheckResult,
   type LoopLiveLog,
   type LoopRole
 } from '@shared/agentLoop'
@@ -1785,5 +1789,179 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
     expect(reviewCalls).toBe(2) // Round 1 Review を再実行していない（Round 1 と Round 2 の計2回だけ）
     expect(implCalls).toBe(1)
     expect(triageCalls).toBeGreaterThanOrEqual(3)
+  })
+
+  it('決定論ツール群（Lighthouse / gitleaks / semgrep 等）のパース・Markdown出力・Critical即修正・承認ブロックが正しく機能する', async () => {
+    // 1. Lighthouse JSON パースの純粋関数検証
+    const lhJson = JSON.stringify({
+      categories: {
+        performance: { score: 0.58 },
+        accessibility: { score: 0.92 },
+        'best-practices': { score: 0.95 },
+        seo: { score: 1 }
+      },
+      audits: {
+        'largest-contentful-paint': { title: 'Largest Contentful Paint', score: 0.35, scoreDisplayMode: 'numeric', displayValue: '4.2 s' },
+        'unused-javascript': { title: 'Reduce unused JavaScript', score: 0.5, scoreDisplayMode: 'numeric', displayValue: '240 KiB' },
+        'passed-audit': { title: 'Passed', score: 1, scoreDisplayMode: 'binary' }
+      }
+    })
+    const lhParsed = parseLighthouseReportJson(lhJson, 70, 85)
+    expect(lhParsed).not.toBeNull()
+    expect(lhParsed!.ok).toBe(false)
+    expect(lhParsed!.scores).toEqual({ performance: 58, accessibility: 92, bestPractices: 95, seo: 100 })
+    expect(lhParsed!.failingAudits).toEqual([
+      'Largest Contentful Paint (4.2 s)',
+      'Reduce unused JavaScript (240 KiB)'
+    ])
+
+    const sampleChecks: LoopDeterministicCheckResult[] = [
+      {
+        tool: 'gitleaks',
+        label: 'gitleaks',
+        category: 'security',
+        status: 'failed',
+        command: 'gitleaks dir --redact --no-banner --exit-code 1 .',
+        durationMs: 120,
+        summary: 'シークレット漏洩を 1 件検出',
+        issueCount: 1,
+        outputTail: 'Finding: generic-api-key in src/config.ts:12 (REDACTED)'
+      },
+      {
+        tool: 'lighthouse',
+        label: 'Lighthouse',
+        category: 'performance',
+        status: 'failed',
+        command: 'lighthouse http://localhost:3000',
+        durationMs: 4200,
+        summary: lhParsed!.summary,
+        scores: lhParsed!.scores,
+        failingAudits: lhParsed!.failingAudits
+      }
+    ]
+    const findings = findingsFromDeterministicChecks(sampleChecks)
+    expect(findings.map((f) => [f.id, f.severity, f.category])).toEqual([
+      ['DET-GITLEAKS', 'critical', 'security'],
+      ['DET-LIGHTHOUSE', 'high', 'value']
+    ])
+    const md = formatDeterministicChecksMarkdown(1, sampleChecks)
+    expect(md).toContain('# Round 1 決定論ツール群チェック結果')
+    expect(md).toContain('gitleaks')
+    expect(md).toContain('Largest Contentful Paint (4.2 s)')
+
+    // 2. サービス結合: Round 1 は gitleaks(Critical) 失敗で Chrome レビューをスキップし即修正へ直行
+    //    Round 2 は semgrep(High) 失敗で Reviewer/Main が ok でも承認せず修正へ渡し、Round 3 で全緑承認されること
+    const { root, project } = await makeWorkspace()
+    let suiteRound = 0
+    let reviewCalls = 0
+    const implPrompts: string[] = []
+
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => undefined,
+      emitLog: () => undefined,
+      detectDeterministicTools: async () => ({
+        gitleaks: true,
+        osv: true,
+        semgrep: true,
+        trivy: true,
+        lighthouse: true,
+        lint: true
+      }),
+      runDeterministicTools: async () => {
+        suiteRound += 1
+        if (suiteRound === 1) {
+          return [sampleChecks[0]!]
+        }
+        if (suiteRound === 2) {
+          return [
+            {
+              tool: 'gitleaks',
+              label: 'gitleaks',
+              category: 'security',
+              status: 'passed',
+              command: 'gitleaks dir --redact --no-banner --exit-code 1 .',
+              durationMs: 50,
+              summary: 'シークレット漏洩なし (0件)',
+              issueCount: 0
+            },
+            {
+              tool: 'semgrep',
+              label: 'semgrep',
+              category: 'security',
+              status: 'failed',
+              command: 'semgrep scan --config auto --severity ERROR --error --quiet .',
+              durationMs: 300,
+              summary: '重大な静的セキュリティエラー (ERROR) を検出',
+              outputTail: 'src/api.ts:42 javascript.lang.security.audit.sqli'
+            }
+          ]
+        }
+        return [
+          {
+            tool: 'gitleaks',
+            label: 'gitleaks',
+            category: 'security',
+            status: 'passed',
+            command: 'gitleaks dir --redact --no-banner --exit-code 1 .',
+            durationMs: 40,
+            summary: 'シークレット漏洩なし (0件)',
+            issueCount: 0
+          },
+          {
+            tool: 'semgrep',
+            label: 'semgrep',
+            category: 'security',
+            status: 'passed',
+            command: 'semgrep scan --config auto --severity ERROR --error --quiet .',
+            durationMs: 220,
+            summary: 'SAST ERROR 検出なし (0件)',
+            issueCount: 0
+          }
+        ]
+      },
+      runner: async (input) => {
+        if (input.role === 'reviewer') {
+          reviewCalls += 1
+          return {
+            output: '<ferret_verdict>{"verdict":"ok","valueProofScore":96,"summary":"UI looks great","findings":[]}</ferret_verdict>',
+            stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+          }
+        }
+        if (input.role === 'main') {
+          return {
+            output: '<ferret_triage>{"verdict":"ok","allHumanValuesSatisfied":true,"summary":"Looks good","acceptedFindings":[],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>',
+            stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+          }
+        }
+        implPrompts.push(input.prompt)
+        return {
+          output: '<ferret_fix>{"summary":"Fixed deterministic security findings","filesChanged":["src/config.ts"]}</ferret_fix>',
+          stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+        }
+      }
+    })
+
+    const initialState = await service.getState()
+    expect(initialState.availableDeterministicTools?.gitleaks).toBe(true)
+
+    await service.start({ goal: 'Deterministic tool suite test', securityMode: 'off', useMainAgentTriage: true, gitCheckpointMode: 'off' })
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
+    const run = done.runs[0]!
+    expect(run.rounds).toHaveLength(3)
+    // Round 1: gitleaks Critical 失敗 → Chrome レビューをスキップして即修正へ直行
+    expect(run.rounds[0]!.gateSkippedReview).toBe(true)
+    expect(run.rounds[0]!.review).toBeUndefined()
+    expect(run.rounds[0]!.context.deterministicChecksFile).toContain('round-1/deterministic-checks.md')
+    expect(implPrompts[0]).toContain('DET-GITLEAKS')
+    // Round 2: semgrep 失敗 → Reviewer/Main が ok でも承認せず DET-SEMGREP を Implementer に渡して修正
+    expect(reviewCalls).toBe(2) // Round 2 と Round 3 のみ（Round 1 はスキップ）
+    expect(implPrompts[1]).toContain('DET-SEMGREP')
+    // prepareDoc({ kind: 'deterministic' }) で実 Markdown ファイルが開けること
+    const docRel = await service.prepareDoc({ kind: 'deterministic', runId: run.id, round: 1 })
+    expect(docRel).toBe(`.ferret/agent-loop/${run.id}/round-1/deterministic-checks.md`)
+    const docContent = await readFile(join(root, ...docRel!.split('/')), 'utf8')
+    expect(docContent).toContain('gitleaks')
   })
 })
