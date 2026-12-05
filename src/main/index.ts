@@ -2896,6 +2896,7 @@ function registerIpc(): void {
     'agentLoop:resume': async (runId, opts) => getAgentLoop().resumeRun(runId, opts),
     'agentLoop:approve': async (runId, note) => getAgentLoop().approveRun(runId, note),
     'agentLoop:steer': async (runId, text) => getAgentLoop().steer(runId, text),
+    'agentLoop:answerQuestion': async (questionId, answer) => getAgentLoop().answerQuestion(questionId, answer),
     'agentLoop:followUp': async (previousRunId, feedbackText) => getAgentLoop().startFollowUp(previousRunId, feedbackText),
     'agentLoop:deleteRun': async (runId) => getAgentLoop().deleteRun(runId),
     'agentLoop:clearErrors': async () => getAgentLoop().clearBrowserErrors(),

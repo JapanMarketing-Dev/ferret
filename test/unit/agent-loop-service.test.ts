@@ -2288,4 +2288,133 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
     expect(done.runs[0]!.rounds).toHaveLength(2)
     expect((await readFile(join(root, 'app.ts'), 'utf8')).replace(/\r\n/g, '\n')).toBe('export const price = 2000\n')
   }, 60_000)
+
+  it('受け入れテスト先行: レビュー Agent がテストを先に書き、全部通るまでレビューを呼ばずに実装し、人の回答で保留が解け、テストの書き換えは元に戻る', async () => {
+    const { root, project } = await makeWorkspace()
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: root })
+    await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: root })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: root })
+    await writeFile(join(root, 'app.ts'), 'export const price = 1000\n')
+    await execFileAsync('git', ['add', 'app.ts'], { cwd: root })
+    await execFileAsync('git', ['commit', '-m', 'init'], { cwd: root })
+
+    const PRICE_TEST = 'tests/acceptance/price.test.txt'
+    const LABEL_TEST = 'tests/acceptance/label.test.txt'
+    const PRICE_TEST_BODY = 'expect price to be 2000 on every screen\n'
+    const readOptional = (rel: string): Promise<string> => readFile(join(root, ...rel.split('/')), 'utf8').catch(() => '')
+    const app = (): Promise<string> => readOptional('app.ts')
+
+    let reviewerCalls = 0
+    let implCalls = 0
+    const implPrompts: string[] = []
+    const reviewerPrompts: string[] = []
+    const ok = (output: string) => ({ output, stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false })
+    let service!: AgentLoopService
+    service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => {},
+      emitLog: () => {},
+      discoverModels: async () => ({}),
+      runDeterministicTools: async () => [],
+      runDeterministicGate: async (_root, command) => {
+        const source = await app()
+        const priceOk = source.includes('2000')
+        const labelOk = source.includes('label')
+        if (command === 'check price') return { command, ok: priceOk, exitCode: priceOk ? 0 : 1, durationMs: 5, outputTail: priceOk ? 'ok' : 'expected 2000' }
+        if (command === 'check label') return { command, ok: labelOk, exitCode: labelOk ? 0 : 1, durationMs: 5, outputTail: labelOk ? 'ok' : 'expected label' }
+        // 全体のゲート: 置かれている受け入れテストがすべて満たされていれば緑
+        const failures = ((await readOptional(PRICE_TEST)) && !priceOk ? 1 : 0) + ((await readOptional(LABEL_TEST)) && !labelOk ? 1 : 0)
+        return { command, ok: failures === 0, exitCode: failures === 0 ? 0 : 1, durationMs: 5, outputTail: failures === 0 ? 'Tests  3 passed' : `Tests  ${failures} failed` }
+      },
+      runner: async (opts) => {
+        const source = await app()
+        const done = source.includes('2000') && source.includes('label')
+        if (opts.role === 'reviewer') {
+          reviewerCalls += 1
+          reviewerPrompts.push(opts.prompt)
+          if (done) return ok('<ferret_verdict>{"verdict":"ok","valueProofScore":95,"summary":"all good","findings":[]}</ferret_verdict>')
+          await mkdir(join(root, 'tests', 'acceptance'), { recursive: true })
+          await writeFile(join(root, ...PRICE_TEST.split('/')), PRICE_TEST_BODY)
+          await writeFile(join(root, ...LABEL_TEST.split('/')), 'expect a plan label\n')
+          return ok(`<ferret_verdict>${JSON.stringify({
+            verdict: 'needs_changes',
+            valueProofScore: 50,
+            summary: 'Wrote acceptance tests',
+            findings: [],
+            acceptanceTests: [
+              { id: 'AT-price', title: 'Price is 2000 everywhere', file: PRICE_TEST, command: 'check price', covers: 'V1' },
+              { id: 'AT-label', title: 'Plan label is shown', file: LABEL_TEST, command: 'check label', blockedBy: ['Q1'] },
+              { id: 'AT-ghost', title: 'File was never written', file: 'tests/acceptance/ghost.test.txt', command: 'check ghost' }
+            ],
+            questions: [{ id: 'Q1', question: 'Which label?', options: ['Standard', 'Basic'], recommended: 0, blocks: ['AT-label'] }]
+          })}</ferret_verdict>`)
+        }
+        if (opts.role === 'main') {
+          return done
+            ? ok('<ferret_triage>{"verdict":"ok","allHumanValuesSatisfied":true,"summary":"ok","acceptedFindings":[],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>')
+            : ok('<ferret_triage>{"verdict":"needs_changes","allHumanValuesSatisfied":false,"summary":"Pass the acceptance tests","acceptedFindings":[],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>')
+        }
+        implCalls += 1
+        implPrompts.push(opts.prompt)
+        if (implCalls === 1) {
+          // 正しく実装しつつ、テストも弱めようとする（→ Ferret が元に戻す）
+          await writeFile(join(root, 'app.ts'), 'export const price = 2000\n')
+          await writeFile(join(root, ...PRICE_TEST.split('/')), 'expect nothing\n')
+          // 実装の途中で、人間が確認事項に答える
+          await service.answerQuestion('Q1', 'Basic')
+          return ok('<ferret_fix>{"summary":"Price fixed","filesChanged":["app.ts"]}</ferret_fix>')
+        }
+        await writeFile(join(root, 'app.ts'), 'export const price = 2000\nexport const label = "Basic"\n')
+        return ok('<ferret_fix>{"summary":"Label added","filesChanged":["app.ts"]}</ferret_fix>')
+      }
+    })
+
+    await service.start({
+      goal: 'Acceptance-first test',
+      verifyCommand: 'npm test',
+      rollbackOnRegression: true,
+      chromeReviewCadence: 'every-round',
+      securityMode: 'off',
+      gitCheckpointMode: 'branch'
+    })
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved', 50_000)
+    const run = done.runs[0]!
+    expect(run.loopMode).toBe('acceptance-first')
+    expect(run.rounds).toHaveLength(3)
+    // レビューは「テストを書く回」と「全部通ったあとの見直し」の2回だけ。間の実装ラウンドでは呼ばれない
+    expect(reviewerCalls).toBe(2)
+    expect(implCalls).toBe(2)
+
+    const [r1, r2, r3] = run.rounds as [typeof run.rounds[0], typeof run.rounds[0], typeof run.rounds[0]]
+    expect(r1.acceptance).toMatchObject({ kind: 'author', authored: ['AT-price', 'AT-label'], questions: ['Q1'], worked: ['AT-price'], passed: ['AT-price'], revertedFiles: [PRICE_TEST] })
+    // まだ保留のテストで全体は赤だが、受け入れテストが前進したのでロールバックせず反映する
+    expect(r1.qualityGate).toMatchObject({ regressionDetected: false })
+    expect(r1.qualityGate?.rolledBack).toBeFalsy()
+    expect(r1.implement?.commitSha).toBeTruthy()
+    expect(r2.review).toBeUndefined()
+    expect(r2.triage).toBeUndefined()
+    expect(r2.acceptance).toMatchObject({ kind: 'fix', worked: ['AT-label'], passed: ['AT-label'] })
+    expect(r2.qualityGate?.passed).toBe(true)
+    expect(r3.review?.verdict).toBe('ok')
+
+    // 実装 Agent が弱めたテストは元に戻っている
+    expect((await readOptional(PRICE_TEST)).replace(/\r\n/g, '\n')).toBe(PRICE_TEST_BODY)
+    // 書かれなかったテスト（AT-ghost）は登録されない
+    expect(done.acceptance?.tests.map((t) => [t.id, t.status])).toEqual([['AT-price', 'passing'], ['AT-label', 'passing']])
+    expect(done.acceptance?.questions[0]).toMatchObject({ id: 'Q1', answer: 'Basic', answeredBy: 'human' })
+
+    expect(reviewerPrompts[0]).toContain('Acceptance-Test-First Mode')
+    expect(implPrompts[0]).toContain('Acceptance tests to make pass')
+    expect(implPrompts[0]).toContain('check price')
+    expect(implPrompts[0]).not.toContain('check label')
+    expect(implPrompts[1]).toContain('check label')
+    expect(implPrompts[1]).toContain('Human decisions')
+
+    const questionsMd = await readOptional('.ferret/agent-loop/questions.md')
+    expect(questionsMd).toContain('Which label?')
+    expect(questionsMd).toContain('**Basic**')
+    const r2Md = await readFile(join(root, ...r2.readmeFile!.split('/')), 'utf8')
+    expect(r2Md).toContain('受け入れテスト先行（実装のみ）')
+  }, 60_000)
 })

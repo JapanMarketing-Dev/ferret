@@ -666,6 +666,55 @@
   color: var(--color-text-muted);
 }
 
+/* ── 受け入れテスト先行: 人間への確認事項 ────────────────── */
+
+.aloop__questions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  max-height: 40%;
+  overflow-y: auto;
+  padding: var(--space-2) var(--space-4);
+  border-top: var(--size-border) solid var(--color-border);
+  background: var(--color-bg-chrome);
+}
+
+.aloop__questions-summary,
+.aloop__questions-hint {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-sm);
+}
+
+.aloop__question {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.aloop__question-text {
+  font-weight: 600;
+}
+
+.aloop__question-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.aloop__question-free {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.aloop__question-free .aloop__input {
+  flex: 1;
+}
+
+.aloop__pill-btn--recommended {
+  border-color: var(--color-accent);
+}
+
 /* ── 下部ステアリングバー（T3 Code 風） ────────────────── */
 
 .aloop__steer {

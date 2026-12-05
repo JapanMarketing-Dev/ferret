@@ -76,6 +76,27 @@ import {
   type LoopStepResult,
   type LoopTriageResult
 } from '@shared/agentLoop'
+import {
+  ACCEPTANCE_TESTS_PER_AUTHOR_ROUND,
+  AGENT_LOOP_ACCEPTANCE_FILE,
+  AGENT_LOOP_ACCEPTANCE_SNAPSHOT_DIR,
+  AGENT_LOOP_QUESTIONS_MD,
+  answerAcceptanceQuestion,
+  applyQuestionDefaults,
+  createEmptyAcceptanceState,
+  extractTestObjections,
+  findingsFromAcceptanceTests,
+  formatQuestionsMarkdown,
+  mergeAuthoredAcceptance,
+  recordAcceptanceResults,
+  refreshAcceptanceHolds,
+  sanitizeAcceptanceState,
+  selectAcceptanceWork,
+  summarizeAcceptance,
+  type AcceptanceRunResult,
+  type LoopAcceptanceState,
+  type LoopAcceptanceTest
+} from '@shared/agentLoopAcceptance'
 import { tokenizeStartupCommand } from '@shared/agentLaunch'
 import { e2eTerminalEnv, type E2ETestingPreferences } from '@shared/e2eSettings'
 import type { AgentPreferences, Project } from '@shared/types'
@@ -310,11 +331,12 @@ export class AgentLoopService {
         availableDeterministicTools
       }
     }
-    const [config, runs, lessons, knowledge] = await Promise.all([
+    const [config, runs, lessons, knowledge, acceptance] = await Promise.all([
       this.readConfig(root),
       this.listRuns(root),
       this.readLessons(root),
-      this.readKnowledge(root)
+      this.readKnowledge(root),
+      this.readAcceptance(root)
     ])
     const activeRunId = this.active && this.active.root === root ? this.active.runId : null
     // アプリ再起動などで実行中のまま残ったランは stopped として扱う
@@ -332,6 +354,7 @@ export class AgentLoopService {
       runs: normalizedRuns,
       lessons,
       knowledge,
+      acceptance,
       browserErrors,
       projectBenchmarks,
       liveLog: activeLogs[0] ?? null,
@@ -424,6 +447,7 @@ export class AgentLoopService {
       useGoalCommand: config.useGoalCommand,
       useChrome: config.useChrome,
       chromeReviewCadence: config.chromeReviewCadence,
+      loopMode: config.loopMode,
       autoFallbackOnStall: config.autoFallbackOnStall,
       fallbackImplementer: config.fallbackImplementer,
       roles: config.roles,
@@ -659,6 +683,18 @@ export class AgentLoopService {
   }
 
   /** 実行中または待機中のループへ人の指示（ステアリング）を差し込む */
+  /** 受け入れテスト先行モード: 人間が確認事項に答える（保留していたテストが実装の対象に戻る） */
+  async answerQuestion(questionId: string, answer: string): Promise<AgentLoopState> {
+    const { root } = this.deps.getWorkspace()
+    if (root && typeof questionId === 'string' && typeof answer === 'string') {
+      const current = await this.readAcceptance(root)
+      const next = answerAcceptanceQuestion(current, questionId, answer, this.now().toISOString())
+      if (next !== current) await this.writeAcceptance(root, next)
+    }
+    await this.publish()
+    return this.getState()
+  }
+
   async steer(runId: string, text: string): Promise<AgentLoopState> {
     const { root } = this.deps.getWorkspace()
     if (!root) throw new Error('Open a project folder first.')
@@ -1174,6 +1210,63 @@ export class AgentLoopService {
             ? await detectDefaultVerifyCommand(root, { strictCache }).catch(() => '')
             : ''
           const gateCmd = run.verifyCommand?.trim() || autoDetectedCmd
+
+          // 1.4 受け入れテスト先行: まだ通っていない受け入れテストがある間は、レビューも精査も呼ばずに実装だけを回す。
+          // 全部通ったら（または残りが保留・要見直しだけになったら）通常の流れに戻り、レビュー Agent が Chrome で見て次のテストを書く。
+          if (run.loopMode === 'acceptance-first' && run.executionMode !== 'supervised') {
+            const defaults = applyQuestionDefaults(await this.readAcceptance(root), run.currentRound, this.now().toISOString())
+            const accNow = defaults.defaulted.length > 0
+              ? await this.writeAcceptanceKeepingAnswers(root, defaults.state)
+              : defaults.state
+            const pendingWork = selectAcceptanceWork(accNow)
+            if (pendingWork.length > 0) {
+              if (enforceGate && gateCmd) {
+                // まだ通していないテストがあるので赤が前提。実装後と比べるための基準として記録するだけ
+                roundObj.context.deterministicGate = await this.executeDeterministicGate(root, gateCmd, signal, run.healthCheckUrl)
+                if (signal.aborted) return
+              }
+              roundObj.acceptance = { kind: 'fix' }
+              const prevForRedo = run.rounds.length >= 2 ? run.rounds[run.rounds.length - 2] : undefined
+              const redoGate = prevForRedo?.qualityGate?.rolledBack === true && prevForRedo.redoOfRound === undefined
+                ? prevForRedo.qualityGate
+                : undefined
+              const carried = redoGate && prevForRedo ? combineRoundIssues(prevForRedo).findings : []
+              if (redoGate && prevForRedo) roundObj.redoOfRound = prevForRedo.round
+              const sum = summarizeAcceptance(accNow)
+              await this.runImplementStep(
+                root,
+                run,
+                roundObj,
+                'review',
+                carried,
+                `Acceptance-test-first: ${sum.passing}/${sum.total} acceptance test(s) pass. Make the remaining ${pendingWork.length} pending test(s) pass; no review this round.`,
+                extraEnv,
+                signal,
+                {
+                  useGoalCommand,
+                  executionEngine,
+                  ...(redoGate && prevForRedo
+                    ? {
+                        rollbackRedo: {
+                          round: prevForRedo.round,
+                          reason: redoGate.reason,
+                          ...(redoGate.failedPatchFile ? { failedPatchFile: redoGate.failedPatchFile } : {}),
+                          ...(redoGate.gateOutputTail ? { gateOutputTail: redoGate.gateOutputTail } : {}),
+                          ...(redoGate.gateInfraSuspected ? { infraHint: 'gate environment (network / missing command / rebuild)' } : {})
+                        }
+                      }
+                    : {})
+                }
+              )
+              if (signal.aborted) return
+              roundObj.finishedAt = this.now().toISOString()
+              consecutiveRoundErrors = 0
+              await this.persistMorningSummary(root, run)
+              run.currentRound += 1
+              continue
+            }
+          }
+
           if (enforceGate && gateCmd && consecutiveStagnantGateSkips < 2) {
             const gateRes = await this.executeDeterministicGate(root, gateCmd, signal, run.healthCheckUrl)
             if (signal.aborted) return
@@ -1331,7 +1424,7 @@ export class AgentLoopService {
               if (signal.aborted) return
             }
 
-            const decision = effectiveReviewDecision(roundObj)
+            const decision = await this.holdApprovalForPendingAcceptance(root, run, effectiveReviewDecision(roundObj))
             if (decision.verdict === 'ok' && sec.verdict === 'ok') {
               roundObj.qualityGate = evaluateRoundQualityGate({
                 baselineGate: roundObj.context.deterministicGate,
@@ -1467,7 +1560,7 @@ export class AgentLoopService {
             if (signal.aborted) return
           }
 
-          let decision = effectiveReviewDecision(roundObj)
+          let decision = await this.holdApprovalForPendingAcceptance(root, run, effectiveReviewDecision(roundObj))
           // Chrome を省略したラウンドで E2E＋Main 判定がすべて OK になった場合、承認直前に1回だけ Chrome で「人の代わりの違和感チェック」を通す
           if (decision.verdict === 'ok' && roundObj.e2eSkippedChrome && useChrome) {
             roundObj.e2eSkippedChrome = false
@@ -1491,7 +1584,7 @@ export class AgentLoopService {
               )
               if (signal.aborted) return
             }
-            decision = effectiveReviewDecision(roundObj)
+            decision = await this.holdApprovalForPendingAcceptance(root, run, effectiveReviewDecision(roundObj))
           }
           if (decision.verdict === 'ok') {
             // レビュー＋メイン価値検証 OK → セキュリティチェックへ（on-approve または every-round）
@@ -1651,6 +1744,25 @@ export class AgentLoopService {
     }
   }
 
+  /**
+   * 受け入れテスト先行: レビューが「OK」でも、まだ通っていない受け入れテストが残っている間は承認にしない
+   * （このラウンドでレビュー Agent が新しく書いたテストも含む）。
+   */
+  private async holdApprovalForPendingAcceptance<T extends { verdict: LoopStepResult['verdict']; summary: string }>(
+    root: string,
+    run: LoopRun,
+    decision: T
+  ): Promise<T> {
+    if (run.loopMode !== 'acceptance-first' || decision.verdict !== 'ok') return decision
+    const pending = selectAcceptanceWork(await this.readAcceptance(root))
+    if (pending.length === 0) return decision
+    return {
+      ...decision,
+      verdict: 'needs_changes',
+      summary: `${decision.summary} [Acceptance-test-first: ${pending.length} acceptance test(s) still to pass — not approved yet.]`
+    }
+  }
+
   private async runReviewStep(
     root: string,
     run: LoopRun,
@@ -1677,7 +1789,18 @@ export class AgentLoopService {
     const prevRounds = run.rounds.slice(0, -1)
     const prevImpl = [...prevRounds].reverse().find((r) => r.implement)?.implement
     const knowledge = await this.readKnowledge(root)
+    const acceptanceMode = run.loopMode === 'acceptance-first'
+    const acceptanceBefore = acceptanceMode ? await this.readAcceptance(root) : null
     const prompt = buildReviewerPrompt({
+      ...(acceptanceBefore
+        ? {
+            acceptance: {
+              state: acceptanceBefore,
+              maxNewTests: ACCEPTANCE_TESTS_PER_AUTHOR_ROUND,
+              ...(run.verifyCommand?.trim() ? { verifyCommand: run.verifyCommand.trim() } : {})
+            }
+          }
+        : {}),
       projectName: run.projectName,
       goal: run.goal,
       round: roundObj.round,
@@ -1766,6 +1889,42 @@ export class AgentLoopService {
     )
     roundObj.context.appShots = discoveredShots.appShots
     roundObj.context.benchmarkShots = discoveredShots.benchmarkShots
+
+    // 受け入れテスト先行: レビュー Agent が書いたテスト・確認事項を取り込み、写しを取り、いまの合否を1回確かめる
+    if (acceptanceMode && !parsed.parseFallback) {
+      const authored = parsed.acceptance
+      const writtenTests: typeof authored.tests = []
+      for (const t of authored.tests) {
+        if (await this.snapshotAcceptanceFile(root, t.file)) writtenTests.push(t)
+      }
+      if (writtenTests.length > 0 || authored.questions.length > 0 || authored.retire.length > 0) {
+        let nextState = mergeAuthoredAcceptance(
+          await this.readAcceptance(root),
+          { ...authored, tests: writtenTests },
+          { round: roundObj.round, runId: run.id, now: this.now().toISOString() }
+        )
+        const authoredIds = new Set(writtenTests.map((t) => t.id))
+        const toCheck = nextState.tests.filter((t) => authoredIds.has(t.id) && t.status === 'pending')
+        if (toCheck.length > 0 && !signal.aborted) {
+          const results = await this.runAcceptanceTests(root, toCheck, signal, roundObj.context.serverHealth?.url ?? run.healthCheckUrl)
+          if (signal.aborted) throw new Error('Aborted')
+          nextState = recordAcceptanceResults(nextState, results, { countAttempt: false, now: this.now().toISOString() })
+        }
+        await this.writeAcceptanceKeepingAnswers(root, nextState)
+        // ラウンド開始時のゲート結果は、テストを書く前のもの。これから通すテストが増えた分だけ赤になるのが正しいので、
+        // 基準を取り直す（取り直さないと、実装後に「緑から退行した」と誤って判定し、正しい実装をロールバックしてしまう）
+        const baselineCmd = roundObj.context.deterministicGate?.command
+        if (baselineCmd && nextState.tests.some((t) => authoredIds.has(t.id) && t.status !== 'passing') && !signal.aborted) {
+          roundObj.context.deterministicGate = await this.executeDeterministicGate(root, baselineCmd, signal, run.healthCheckUrl)
+          if (signal.aborted) throw new Error('Aborted')
+        }
+        roundObj.acceptance = {
+          kind: 'author',
+          ...(writtenTests.length > 0 ? { authored: writtenTests.map((t) => t.id) } : {}),
+          ...(authored.questions.length > 0 ? { questions: authored.questions.map((q) => q.id) } : {})
+        }
+      }
+    }
 
     const summaryText = execRes.timedOut
       ? `[Partial / time limit reached] ${parsed.summary}`
@@ -1972,8 +2131,15 @@ export class AgentLoopService {
     const resultFile = `${roundRel}/implementer-result.json`
 
     const maxPerRound = run.maxFindingsPerRound ?? AGENT_LOOP_LIMITS.defaultFindingsPerRound
-    const batch = selectPrioritizedFindingsBatch(findings, maxPerRound)
-    const focusedFindings = batch.selected
+    // 受け入れテスト先行: これから通すテストを先に枠へ入れ、残った枠だけを通常の指摘に使う
+    const accState = run.loopMode === 'acceptance-first' && source !== 'security' ? await this.readAcceptance(root) : null
+    const accWork = accState ? selectAcceptanceWork(accState).slice(0, Math.max(1, maxPerRound)) : []
+    const accFindings = findingsFromAcceptanceTests(accWork)
+    const otherSlots = Math.max(0, maxPerRound - accWork.length)
+    const batch = accWork.length > 0 && otherSlots === 0
+      ? { selected: [] as LoopFinding[], deferred: [...findings] }
+      : selectPrioritizedFindingsBatch(findings, accWork.length > 0 ? otherSlots : maxPerRound)
+    const focusedFindings = [...accFindings, ...batch.selected]
     const deferredFindingsCount = batch.deferred.length
 
     const [lessons, knowledge] = await Promise.all([
@@ -2003,6 +2169,7 @@ export class AgentLoopService {
       lockValuesWithDeterministicTests: run.lockValuesWithDeterministicTests ?? true,
       efficiencyStrategy: run.efficiencyStrategy,
       resultFile,
+      ...(accState && accWork.length > 0 ? { acceptance: { state: accState, work: accWork } } : {}),
       ...(escalated && stagnation.reason
         ? {
             escalation: {
@@ -2056,6 +2223,9 @@ export class AgentLoopService {
 
     if (execRes.aborted) throw new Error('Aborted')
 
+    // 受け入れテストのファイルは実装 Agent には変えさせない。合否を見る前に、書き換え・削除を元に戻す
+    const accReverted = new Set<string>(accState ? await this.restoreAcceptanceFiles(root, accState) : [])
+
     // クォータ枯渇・タイムアウト時でも途中成果とログ・git 差分・チェックポイントを確実に保存する
     const [logFile, gitFirst] = await Promise.all([
       this.writeStepLog(root, run.id, roundObj.round, 'implementer', execRes.output, execRes.stderr),
@@ -2094,6 +2264,26 @@ export class AgentLoopService {
     const rollbackEnabled = run.rollbackOnRegression !== false
     const verifyCmd = run.verifyCommand?.trim()
     const gateHealthUrl = roundObj.context.serverHealth?.url ?? run.healthCheckUrl
+    // 受け入れテスト先行: 対象のテストを1本ずつ流し、通った数の増減を合否の材料にする
+    const accObjections = extractTestObjections(parsed.remainingItems)
+    const accStepUsable = !quotaExhausted && !networkInterrupted
+    let accAfter = accState
+    let accResults: AcceptanceRunResult[] = []
+    const accPassingBefore = accState ? summarizeAcceptance(accState).passing : 0
+    const accProgress = (): { acceptanceProgress?: { before: number; after: number; total: number } } =>
+      accState && accAfter && accWork.length > 0
+        ? { acceptanceProgress: { before: accPassingBefore, after: summarizeAcceptance(accAfter).passing, total: accAfter.tests.length } }
+        : {}
+    if (accState && accWork.length > 0 && accStepUsable && !signal.aborted) {
+      accResults = await this.runAcceptanceTests(root, accWork, signal, gateHealthUrl)
+      if (signal.aborted) throw new Error('Aborted')
+      accAfter = recordAcceptanceResults(accState, accResults, {
+        countAttempt: !execRes.timedOut,
+        now: this.now().toISOString(),
+        objections: accObjections
+      })
+    }
+
     let postVerifyGate = !quotaExhausted && !networkInterrupted && !signal.aborted && verifyCmd && gitChangedFiles.length > 0
       ? await this.executeDeterministicGate(root, verifyCmd, signal, gateHealthUrl)
       : undefined
@@ -2102,7 +2292,8 @@ export class AgentLoopService {
       baselineGate: roundObj.context.deterministicGate,
       postGate: postVerifyGate,
       implementTimedOut: execRes.timedOut,
-      implementQuotaExhausted: quotaExhausted
+      implementQuotaExhausted: quotaExhausted,
+      ...accProgress()
     })
 
     // ロールバック前の修復（1回だけ）: 変更を作業ツリーに残したまま、ゲートの失敗だけを直させる。
@@ -2139,6 +2330,17 @@ export class AgentLoopService {
         repairRes.quotaExhausted || detectQuotaExhausted(repairRes.stderr) || detectQuotaExhausted(repairRes.output)
       )
       if (!repairStopped && !signal.aborted) {
+        if (accState) {
+          for (const f of await this.restoreAcceptanceFiles(root, accState)) accReverted.add(f)
+          const stillFailing = accWork.filter((t) => accResults.find((r) => r.id === t.id)?.ok !== true)
+          if (stillFailing.length > 0) {
+            const rerun = await this.runAcceptanceTests(root, stillFailing, signal, gateHealthUrl)
+            if (signal.aborted) throw new Error('Aborted')
+            accResults = [...accResults.filter((r) => !rerun.some((x) => x.id === r.id)), ...rerun]
+            // 修復は同じ試行の続きなので、試行回数は増やさない
+            accAfter = recordAcceptanceResults(accAfter ?? accState, rerun, { countAttempt: false, now: this.now().toISOString(), objections: accObjections })
+          }
+        }
         git = await readGitSnapshot(root)
         gitChangedFiles = git.changedFiles ?? []
         if (git.diffSnippet) {
@@ -2151,7 +2353,8 @@ export class AgentLoopService {
             baselineGate: roundObj.context.deterministicGate,
             postGate: postVerifyGate,
             implementTimedOut: execRes.timedOut,
-            implementQuotaExhausted: quotaExhausted
+            implementQuotaExhausted: quotaExhausted,
+            ...accProgress()
           })
         }
       }
@@ -2173,6 +2376,18 @@ export class AgentLoopService {
       const rolledBack = await rollbackUncommittedChanges(root, run.baselineUntrackedFiles ?? []).catch(() => false)
       qualityGate.rolledBack = rolledBack
       qualityGate.passed = false
+      if (accState && rolledBack) {
+        // 巻き戻しで未コミットのテストも消えるので写しから戻す。このラウンドで「通った」記録は無効にし、試行だけ数える
+        await this.restoreAcceptanceFiles(root, accState)
+        accAfter = recordAcceptanceResults(
+          accState,
+          accWork.map((t) => {
+            const tail = accResults.find((r) => r.id === t.id && !r.ok)?.outputTail
+            return { id: t.id, ok: false, ...(tail ? { outputTail: tail } : {}) }
+          }),
+          { countAttempt: !execRes.timedOut, now: this.now().toISOString(), objections: accObjections }
+        )
+      }
     } else {
       // 退行なし（または赤ベースラインからの改善）→ チェックポイントコミット＆実装後反映コマンドを実行
       checkpoint = gitMode !== 'off' && gitChangedFiles.length > 0
@@ -2187,7 +2402,8 @@ export class AgentLoopService {
           postGate: postVerifyGate,
           postCommandResult,
           implementTimedOut: execRes.timedOut,
-          implementQuotaExhausted: quotaExhausted
+          implementQuotaExhausted: quotaExhausted,
+          ...accProgress()
         })
       }
     }
@@ -2200,6 +2416,19 @@ export class AgentLoopService {
       qualityGate.reason = `${qualityGate.reason}（ゲートの実行環境が原因の可能性: ${gateInfraHint}）`
     }
     roundObj.qualityGate = qualityGate
+    if (accState && accAfter && (accWork.length > 0 || accReverted.size > 0)) {
+      if (accAfter !== accState) accAfter = await this.writeAcceptanceKeepingAnswers(root, accAfter)
+      const finalById = new Map(accAfter.tests.map((t) => [t.id, t.status]))
+      const passedIds = accWork.filter((t) => finalById.get(t.id) === 'passing').map((t) => t.id)
+      const failingIds = accWork.filter((t) => finalById.get(t.id) !== 'passing').map((t) => t.id)
+      roundObj.acceptance = {
+        ...(roundObj.acceptance ?? { kind: 'fix' as const }),
+        ...(accWork.length > 0 ? { worked: accWork.map((t) => t.id) } : {}),
+        ...(passedIds.length > 0 ? { passed: passedIds } : {}),
+        ...(failingIds.length > 0 ? { failing: failingIds } : {}),
+        ...(accReverted.size > 0 ? { revertedFiles: [...accReverted] } : {})
+      }
+    }
 
     const impl: LoopImplementResult = {
       agent: roleCfg.agent,
@@ -2566,6 +2795,7 @@ export class AgentLoopService {
       run.lockValuesWithDeterministicTests = latest.lockValuesWithDeterministicTests
       run.deterministicTools = latest.deterministicTools
       run.chromeReviewCadence = latest.chromeReviewCadence
+      run.loopMode = latest.loopMode
       run.efficiencyStrategy = latest.efficiencyStrategy || undefined
       if (latest.postImplementCommand) {
         run.postImplementCommand = latest.postImplementCommand
@@ -3104,6 +3334,97 @@ export class AgentLoopService {
         return ''
       }
     })
+  }
+
+  private async readAcceptance(root: string): Promise<LoopAcceptanceState> {
+    return this.withIoLock(root, async () => {
+      const file = join(root, ...AGENT_LOOP_ACCEPTANCE_FILE.split('/'))
+      try {
+        assertContained(root, file)
+        const raw = await readFileNoFollow(file, 'utf8', { maxBytes: 1024 * 1024 })
+        return sanitizeAcceptanceState(JSON.parse(raw))
+      } catch {
+        return createEmptyAcceptanceState()
+      }
+    })
+  }
+
+  private async writeAcceptance(root: string, state: LoopAcceptanceState): Promise<void> {
+    return this.withIoLock(root, async () => {
+      const dir = join(root, ...AGENT_LOOP_DIR.split('/'))
+      const jsonFile = join(root, ...AGENT_LOOP_ACCEPTANCE_FILE.split('/'))
+      const mdFile = join(root, ...AGENT_LOOP_QUESTIONS_MD.split('/'))
+      await ensureGitExclude(root).catch(() => undefined)
+      await mkdirContained(dir, { root })
+      assertContained(root, jsonFile)
+      assertContained(root, mdFile)
+      await Promise.all([
+        this.writeTextSafe(jsonFile, `${JSON.stringify(state, null, 2)}\n`),
+        this.writeTextSafe(mdFile, formatQuestionsMarkdown(state))
+      ])
+    })
+  }
+
+  /**
+   * ステップの途中で人間が答えた確認事項を失わないよう、書く直前にディスクの確認事項を読み直して重ねる。
+   * （ステップ側が変えるのはテストの状態だけ。確認事項の答えは人間側が正）
+   */
+  private async writeAcceptanceKeepingAnswers(root: string, state: LoopAcceptanceState): Promise<LoopAcceptanceState> {
+    const latest = await this.readAcceptance(root)
+    const answered = new Map(latest.questions.filter((q) => q.answer).map((q) => [q.id, q]))
+    const merged = refreshAcceptanceHolds({
+      ...state,
+      questions: state.questions.map((q) => (!q.answer && answered.has(q.id) ? answered.get(q.id)! : q))
+    })
+    await this.writeAcceptance(root, merged)
+    return merged
+  }
+
+  private acceptanceSnapshotRel(file: string): string {
+    return `${AGENT_LOOP_ACCEPTANCE_SNAPSHOT_DIR}/${file}`
+  }
+
+  /** レビュー Agent が書いた受け入れテストの写しを取る。ファイルが無い（書かれていない）ときは false */
+  private async snapshotAcceptanceFile(root: string, file: string): Promise<boolean> {
+    const content = await this.readContainedOptional(root, file)
+    if (!content.trim()) return false
+    return (await this.writeContainedMarkdown(root, this.acceptanceSnapshotRel(file), content)) !== null
+  }
+
+  /**
+   * 受け入れテストのファイルを写しと比べ、実装 Agent が書き換えた・消したものを元に戻す。
+   * （ロールバックで消えた未コミットのテストも、ここで戻る）
+   */
+  private async restoreAcceptanceFiles(root: string, state: LoopAcceptanceState): Promise<string[]> {
+    const reverted: string[] = []
+    const seen = new Set<string>()
+    for (const test of state.tests) {
+      if (seen.has(test.file)) continue
+      seen.add(test.file)
+      const snapshot = await this.readContainedOptional(root, this.acceptanceSnapshotRel(test.file))
+      if (!snapshot) continue
+      const current = await this.readContainedOptional(root, test.file)
+      if (current === snapshot) continue
+      if ((await this.writeContainedMarkdown(root, test.file, snapshot)) !== null) reverted.push(test.file)
+    }
+    return reverted
+  }
+
+  /** 受け入れテストを1本ずつ流す（シェルは使わず、ゲートと同じ安全な実行経路） */
+  private async runAcceptanceTests(
+    root: string,
+    tests: readonly LoopAcceptanceTest[],
+    signal: AbortSignal,
+    healthUrl?: string
+  ): Promise<AcceptanceRunResult[]> {
+    const out: AcceptanceRunResult[] = []
+    for (const test of tests) {
+      if (signal.aborted) break
+      const res = await this.executeDeterministicGateOnce(root, test.command, signal, healthUrl)
+      if (signal.aborted) break
+      out.push({ id: test.id, ok: res.ok, ...(res.outputTail ? { outputTail: res.outputTail } : {}) })
+    }
+    return out
   }
 
   private async readKnowledge(root: string): Promise<LoopExplorationKnowledge> {

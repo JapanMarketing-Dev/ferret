@@ -31,6 +31,7 @@ import {
   X,
   XCircle
 } from 'lucide-react'
+import { summarizeAcceptance, type LoopMode } from '@shared/agentLoopAcceptance'
 import {
   AGENT_LOOP_LIMITS,
   DEFAULT_AGENT_LOOP_CONFIG,
@@ -131,6 +132,7 @@ export function AgentLoop({
   const [customModelRoles, setCustomModelRoles] = useState<Partial<Record<LoopRole | 'fallback', boolean>>>({})
   const [refreshingModels, setRefreshingModels] = useState(false)
   const [steerText, setSteerText] = useState('')
+  const [questionNotes, setQuestionNotes] = useState<Record<string, string>>({})
   const [busy, setBusy] = useState(false)
   const [lightbox, setLightbox] = useState<string | null>(null)
   const [logPreview, setLogPreview] = useState<{ title: string; relPath: string; text: string } | null>(null)
@@ -385,6 +387,20 @@ export function AgentLoop({
       await window.ade.invoke('agentLoop:approve', runId, note)
       if (note) setSteerText('')
       toast({ tone: 'success', message: t('agentLoop.toast.approved') })
+    } catch (err) {
+      toast({ tone: 'danger', message: errorMessage(err) })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const answerQuestion = async (questionId: string, answer: string) => {
+    if (!answer.trim()) return
+    setBusy(true)
+    try {
+      await window.ade.invoke('agentLoop:answerQuestion', questionId, answer.trim())
+      setQuestionNotes((prev) => ({ ...prev, [questionId]: '' }))
+      toast({ tone: 'success', message: t('agentLoop.questions.answered') })
     } catch (err) {
       toast({ tone: 'danger', message: errorMessage(err) })
     } finally {
@@ -897,6 +913,18 @@ export function AgentLoop({
                           <option value="parallel">{t('agentLoop.securityMode.parallel')}</option>
                           <option value="off">{t('agentLoop.securityMode.off')}</option>
                           <option value="every-round">{t('agentLoop.securityMode.everyRound')}</option>
+                        </select>
+                      </label>
+                      <label className="aloop__control-group">
+                        <span>{t('agentLoop.loopModeLabel')}</span>
+                        <select
+                          className="aloop__select"
+                          value={draft.loopMode ?? 'acceptance-first'}
+                          onChange={(e) => persistDraft({ ...draft, loopMode: e.target.value as LoopMode })}
+                          data-testid="agent-loop-mode"
+                        >
+                          <option value="acceptance-first">{t('agentLoop.loopMode.acceptanceFirst')}</option>
+                          <option value="review-fix">{t('agentLoop.loopMode.reviewFix')}</option>
                         </select>
                       </label>
                       <label className="aloop__control-group">
@@ -1432,6 +1460,62 @@ export function AgentLoop({
             )
           })()}
         </div>
+
+        {/* ── 受け入れテスト先行: 人間への確認事項（選択肢つき） ── */}
+        {state.acceptance && (state.acceptance.tests.length > 0 || state.acceptance.questions.length > 0) && (() => {
+          const acc = state.acceptance
+          const sum = summarizeAcceptance(acc)
+          const open = acc.questions.filter((q) => !q.answer)
+          return (
+            <div className="aloop__questions" data-testid="agent-loop-questions">
+              <div className="aloop__questions-summary">
+                {t('agentLoop.questions.summary', {
+                  total: sum.total,
+                  passing: sum.passing,
+                  pending: sum.pending,
+                  onHold: sum.onHold,
+                  disputed: sum.disputed
+                })}
+              </div>
+              {open.map((q) => (
+                <div key={q.id} className="aloop__question" data-testid={`agent-loop-question-${q.id}`}>
+                  <div className="aloop__question-text">{q.question}</div>
+                  <div className="aloop__question-options">
+                    {q.options.map((opt, i) => (
+                      <button
+                        key={`${q.id}-${i}`}
+                        type="button"
+                        className={`aloop__pill-btn${i === q.recommended ? ' aloop__pill-btn--recommended' : ''}`}
+                        disabled={busy}
+                        onClick={() => void answerQuestion(q.id, opt)}
+                        data-testid={`agent-loop-question-${q.id}-option-${i}`}
+                      >
+                        {opt}{i === q.recommended ? ` ${t('agentLoop.questions.recommended')}` : ''}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="aloop__question-free">
+                    <input
+                      className="aloop__input"
+                      value={questionNotes[q.id] ?? ''}
+                      onChange={(e) => setQuestionNotes((prev) => ({ ...prev, [q.id]: e.target.value }))}
+                      placeholder={t('agentLoop.questions.freePlaceholder')}
+                      aria-label={t('agentLoop.questions.freePlaceholder')}
+                    />
+                    <Button
+                      variant="ghost"
+                      disabled={busy || !(questionNotes[q.id] ?? '').trim()}
+                      onClick={() => void answerQuestion(q.id, questionNotes[q.id] ?? '')}
+                    >
+                      {t('agentLoop.questions.send')}
+                    </Button>
+                  </div>
+                </div>
+              ))}
+              {open.length > 0 && <div className="aloop__questions-hint">{t('agentLoop.questions.hint')}</div>}
+            </div>
+          )
+        })()}
 
         {/* ── 下部ステアリング / 実行後フィードバック踏襲バー ── */}
         {selectedRun && (() => {

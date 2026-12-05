@@ -161,6 +161,7 @@ export interface IpcRequests {
   'agentLoop:resume': (runId: string, opts?: { extraRounds?: number; note?: string }) => AgentLoopState
   'agentLoop:approve': (runId: string, note?: string) => AgentLoopState
   'agentLoop:steer': (runId: string, text: string) => AgentLoopState
+  'agentLoop:answerQuestion': (questionId: string, answer: string) => AgentLoopState
   'agentLoop:followUp': (previousRunId: string, feedbackText: string) => AgentLoopState
   'agentLoop:deleteRun': (runId: string) => AgentLoopState
   'agentLoop:clearErrors': () => AgentLoopState
@@ -832,7 +833,7 @@ export const IPC_REQUEST_CHANNELS = [
   'app:checkUpdate',
   'app:openUpdate', 'app:openExternal', 'agent:sendText', 'visualReview:list', 'visualReview:image', 'visualReview:respond', 'visualReview:delete', 'visualReview:attachRecording',
   'valueUseCase:list', 'designSystem:status', 'valueUseCase:respond', 'valueUseCase:delete', 'valueUseCase:attachRecording',
-  'agentLoop:state', 'agentLoop:saveConfig', 'agentLoop:start', 'agentLoop:stop', 'agentLoop:continue', 'agentLoop:resume', 'agentLoop:approve', 'agentLoop:steer', 'agentLoop:followUp', 'agentLoop:deleteRun', 'agentLoop:clearErrors', 'agentLoop:captureUrl', 'agentLoop:openInChrome', 'agentLoop:readLog', 'agentLoop:readReport', 'agentLoop:prepareDoc', 'agentLoop:image', 'agentLoop:completeStep', 'agentLoop:resendStepPrompt', 'agentLoop:refreshModels',
+  'agentLoop:state', 'agentLoop:saveConfig', 'agentLoop:start', 'agentLoop:stop', 'agentLoop:continue', 'agentLoop:resume', 'agentLoop:approve', 'agentLoop:steer', 'agentLoop:answerQuestion', 'agentLoop:followUp', 'agentLoop:deleteRun', 'agentLoop:clearErrors', 'agentLoop:captureUrl', 'agentLoop:openInChrome', 'agentLoop:readLog', 'agentLoop:readReport', 'agentLoop:prepareDoc', 'agentLoop:image', 'agentLoop:completeStep', 'agentLoop:resendStepPrompt', 'agentLoop:refreshModels',
   'update:status', 'update:download', 'update:install', 'update:setAutoDownload', 'update:versions', 'update:chooseVersion',
   'resources:snapshot',
   'resources:kill',
