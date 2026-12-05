@@ -18,6 +18,8 @@ import {
   DEFAULT_AGENT_LOOP_PROMPT,
   DEFAULT_DETERMINISTIC_TOOLS,
   applyValueChecks,
+  sanitizeRoleConfig,
+  type LoopRoleConfig,
   benchmarksFromProjectTargets,
   buildImplementerPrompt,
   buildMainTriagePrompt,
@@ -107,6 +109,21 @@ import {
   type LoopScreenInventory,
   type ReportedScreen
 } from '@shared/agentLoopCoverage'
+import {
+  AGENT_LOOP_MANAGER_ITEMS_FILE,
+  MANAGER_FINDING_PREFIX,
+  addManagerItems,
+  applyManagerItemChecks,
+  buildSubagentPrompt,
+  findingsFromManagerItems,
+  formatReviewerManagerBlock,
+  insertAfterFirstLine,
+  markManagerItemsHanded,
+  parseManagerItemChecks,
+  sanitizeManagerItems,
+  type LoopManagerItemsState,
+  type LoopSubagent
+} from '@shared/agentLoopManager'
 import {
   AGENT_LOOP_CONTROL_FILE,
   AGENT_LOOP_CONTROL_MAX_AGE_MS,
@@ -251,6 +268,8 @@ export class AgentLoopService {
   private readonly runner: AgentStepRunner
   /** 実行中に変えられるガードレール。各ステップの依頼文を書く直前とラウンドの頭で config.json から読み直す */
   private guardrails: LoopGuardrails = DEFAULT_LOOP_GUARDRAILS
+  /** レビューの依頼文へ足す段落（統括が足した項目の確認・統括がループの外にいるときの価値要件の判定） */
+  private reviewerManagerBlock = ''
   private readonly now: () => Date
   private readonly fetchModels: (refresh?: boolean) => Promise<Record<string, LoopModelOption[]>>
   private readonly fetchFeedbackOverview: () => Promise<FerretFeedbackOverview>
@@ -268,7 +287,14 @@ export class AgentLoopService {
   constructor(private readonly deps: AgentLoopServiceDeps) {
     const baseRunner = deps.runner ?? runHeadlessAgentStep
     // 依頼文は必ずここを通る: 実行中に変えたガードレール（差し込み・削除・置き換え）を当ててから Agent へ渡す
-    this.runner = (input) => baseRunner({ ...input, prompt: applyPromptGuardrails(input.prompt, input.role as GuardrailRole, this.guardrails) })
+    this.runner = (input) => baseRunner({
+      ...input,
+      prompt: applyPromptGuardrails(
+        input.role === 'reviewer' ? insertAfterFirstLine(input.prompt, this.reviewerManagerBlock) : input.prompt,
+        input.role as GuardrailRole,
+        this.guardrails
+      )
+    })
     this.now = deps.now ?? (() => new Date())
     if (deps.discoverModels) {
       this.fetchModels = deps.discoverModels
@@ -727,6 +753,11 @@ export class AgentLoopService {
         if (!runId || !req.note) { await finish(false, 'steer needs a note and a running loop (or runId).'); return }
         await this.steer(runId, req.note)
         await finish(true, 'Steering note added; agents see it from their next step.', runId)
+      } else if (req.action === 'add-items') {
+        const { state, added } = addManagerItems(await this.readManagerItems(root), req.items ?? [], this.now().toISOString())
+        if (added.length === 0) { await finish(false, 'add-items needs "items": [{ "title": "...", "detail": "...", "acceptanceCriteria": "..." }].'); return }
+        await this.writeManagerItems(root, state)
+        await finish(true, `Added ${added.length} item(s): ${added.map((i) => i.id).join(', ')}. They go to the implementer in the next implementation step and are verified by the next review.`, this.active?.runId)
       } else {
         if (!req.questionId || !req.answer) { await finish(false, 'answer needs questionId and answer.'); return }
         const before = (await this.readAcceptance(root)).questions.find((q) => q.id === req.questionId)
@@ -1031,6 +1062,8 @@ export class AgentLoopService {
       }
 
       let e2eBootstrapFindings: LoopFinding[] = []
+      // 統括が足した項目と、失敗している追加の確認コマンド（どちらも残っている間は承認せず、実装へ渡す）
+      let managerFindings: LoopFinding[] = []
 
       const effectiveReviewDecision = (roundObj: LoopRound): {
         verdict: 'ok' | 'needs_changes'
@@ -1056,14 +1089,15 @@ export class AgentLoopService {
         // 決定論ツール群（gitleaks / osv-scanner / semgrep / trivy / lighthouse / oxlint）および E2E 導入チェックが失敗している間は承認せず必ず修正へ渡す
         const detFindings = [
           ...findingsFromDeterministicChecks(roundObj.context.deterministicChecks ?? []),
-          ...e2eBootstrapFindings
+          ...e2eBootstrapFindings,
+          ...managerFindings
         ]
         if (detFindings.length > 0) {
           verdict = 'needs_changes'
           const existingIds = new Set(findings.map((f) => f.id))
           const missing = detFindings.filter((f) => !existingIds.has(f.id))
           findings = [...missing, ...findings]
-          const detNote = `Deterministic checks flagged ${detFindings.length} item(s): ${detFindings.map((f) => f.id).join(', ')}.`
+          const detNote = `Deterministic checks and manager items flagged ${detFindings.length} item(s): ${detFindings.map((f) => f.id).join(', ')}.`
           summary = summary ? `${summary} / ${detNote}` : detNote
         }
         return { verdict, findings, summary }
@@ -1289,6 +1323,29 @@ export class AgentLoopService {
             : ''
           const gateCmd = run.verifyCommand?.trim() || autoDetectedCmd
 
+          // 1.35 統括が足した項目と追加の確認コマンド（設定は毎ラウンド読み直すので、実行中に足せる）
+          managerFindings = findingsFromManagerItems(await this.readManagerItems(root))
+          const liveChecks = ((await this.readConfig(root).catch(() => null))?.customChecks ?? []).filter((c) => c.enabled)
+          if (liveChecks.length > 0) {
+            const checkResults: NonNullable<LoopRound['customChecks']> = []
+            for (const check of liveChecks) {
+              const res = await this.executeDeterministicGate(root, check.command, signal)
+              if (signal.aborted) return
+              checkResults.push({ id: check.id, name: check.name, command: check.command, ok: res.ok, ...(res.outputTail ? { outputTail: res.outputTail.slice(-1500) } : {}) })
+              if (!res.ok) {
+                managerFindings.push({
+                  id: `CHK-${check.id.toUpperCase()}`,
+                  severity: 'high',
+                  category: 'bug',
+                  title: `Check "${check.name}" fails`,
+                  detail: `The manager added this check; it must pass before the loop can be approved.${res.outputTail ? `\n\`\`\`\n${res.outputTail.slice(-1400)}\n\`\`\`` : ''}`,
+                  acceptanceCriteria: `Running \`${check.command}\` exits 0.`
+                })
+              }
+            }
+            roundObj.customChecks = checkResults
+          }
+
           // 1.4 受け入れテスト先行: まだ通っていない受け入れテストがある間は、レビューも精査も呼ばずに実装だけを回す。
           // 全部通ったら（または残りが保留・要見直しだけになったら）通常の流れに戻り、レビュー Agent が Chrome で見て次のテストを書く。
           if (run.loopMode === 'acceptance-first' && run.executionMode !== 'supervised') {
@@ -1308,7 +1365,7 @@ export class AgentLoopService {
               const redoGate = this.guardrails.redoAfterRollback && prevForRedo?.qualityGate?.rolledBack === true && prevForRedo.redoOfRound === undefined
                 ? prevForRedo.qualityGate
                 : undefined
-              const carried = redoGate && prevForRedo ? combineRoundIssues(prevForRedo).findings : []
+              const carried = [...(redoGate && prevForRedo ? combineRoundIssues(prevForRedo).findings : []), ...managerFindings]
               if (redoGate && prevForRedo) roundObj.redoOfRound = prevForRedo.round
               const sum = summarizeAcceptance(accNow)
               await this.runImplementStep(
@@ -1860,6 +1917,12 @@ export class AgentLoopService {
   ): Promise<LoopStepResult> {
     await this.syncSteeringFromDisk(root, run)
     const roleCfg = run.roles.reviewer
+    // 統括がループの外にいるときは、価値要件の達成の判定もレビューが行う。統括が足した項目もここで確かめさせる
+    const reviewerJudgesValues = !(run.useMainAgentTriage ?? false)
+    this.reviewerManagerBlock = formatReviewerManagerBlock({
+      items: await this.readManagerItems(root),
+      ...(reviewerJudgesValues && run.valueRequirements?.length ? { valueRequirements: run.valueRequirements } : {})
+    })
     if (opts?.manageStatus !== false) {
       run.status = 'reviewing'
       run.updatedAt = this.now().toISOString()
@@ -1967,6 +2030,16 @@ export class AgentLoopService {
       const netErr = execRes.networkError || detectNetworkError(execRes.stderr) || detectNetworkError(effectiveOutput)
       if (netErr) {
         throw new NetworkInterruptedError('reviewer', roleCfg.agent, roleCfg.model, netErr)
+      }
+    }
+
+    if (!parsed.parseFallback) {
+      if (reviewerJudgesValues && run.valueRequirements?.length && parsed.valueChecks?.length) {
+        run.valueRequirements = applyValueChecks(run.valueRequirements, parsed.valueChecks, roundObj.round)
+      }
+      const itemChecks = parseManagerItemChecks(effectiveOutput)
+      if (itemChecks.length > 0) {
+        await this.writeManagerItems(root, applyManagerItemChecks(await this.readManagerItems(root), itemChecks))
       }
     }
 
@@ -2687,6 +2760,12 @@ export class AgentLoopService {
       throw new NetworkInterruptedError('implementer', roleCfg.agent, roleCfg.model, networkMessage!)
     }
     roundObj.implement = impl
+    if (roundObj.qualityGate?.rolledBack !== true) {
+      const handedIds = batch.selected.map((f) => f.id).filter((id) => id.startsWith(MANAGER_FINDING_PREFIX))
+      if (handedIds.length > 0) {
+        await this.writeManagerItems(root, markManagerItemsHanded(await this.readManagerItems(root), handedIds, roundObj.round))
+      }
+    }
     run.updatedAt = impl.finishedAt
     await this.persistRoundKnowledge(root, run, roundObj, batch.deferred)
     await this.persistRoundReadme(root, run, roundObj)
@@ -2709,7 +2788,6 @@ export class AgentLoopService {
     signal: AbortSignal,
     opts?: { useGoalCommand?: boolean; executionEngine?: LoopExecutionEngine; manageStatus?: boolean }
   ): Promise<LoopStepResult> {
-    const roleCfg = run.roles.security
     if (opts?.manageStatus !== false) {
       run.status = 'security'
       run.updatedAt = this.now().toISOString()
@@ -2717,12 +2795,74 @@ export class AgentLoopService {
       await this.publish()
     }
 
+    // セキュリティ監査に続けて、統括が足した監査 subagent を同じ枠で順に動かす（設定は毎回読み直すので、実行中に足せる）
+    const liveSubagents = ((await this.readConfig(root).catch(() => null))?.subagents ?? []).filter((sa) => sa.enabled)
+    const results: Array<{ result: LoopStepResult; blocking: boolean; label: string }> = []
+    results.push({ result: await this.runOneAudit(root, run, roundObj, extraEnv, signal, opts), blocking: true, label: 'Security' })
+    for (const sa of liveSubagents) {
+      if (signal.aborted) throw new Error('Aborted')
+      const roleCfg = sanitizeRoleConfig({ agent: sa.agent, model: sa.model }, run.roles.security)
+      results.push({
+        result: await this.runOneAudit(root, run, roundObj, extraEnv, signal, opts, { subagent: sa, roleCfg }),
+        blocking: sa.blocking,
+        label: sa.name
+      })
+    }
+    const first = results[0]!.result
+    let sec: LoopStepResult = first
+    if (results.length > 1) {
+      roundObj.audits = results.map((r) => r.result)
+      const blockingBad = results.filter((r) => r.blocking && r.result.verdict === 'needs_changes')
+      sec = {
+        ...first,
+        verdict: blockingBad.length > 0 ? 'needs_changes' : 'ok',
+        summary: results.map((r) => `[${r.label}] ${r.result.summary}`).join(' / ').slice(0, 1500),
+        findings: blockingBad.flatMap((r) => r.result.auditId
+          ? r.result.findings.map((f) => ({ ...f, id: `${r.result.auditId!.toUpperCase()}-${f.id}` }))
+          : r.result.findings),
+        lessons: results.flatMap((r) => r.result.lessons).slice(0, 10),
+        finishedAt: results[results.length - 1]!.result.finishedAt,
+        durationMs: results.reduce((sum, r) => sum + (r.result.durationMs ?? 0), 0)
+      }
+    }
+    roundObj.security = sec
+    run.updatedAt = sec.finishedAt
+    await this.persistRoundReadme(root, run, roundObj)
+    await this.writeRun(root, run)
+    await this.publish()
+    return sec
+  }
+
+  /** 監査を1つ実行する（subagent を渡さなければ組み込みのセキュリティ監査） */
+  private async runOneAudit(
+    root: string,
+    run: LoopRun,
+    roundObj: LoopRound,
+    extraEnv: Record<string, string>,
+    signal: AbortSignal,
+    opts?: { useGoalCommand?: boolean; executionEngine?: LoopExecutionEngine; manageStatus?: boolean },
+    custom?: { subagent: LoopSubagent; roleCfg: LoopRoleConfig }
+  ): Promise<LoopStepResult> {
+    const subagent = custom?.subagent
+    const roleCfg = custom?.roleCfg ?? run.roles.security
     const roundRel = `${AGENT_LOOP_DIR}/${run.id}/round-${roundObj.round}`
-    const promptFile = `${roundRel}/security-prompt.md`
-    const resultFile = `${roundRel}/security-result.json`
+    const filePrefix = subagent ? `security-${subagent.id}` : 'security'
+    const promptFile = `${roundRel}/${filePrefix}-prompt.md`
+    const resultFile = `${roundRel}/${filePrefix}-result.json`
 
     const git = await readGitSnapshot(root)
-    const prompt = buildSecurityPrompt({
+    const prompt = subagent
+      ? buildSubagentPrompt({
+          subagent,
+          projectName: run.projectName,
+          goal: run.goal,
+          round: roundObj.round,
+          maxRounds: run.maxRounds,
+          gitDiffStat: git.diffStat,
+          gitDiffSnippet: git.diffSnippet,
+          resultFile
+        })
+      : buildSecurityPrompt({
       projectName: run.projectName,
       goal: run.goal,
       round: roundObj.round,
@@ -2764,7 +2904,7 @@ export class AgentLoopService {
 
     if (execRes.aborted) throw new Error('Aborted')
 
-    const logFile = await this.writeStepLog(root, run.id, roundObj.round, 'security', execRes.output, execRes.stderr)
+    const logFile = await this.writeStepLog(root, run.id, roundObj.round, filePrefix as LoopRole, execRes.output, execRes.stderr)
     const quotaHit = execRes.quotaExhausted
       ? (execRes.quotaMessage || detectQuotaExhausted(execRes.output) || detectQuotaExhausted(execRes.stderr) || 'Quota limit reached')
       : null
@@ -2787,6 +2927,7 @@ export class AgentLoopService {
     }
     const sec: LoopStepResult = {
       role: 'security',
+      ...(subagent ? { auditId: subagent.id, auditName: subagent.name } : {}),
       agent: roleCfg.agent,
       model: roleCfg.model,
       verdict: parsed.verdict,
@@ -2806,11 +2947,6 @@ export class AgentLoopService {
       ...(execRes.timedOut ? { timedOut: true } : {}),
       ...(parsed.parseFallback ? { parseFallback: true } : {})
     }
-    roundObj.security = sec
-    run.updatedAt = sec.finishedAt
-    await this.persistRoundReadme(root, run, roundObj)
-    await this.writeRun(root, run)
-    await this.publish()
     return sec
   }
 
@@ -3603,6 +3739,19 @@ export class AgentLoopService {
     }
   }
 
+  private async readManagerItems(root: string): Promise<LoopManagerItemsState> {
+    try {
+      const raw = await this.readContainedOptional(root, AGENT_LOOP_MANAGER_ITEMS_FILE)
+      return raw.trim() ? sanitizeManagerItems(JSON.parse(raw)) : { items: [] }
+    } catch {
+      return { items: [] }
+    }
+  }
+
+  private async writeManagerItems(root: string, state: LoopManagerItemsState): Promise<void> {
+    await this.writeContainedMarkdown(root, AGENT_LOOP_MANAGER_ITEMS_FILE, `${JSON.stringify(state, null, 2)}\n`)
+  }
+
   private async readAcceptance(root: string): Promise<LoopAcceptanceState> {
     return this.withIoLock(root, async () => {
       const file = join(root, ...AGENT_LOOP_ACCEPTANCE_FILE.split('/'))
@@ -3776,7 +3925,8 @@ export class AgentLoopService {
         : fileName.startsWith('implementer') ? 'implementer'
           : fileName.startsWith('security') ? 'security'
             : null
-    const prompt = role ? applyPromptGuardrails(rawPrompt, role, this.guardrails) : rawPrompt
+    const withManager = role === 'reviewer' ? insertAfterFirstLine(rawPrompt, this.reviewerManagerBlock) : rawPrompt
+    const prompt = role ? applyPromptGuardrails(withManager, role, this.guardrails) : rawPrompt
     try {
       const full = join(root, ...relPath.split('/'))
       const dir = join(root, ...relPath.split('/').slice(0, -1))

@@ -24,6 +24,14 @@ import {
   type ReportedScreen
 } from './agentLoopCoverage'
 import { DEFAULT_LOOP_GUARDRAILS, sanitizeLoopGuardrails, type LoopGuardrails } from './agentLoopGuardrails'
+import {
+  sanitizeCustomChecks,
+  sanitizeManagerMode,
+  sanitizeSubagents,
+  type LoopCustomCheck,
+  type LoopManagerMode,
+  type LoopSubagent
+} from './agentLoopManager'
 
 /**
  * 自律マルチエージェント・ループ（メイン Agent 統括 × サブエージェントによる Chrome レビュー → 精査 → 実装 → 再レビュー）。
@@ -200,8 +208,14 @@ export interface AgentLoopConfig {
   valueRequirements: LoopValueRequirement[]
   /** 人間が求める価値がすべて達成されるまでループを継続する（既定 true） */
   continueUntilAllValuesMet: boolean
-  /** メイン Agent がレビュー指摘を精査し、微妙な指摘の確認・調整・却下と価値達成判定を行う（既定 true） */
+  /** manager が 'in-loop' のときだけ true（メイン Agent が毎ラウンド精査する以前の形）。設定ファイルの値ではなく manager から決まる */
   useMainAgentTriage: boolean
+  /** 統括の置き場所。terminal（既定）: Ferret のターミナルの Agent が統括し、ループの中はレビューと実装が中心 / in-loop: メイン Agent をループに入れる */
+  manager: LoopManagerMode
+  /** セキュリティ監査と同じ枠で動かす、追加の監査 subagent */
+  subagents: LoopSubagent[]
+  /** 毎ラウンド実行する追加の確認コマンド。失敗している間は承認せず、実装へ渡す */
+  customChecks: LoopCustomCheck[]
   /** terminal: 実ターミナル（PTY + xterm.js）でリアルタイム可視化＆介入可 / headless: 非対話ストリーム実行 */
   executionEngine: LoopExecutionEngine
   /** 最大ループ回数（1〜100。既定 30） */
@@ -327,6 +341,9 @@ export interface LoopDelegatedItem {
 
 export interface LoopStepResult {
   role: 'reviewer' | 'security'
+  /** 追加の監査 subagent の結果のとき、その id と名前 */
+  auditId?: string
+  auditName?: string
   agent: TuiAgent
   model: string
   verdict: LoopVerdict
@@ -577,6 +594,10 @@ export interface LoopRound {
   triage?: LoopTriageResult
   implement?: LoopImplementResult
   security?: LoopStepResult
+  /** 監査 subagent ごとの結果（セキュリティ監査を含む。security にはこれらをまとめた結果が入る） */
+  audits?: LoopStepResult[]
+  /** 追加の確認コマンドの結果 */
+  customChecks?: Array<{ id: string; name: string; command: string; ok: boolean; outputTail?: string }>
   /** このラウンドの客観的品質合格ゲート結果（退行検出・自動ロールバック・KPI集計用） */
   qualityGate?: LoopRoundQualityGate
   /** このラウンドで回復不能なエラーが発生した場合のメモ（連続失敗上限までは次ラウンドへ継続） */
@@ -831,7 +852,10 @@ export const DEFAULT_AGENT_LOOP_CONFIG: AgentLoopConfig = {
   systemValueStatement: '',
   valueRequirements: [],
   continueUntilAllValuesMet: true,
-  useMainAgentTriage: true,
+  useMainAgentTriage: false,
+  manager: 'terminal',
+  subagents: [],
+  customChecks: [],
   executionEngine: 'terminal',
   maxRounds: 30,
   maxDurationHours: 0,
@@ -1174,9 +1198,9 @@ export function sanitizeAgentLoopConfig(raw: unknown): AgentLoopConfig {
   const continueUntilAllValuesMet = typeof r.continueUntilAllValuesMet === 'boolean'
     ? r.continueUntilAllValuesMet
     : DEFAULT_AGENT_LOOP_CONFIG.continueUntilAllValuesMet
-  const useMainAgentTriage = typeof r.useMainAgentTriage === 'boolean'
-    ? r.useMainAgentTriage
-    : DEFAULT_AGENT_LOOP_CONFIG.useMainAgentTriage
+  // 統括は既定でループの外（ターミナルの Agent）。以前の設定に残っている useMainAgentTriage: true は使わない
+  const manager = sanitizeManagerMode(r.manager)
+  const useMainAgentTriage = manager === 'in-loop'
   const executionEngine: LoopExecutionEngine = r.executionEngine === 'headless' ? 'headless' : 'terminal'
   const rawRounds = typeof r.maxRounds === 'number' && Number.isFinite(r.maxRounds) ? Math.round(r.maxRounds) : DEFAULT_AGENT_LOOP_CONFIG.maxRounds
   const maxRounds = Math.max(AGENT_LOOP_LIMITS.minRounds, Math.min(AGENT_LOOP_LIMITS.maxRounds, rawRounds))
@@ -1248,6 +1272,9 @@ export function sanitizeAgentLoopConfig(raw: unknown): AgentLoopConfig {
     valueRequirements,
     continueUntilAllValuesMet,
     useMainAgentTriage,
+    manager,
+    subagents: sanitizeSubagents(r.subagents),
+    customChecks: sanitizeCustomChecks(r.customChecks),
     executionEngine,
     maxRounds,
     maxDurationHours,
@@ -1667,6 +1694,8 @@ export interface ParsedVerdict {
   acceptance: AuthoredAcceptance
   /** 全画面の一覧と、今回見た画面（スクショつき） */
   screens: ReportedScreen[]
+  /** 統括がループの外にいるとき、レビューが行う価値要件の判定 */
+  valueChecks?: LoopValueCheck[]
   parseFallback: boolean
 }
 
@@ -1850,7 +1879,18 @@ export function parseStepVerdict(output: string, role: 'reviewer' | 'security'):
     const understandings = parseStringList(obj.understandings ?? obj.keyFindings, 20, 320)
     const acceptance = parseAuthoredAcceptance(obj)
     const screens = parseReportedScreens(obj)
-    return { screens, verdict, ...(valueProofScore !== undefined ? { valueProofScore } : {}), summary, findings, lessons, checkedItems, uncheckedItems, understandings, acceptance, parseFallback: false }
+    const reviewerValueChecks: LoopValueCheck[] = []
+    if (Array.isArray(obj.valueChecks)) {
+      for (const item of obj.valueChecks) {
+        if (!item || typeof item !== 'object') continue
+        const vc = item as Record<string, unknown>
+        const id = typeof vc.id === 'string' ? vc.id.trim().slice(0, 40) : ''
+        if (!id) continue
+        const status: ValueRequirementStatus = vc.status === 'verified' || vc.status === 'failed' ? vc.status : 'pending'
+        reviewerValueChecks.push({ id, status, note: typeof vc.note === 'string' ? vc.note.trim().slice(0, 400) : '' })
+      }
+    }
+    return { ...(reviewerValueChecks.length > 0 ? { valueChecks: reviewerValueChecks } : {}), screens, verdict, ...(valueProofScore !== undefined ? { valueProofScore } : {}), summary, findings, lessons, checkedItems, uncheckedItems, understandings, acceptance, parseFallback: false }
   }
 
   // JSON が得られなかった場合：安全側（needs_changes）として1件の指摘に包む

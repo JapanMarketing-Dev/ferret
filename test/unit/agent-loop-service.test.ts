@@ -541,7 +541,7 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
     })
 
     // goal を空のまま開始 → 設定の固定プロンプトが自動で呼ばれる
-    await service.start({
+    await service.start({ manager: 'in-loop',
       goal: '',
       securityMode: 'off',
       systemValueStatement: 'すべての設定が保存でき、エラーが一切出ないこと',
@@ -1479,7 +1479,7 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
       requireFindingScreenshots: true,
       efficiencyStrategy: 'ビルドと実機反映を最優先で通すこと',
       securityMode: 'off',
-      useMainAgentTriage: true,
+      manager: 'in-loop', useMainAgentTriage: true,
       gitCheckpointMode: 'off'
     })
 
@@ -1590,7 +1590,7 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
     await service.start({
       goal: 'Deterministic pre-gate test',
       securityMode: 'off',
-      useMainAgentTriage: true,
+      manager: 'in-loop', useMainAgentTriage: true,
       gitCheckpointMode: 'off'
     })
 
@@ -1647,7 +1647,7 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
       }
     })
 
-    await service1.start({ goal: 'Crash resume test', securityMode: 'off', useMainAgentTriage: true, gitCheckpointMode: 'off' })
+    await service1.start({ goal: 'Crash resume test', securityMode: 'off', manager: 'in-loop', useMainAgentTriage: true, gitCheckpointMode: 'off' })
     await triageStartedPromise
 
     // 1. Ferret 終了（shutdown）で同期的に stopped 保存されること
@@ -1782,7 +1782,7 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
       }
     })
 
-    await service.start({ goal: 'Network drop resume test', securityMode: 'off', useMainAgentTriage: true, gitCheckpointMode: 'off' })
+    await service.start({ goal: 'Network drop resume test', securityMode: 'off', manager: 'in-loop', useMainAgentTriage: true, gitCheckpointMode: 'off' })
     const paused = await waitForStatus(service, (s) => s.runs[0]?.status === 'stopped')
     const run = paused.runs[0]!
     expect(run.rounds).toHaveLength(1) // オフライン中に Round 2 へ空回ししていない
@@ -1955,7 +1955,7 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
     const initialState = await service.getState()
     expect(initialState.availableDeterministicTools?.gitleaks).toBe(true)
 
-    await service.start({ goal: 'Deterministic tool suite test', securityMode: 'off', useMainAgentTriage: true, gitCheckpointMode: 'off' })
+    await service.start({ goal: 'Deterministic tool suite test', securityMode: 'off', manager: 'in-loop', useMainAgentTriage: true, gitCheckpointMode: 'off' })
     const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
     const run = done.runs[0]!
     expect(run.rounds).toHaveLength(3)
@@ -2049,7 +2049,7 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
       }
     })
 
-    await service.start({ goal: 'Mid-run E2E bootstrap test', securityMode: 'off', useMainAgentTriage: true, gitCheckpointMode: 'off' })
+    await service.start({ goal: 'Mid-run E2E bootstrap test', securityMode: 'off', manager: 'in-loop', useMainAgentTriage: true, gitCheckpointMode: 'off' })
     const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
     expect(done.runs[0]!.deadlineAt).toBeUndefined()
     expect(done.runs[0]!.rounds).toHaveLength(2)
@@ -2109,7 +2109,7 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
       chromeReviewCadence: 'final-only',
       loopMode: 'review-fix',
       securityMode: 'off',
-      useMainAgentTriage: true,
+      manager: 'in-loop', useMainAgentTriage: true,
       gitCheckpointMode: 'off'
     })
     const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
@@ -2843,4 +2843,136 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
     await waitForStatus(service, (s) => s.activeRunId === null && s.runs[0]?.status === 'stopped', 10_000)
     releaseReview()
   }, 30_000)
+
+  it('統括はループの外: メイン Agent を呼ばず、レビューが価値要件を判定し、統括が足した項目・追加の確認コマンド・監査 subagent が効く', async () => {
+    const { root, project } = await makeWorkspace()
+    const ok = (output: string) => ({ output, stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false })
+    const dir = join(root, '.ferret', 'agent-loop')
+    await mkdir(dir, { recursive: true })
+    const sequence: string[] = []
+    const reviewPrompts: string[] = []
+    const implPrompts: string[] = []
+    const auditPrompts: string[] = []
+    let implemented = false
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      isLoopControlToken: (token) => token === 'secret-token',
+      emitState: () => {},
+      emitLog: () => {},
+      discoverModels: async () => ({}),
+      runDeterministicTools: async () => [],
+      runDeterministicGate: async (_root, command) => ({ command, ok: command !== 'lint-cmd' || implemented, exitCode: command !== 'lint-cmd' || implemented ? 0 : 1, durationMs: 5, outputTail: 'lint: 2 problems' }),
+      runner: async (opts) => {
+        sequence.push(opts.role)
+        if (opts.role === 'reviewer') {
+          reviewPrompts.push(opts.prompt)
+          const verified = implemented ? '\n[MANAGER-ITEM M1] done: the export button downloads a CSV' : ''
+          return ok(`<ferret_verdict>{"verdict":"ok","valueProofScore":95,"summary":"looks fine","findings":[],"valueChecks":[{"id":"V1","status":"verified","note":"saw the dashboard"}]}</ferret_verdict>${verified}`)
+        }
+        if (opts.role === 'implementer') {
+          implPrompts.push(opts.prompt)
+          implemented = true
+          return ok('<ferret_report>{"summary":"done","filesChanged":[],"completedItems":["MGR-M1","CHK-LINT"],"remainingItems":[]}</ferret_report>')
+        }
+        if (opts.role === 'security') {
+          auditPrompts.push(opts.prompt)
+          return ok('<ferret_verdict>{"verdict":"ok","summary":"clean","findings":[]}</ferret_verdict>')
+        }
+        return ok('<ferret_triage>{"verdict":"ok","allHumanValuesSatisfied":true,"summary":"ok","acceptedFindings":[],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>')
+      }
+    })
+    // 統括（ターミナル）が項目を足す
+    await writeFile(join(dir, 'control.json'), JSON.stringify({ id: 'a1', token: 'secret-token', at: new Date().toISOString(), action: 'add-items', items: [{ title: 'Add a CSV export button', detail: 'On the report screen', acceptanceCriteria: 'Clicking it downloads a CSV' }] }))
+    await service.handleControlFile()
+    expect(JSON.parse(await readFile(join(dir, 'control-result.json'), 'utf8'))).toMatchObject({ id: 'a1', ok: true })
+
+    await service.start({
+      goal: 'Terminal manager flow',
+      loopMode: 'review-fix',
+      maxRounds: 4,
+      securityMode: 'on-approve',
+      gitCheckpointMode: 'off',
+      enforceDeterministicGate: false,
+      valueRequirements: [{ id: 'V1', text: 'The dashboard shows revenue', status: 'pending' }],
+      subagents: [{ id: 'a11y', name: 'Accessibility Auditor', instructions: 'Check keyboard access and contrast.', enabled: true, blocking: true }],
+      customChecks: [{ id: 'lint', name: 'Lint', command: 'lint-cmd', enabled: true }]
+    })
+    const state = await waitForStatus(service, (s) => s.activeRunId === null && s.runs[0]?.status === 'approved', 20_000)
+    const run = state.runs[0]!
+
+    // 統括（メイン Agent）は一度も呼ばれない
+    expect(sequence).not.toContain('main')
+    expect(run.useMainAgentTriage).toBe(false)
+    // レビューが価値要件を判定する
+    expect(reviewPrompts[0]).toContain('Value requirements (you judge them in this loop)')
+    expect(run.valueRequirements?.[0]?.status).toBe('verified')
+    // レビューは OK でも、統括が足した項目と失敗している確認コマンドが実装へ渡る
+    expect(implPrompts).toHaveLength(1)
+    expect(implPrompts[0]).toContain('Add a CSV export button')
+    expect(implPrompts[0]).toContain('Check "Lint" fails')
+    expect(run.rounds[0]!.customChecks).toEqual([expect.objectContaining({ id: 'lint', ok: false })])
+    // 次のレビューで確かめさせ、できていれば done になる
+    expect(reviewPrompts[1]).toContain('Items added by the manager')
+    expect(reviewPrompts[1]).toContain('M1 [handed] Add a CSV export button')
+    const items = JSON.parse(await readFile(join(dir, 'manager-items.json'), 'utf8')) as { items: Array<{ id: string; status: string }> }
+    expect(items.items).toEqual([expect.objectContaining({ id: 'M1', status: 'done' })])
+    // セキュリティ監査に続けて、足した監査 subagent が動く
+    expect(auditPrompts).toHaveLength(2)
+    expect(auditPrompts[1]).toContain('Accessibility Auditor')
+    expect(auditPrompts[1]).toContain('Check keyboard access and contrast.')
+    const last = run.rounds[run.rounds.length - 1]!
+    expect(last.audits?.map((a) => a.auditId ?? 'security')).toEqual(['security', 'a11y'])
+  }, 40_000)
+
+  it('監査 subagent の指摘は実装へ渡り、blocking でない subagent の指摘では止めない', async () => {
+    const { root, project } = await makeWorkspace()
+    const ok = (output: string) => ({ output, stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false })
+    const implPrompts: string[] = []
+    let perfCalls = 0
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => {},
+      emitLog: () => {},
+      discoverModels: async () => ({}),
+      runDeterministicTools: async () => [],
+      runner: async (opts) => {
+        if (opts.role === 'reviewer') return ok('<ferret_verdict>{"verdict":"ok","valueProofScore":95,"summary":"fine","findings":[]}</ferret_verdict>')
+        if (opts.role === 'implementer') {
+          implPrompts.push(opts.prompt)
+          return ok('<ferret_report>{"summary":"done","filesChanged":[],"completedItems":[],"remainingItems":[]}</ferret_report>')
+        }
+        if (opts.prompt.includes('**Performance Auditor**')) {
+          perfCalls += 1
+          return ok(perfCalls === 1
+            ? '<ferret_verdict>{"verdict":"needs_changes","summary":"slow list","findings":[{"id":"P1","severity":"high","category":"bug","title":"List renders 5000 rows at once","detail":"Virtualize it"}]}</ferret_verdict>'
+            : '<ferret_verdict>{"verdict":"ok","summary":"fast","findings":[]}</ferret_verdict>')
+        }
+        if (opts.prompt.includes('**Copy Auditor**')) {
+          return ok('<ferret_verdict>{"verdict":"needs_changes","summary":"typo","findings":[{"id":"C1","severity":"low","category":"ui","title":"Typo in footer","detail":"fix"}]}</ferret_verdict>')
+        }
+        return ok('<ferret_verdict>{"verdict":"ok","summary":"clean","findings":[]}</ferret_verdict>')
+      }
+    })
+    await service.start({
+      goal: 'Subagents',
+      loopMode: 'review-fix',
+      maxRounds: 4,
+      securityMode: 'on-approve',
+      gitCheckpointMode: 'off',
+      enforceDeterministicGate: false,
+      subagents: [
+        { id: 'perf', name: 'Performance Auditor', instructions: 'Find slow screens.', enabled: true, blocking: true },
+        { id: 'copy', name: 'Copy Auditor', instructions: 'Find typos.', enabled: true, blocking: false }
+      ]
+    })
+    const state = await waitForStatus(service, (s) => s.activeRunId === null && s.runs[0]?.status === 'approved', 20_000)
+    expect(implPrompts).toHaveLength(1)
+    expect(implPrompts[0]).toContain('List renders 5000 rows at once')
+    expect(implPrompts[0]).not.toContain('Typo in footer')
+    const last = state.runs[0]!.rounds[state.runs[0]!.rounds.length - 1]!
+    expect(last.audits?.find((a) => a.auditId === 'copy')?.verdict).toBe('needs_changes')
+    expect(last.security?.verdict).toBe('ok')
+  }, 40_000)
 })

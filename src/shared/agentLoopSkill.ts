@@ -30,7 +30,7 @@ export function isAgentLoopSkill(text: string): boolean {
 export function renderAgentLoopSkill(version: string): string {
   return `---
 name: ${AGENT_LOOP_SKILL_NAME}
-description: Configure, brainstorm, and drive Ferret's Agent Loop (the 3-agent autonomous value-improvement loop: Main Manager Agent + Chrome Review Subagent + Implementation Subagent) directly from the terminal. Use when the human wants to brainstorm and define what value this system must deliver ("このシステムの価値を定義したい", "価値要件をセットして", "エージェントループに設定して"), add/update benchmark sites (including logged-in Chrome exploration notes), choose Main / Review / Implement agents & models, edit the recurring loop prompt, inspect past run reports/findings, carry human feedback forward after a long autonomous run ("このフィードバックを踏襲して次のループを回したい"), or watch a running loop and change how it behaves live through its guardrails without updating Ferret ("ループの動きを変えて", "ガードレールを変えて", "全画面を見るようにして", "なぜこうなったか調べて直して"). Ferret reloads changes to ${AGENT_LOOP_CONFIG_FILE} and ${AGENT_LOOP_LESSONS_FILE} live in the Agent Loop tab.
+description: Configure, brainstorm, and drive Ferret's Agent Loop (the autonomous value-improvement loop: a Chrome Review subagent + an Implementation subagent + auditing subagents, managed by YOU, the agent in the Ferret terminal) directly from the terminal. You are the manager: you talk with the human, turn their goal into a loop run ("/goal ...", "ループを回して", "この目的で回して"), add items, checks and auditing subagents, and steer the run. Use when the human wants to brainstorm and define what value this system must deliver ("このシステムの価値を定義したい", "価値要件をセットして", "エージェントループに設定して"), add/update benchmark sites (including logged-in Chrome exploration notes), choose Main / Review / Implement agents & models, edit the recurring loop prompt, inspect past run reports/findings, carry human feedback forward after a long autonomous run ("このフィードバックを踏襲して次のループを回したい"), or watch a running loop and change how it behaves live through its guardrails without updating Ferret ("ループの動きを変えて", "ガードレールを変えて", "全画面を見るようにして", "なぜこうなったか調べて直して"). Ferret reloads changes to ${AGENT_LOOP_CONFIG_FILE} and ${AGENT_LOOP_LESSONS_FILE} live in the Agent Loop tab.
 ---
 
 ${AGENT_LOOP_SKILL_MARKER}
@@ -38,11 +38,19 @@ ${AGENT_LOOP_SKILL_MARKER}
 
 # Ferret Agent Loop Skill
 
-Ferret's core workflow is an autonomous **3-Agent Loop** running strictly inside subscribed local CLIs (never using pay-per-token API keys):
+Ferret's Agent Loop runs strictly inside subscribed local CLIs (never pay-per-token API keys). **You — the agent in this Ferret terminal — are its manager.** There is no manager agent inside the loop: the loop is the subagents you call, and you are the one who talks with the human.
 
-1. **Check / Review Subagent** (default: \`${DEFAULT_LOOP_ROLES.reviewer.agent}\` / \`${DEFAULT_LOOP_ROLES.reviewer.model}\` with \`--chrome\`) — operates EVERY screen & feature of \`localhost\` and all benchmark sites (including logged-in screens, not just the top page) in Chrome and writes a Markdown report (\`review-report.md\`).
-2. **Main Manager Agent** (default: \`${DEFAULT_LOOP_ROLES.main.agent}\` / \`${DEFAULT_LOOP_ROLES.main.model}\`) — triages the review report, verifies or dismisses subtle/questionable findings, and checks whether every human value requirement is genuinely achieved.
-3. **Fix / Implementation Subagent** (default: \`${DEFAULT_LOOP_ROLES.implementer.agent}\` / \`${DEFAULT_LOOP_ROLES.implementer.model}\`) — fixes every accepted finding and unfulfilled human value requirement at root cause and verifies with tests/builds.
+1. **Review (feedback) subagent** (default: \`${DEFAULT_LOOP_ROLES.reviewer.agent}\` / \`${DEFAULT_LOOP_ROLES.reviewer.model}\` with \`--chrome\`) — opens EVERY screen of \`localhost\` and the benchmark sites in Chrome, writes the findings and the acceptance tests, and judges whether each human value requirement is achieved.
+2. **Implementation subagent** (default: \`${DEFAULT_LOOP_ROLES.implementer.agent}\` / \`${DEFAULT_LOOP_ROLES.implementer.model}\`) — fixes every finding, pending acceptance test, manager item and failing check at root cause.
+3. **Auditing subagents** — the built-in **Security Auditor**, plus any number of auditors you define in \`subagents\` (accessibility, performance, copy, data integrity, ...). They run in the security slot and their blocking findings go to the implementer.
+
+## 0. Your Job as the Manager (read this first)
+
+- **Human says a goal** (for example \`/goal <text>\`, "この目的でループを回して") → write it into the run and start the loop yourself with \`control.json\` (\`"action": "start", "config": { "goal": "<text>" }\`, section 5). Do not ask the human to click Start.
+- **While it runs** → watch the files in section 5, report progress to the human in plain words, and correct the loop: guardrails for behaviour, \`steer\` for a one-off instruction, \`add-items\` for work that must be done, \`customChecks\` for a new tool that must pass, \`subagents\` for a new auditor.
+- **Questions from the loop** (\`questions.md\`) → answer them yourself from the human's concept when you can (\`"action": "answer"\`); take only real product decisions to the human.
+- **You may edit everything under \`${AGENT_LOOP_DIR}/\`** that configures the loop: \`config.json\` (all keys), \`lessons.md\`, \`acceptance.json\` (add, change or retire acceptance tests), \`screens.json\` (add a screen the reviewer must open), \`manager-items.json\`. Ferret re-reads them before each step. Do not edit a run's own history (\`<runId>/\`).
+- **The subagents do the product work.** Do not fix product code yourself while a loop is running (two writers in one working tree break each other); hand it to the loop as an item.
 
 The loop repeats until **every requirement in the Human System Value Specification is verified** (or stopped by the human). After a long run, the human reviews the improved app and gives new feedback, which is carried forward into the next loop.
 
@@ -61,7 +69,7 @@ All files live inside the current project folder under \`${AGENT_LOOP_DIR}/\`:
 - \`${AGENT_LOOP_DIR}/<runId>/round-<n>/deterministic-checks.md\` — Native deterministic security/performance/quality tool suite results (\`gitleaks\`, \`osv-scanner\`, \`semgrep\`, \`trivy\`, \`lighthouse\`, \`oxlint\`/\`biome\`) for round \`n\`.
 - \`${AGENT_LOOP_DIR}/<runId>/round-<n>/screens/\` — All screenshots captured during round \`n\`.
 - \`${AGENT_LOOP_DIR}/<runId>/round-<n>/review-report.md\` — Full Chrome inspection Markdown report for round \`n\`.
-- \`${AGENT_LOOP_DIR}/<runId>/round-<n>/triage.md\` — Main Agent triage decision & value check report for round \`n\`.
+- \`${AGENT_LOOP_DIR}/<runId>/round-<n>/triage.md\` — only with \`"manager": "in-loop"\`: the in-loop manager's triage report for round \`n\`.
 - \`${AGENT_LOOP_DIR}/<runId>/round-<n>/implement-report.md\` — Implementation & improvement Markdown report for round \`n\`.
 
 ## 1. Brainstorming & Setting System Values (壁打ち → セット)
@@ -105,7 +113,13 @@ Full schema of \`${AGENT_LOOP_CONFIG_FILE}\`:
     { "id": "V2", "text": "Concrete verifiable value requirement 2", "status": "pending" }
   ],
   "continueUntilAllValuesMet": true,
-  "useMainAgentTriage": true,
+  "manager": "terminal",
+  "subagents": [
+    { "id": "a11y", "name": "Accessibility Auditor", "instructions": "What to inspect and what counts as a problem", "agent": "claude", "model": "", "enabled": true, "blocking": true }
+  ],
+  "customChecks": [
+    { "id": "lint", "name": "Lint", "command": "pnpm lint", "enabled": true }
+  ],
   "executionEngine": "terminal",
   "maxRounds": 30,
   "maxDurationHours": 0,
@@ -217,6 +231,15 @@ fs.writeFileSync(".ferret/agent-loop/control.json", JSON.stringify({
 - \`"action": "answer"\` with \`"questionId"\` and \`"answer"\` — answers an open question from \`questions.md\`.
 - Always read \`control-result.json\` and report \`ok\` / \`message\` / \`runId\` to the human. If \`$FERRET_LOOP_TOKEN\` is empty, this terminal was not opened in Ferret (or Ferret is older than this skill): say so instead of retrying.
 - Starting a loop spends the human's subscription quota for hours. Start one when the human asked for it (or asked you to keep the loop going), not on your own initiative.
+
+- \`"action": "add-items"\` with \`"items": [{ "title": "...", "detail": "...", "acceptanceCriteria": "...", "severity": "high" }]\` — adds work the loop must do. Each item goes to the implementer in the next implementation step (even when the reviewer found nothing), the next review checks it in the running product, and it becomes \`done\` or returns to \`open\`. The loop is not approved while an item is \`open\`. State: \`${AGENT_LOOP_DIR}/manager-items.json\` (set \`"status": "dropped"\` to withdraw one).
+
+### Add an auditing subagent or a new tool (no Ferret update needed)
+
+- **Auditing subagent**: add an entry to \`subagents\` in \`${AGENT_LOOP_CONFIG_FILE}\`. \`instructions\` is its whole brief. It runs right after the Security Auditor (so \`securityMode\` must not be \`"off"\`), never edits code, and reports findings. \`"blocking": true\` (default) → its findings must be fixed before approval; \`false\` → recorded only. \`agent\` / \`model\` default to the security role's. Results: \`<runId>/round-<n>/security-<id>-result.json\`. Up to 8.
+- **New tool / check**: install the tool in the project yourself (package manager, config file), then add \`{ "id", "name", "command" }\` to \`customChecks\`. Ferret runs the command at the start of every round; while it exits non-zero the loop is not approved and the failure output goes to the implementer. Keep commands deterministic and offline. Up to 12.
+- Both are re-read every round, so they take effect in a running loop.
+- \`"manager": "in-loop"\` brings back the old manager step inside the loop (a Main agent triages every review). Leave it at \`"terminal"\` unless the human asks.
 
 ### How to use it
 

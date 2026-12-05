@@ -13,7 +13,7 @@ export const AGENT_LOOP_CONTROL_RESULT_FILE = '.ferret/agent-loop/control-result
 /** これより古い依頼は実行しない（置きっぱなしのファイルで後から勝手に動かさない） */
 export const AGENT_LOOP_CONTROL_MAX_AGE_MS = 10 * 60 * 1000
 
-export type LoopControlAction = 'start' | 'stop' | 'resume' | 'steer' | 'answer'
+export type LoopControlAction = 'start' | 'stop' | 'resume' | 'steer' | 'answer' | 'add-items'
 
 export interface LoopControlRequest {
   id: string
@@ -25,6 +25,8 @@ export interface LoopControlRequest {
   note?: string
   questionId?: string
   answer?: string
+  /** add-items のときだけ: 統括が足す項目 */
+  items?: unknown[]
   /** start のときだけ: この実行に限って上書きする設定 */
   config?: Record<string, unknown>
 }
@@ -47,7 +49,7 @@ export function parseLoopControlRequest(raw: unknown): LoopControlRequest | null
   const token = str(r.token, 200)
   const at = str(r.at, 40)
   if (!id || !token || !at) return null
-  if (action !== 'start' && action !== 'stop' && action !== 'resume' && action !== 'steer' && action !== 'answer') return null
+  if (action !== 'start' && action !== 'stop' && action !== 'resume' && action !== 'steer' && action !== 'answer' && action !== 'add-items') return null
   const runId = str(r.runId, 80)
   const note = str(r.note, 4000)
   const questionId = str(r.questionId, 40)
@@ -61,6 +63,7 @@ export function parseLoopControlRequest(raw: unknown): LoopControlRequest | null
     ...(note ? { note } : {}),
     ...(questionId ? { questionId } : {}),
     ...(answer ? { answer } : {}),
+    ...(Array.isArray(r.items) ? { items: r.items.slice(0, 50) } : {}),
     ...(r.config && typeof r.config === 'object' && !Array.isArray(r.config) ? { config: r.config as Record<string, unknown> } : {})
   }
 }

@@ -810,7 +810,7 @@ export function AgentLoop({
                 className={`aloop__compact-roles${draft.securityMode !== 'off' ? ' aloop__compact-roles--four' : ''}`}
                 data-testid="agent-loop-pipeline"
               >
-                {renderRoleCard('main')}
+                {draft.manager === 'in-loop' && renderRoleCard('main')}
                 {renderRoleCard('reviewer')}
                 {renderRoleCard('implementer')}
                 {draft.securityMode !== 'off' && renderRoleCard('security')}
@@ -1010,10 +1010,10 @@ export function AgentLoop({
                           <option value="off">{t('agentLoop.gitCheckpoint.off')}</option>
                         </select>
                       </label>
-                      <label className="aloop__check">
-                        <input type="checkbox" checked={draft.useMainAgentTriage} onChange={(e) => persistDraft({ ...draft, useMainAgentTriage: e.target.checked })} data-testid="agent-loop-opt-main-triage" />
-                        {t('agentLoop.optMainTriage')}
-                      </label>
+                      <div className="aloop__check" data-testid="agent-loop-manager-hint">
+                        {t('agentLoop.managerTerminalHint')}
+                        {draft.subagents.filter((sa) => sa.enabled).length > 0 && ` ${t('agentLoop.subagentsHint', { names: draft.subagents.filter((sa) => sa.enabled).map((sa) => sa.name).join(', ') })}`}
+                      </div>
                       <label className="aloop__check">
                         <input type="checkbox" checked={draft.continueUntilAllValuesMet} onChange={(e) => persistDraft({ ...draft, continueUntilAllValuesMet: e.target.checked })} data-testid="agent-loop-opt-until-values" />
                         {t('agentLoop.optUntilAllValues')}
