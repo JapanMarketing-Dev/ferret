@@ -6,6 +6,7 @@ import { promisify } from 'node:util'
 import {
   AGENT_LOOP_DIR,
   AGENT_LOOP_LIMITS,
+  sanitizeCheckpointSummary,
   sanitizeLocalHealthUrl,
   type FerretFeedbackOverview,
   type LoopBenchmarkSite,
@@ -310,7 +311,7 @@ export async function createGitCheckpointCommit(
   const stagedDiff = await run(['diff', '--cached', '--name-only'])
   if (!stagedDiff.ok || !stagedDiff.stdout.trim()) return {}
 
-  const cleanSummary = summary.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 72) || 'checkpoint'
+  const cleanSummary = sanitizeCheckpointSummary(summary)
   const message = `ferret(loop): round ${round} — ${cleanSummary}`
   let committed = await run(['-c', 'commit.gpgsign=false', 'commit', '--no-verify', '-m', message])
   if (!committed.ok) {

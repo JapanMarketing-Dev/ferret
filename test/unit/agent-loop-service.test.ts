@@ -155,7 +155,8 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
     // 教訓が lessons.md に保存され、次のループに引き継がれる
     const lessons = await readFile(join(root, ...AGENT_LOOP_LESSONS_FILE.split('/')), 'utf8')
     expect(lessons).toContain('Always guard null checkout state')
-    expect(lessons).toContain('Fix checkout TypeError')
+    // 指摘（作業項目）は教訓に入れず knowledge.md で追跡する
+    expect(lessons).not.toContain('Fix checkout TypeError')
 
     // 2回目のループを実行すると、前回の教訓が Reviewer プロンプトに自動で入る
     calls.length = 0
@@ -2170,9 +2171,9 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
     expect(r1.qualityGate?.rolledBack).toBe(true)
     expect(r1.qualityGate?.passed).toBe(false)
     expect(r1.qualityGate?.failedPatchFile).toContain('failed.patch')
-    // app.ts が直前の緑コミット状態へ巻き戻っていること！
+    // app.ts が直前の緑コミット状態へ巻き戻っていること（Windows の core.autocrlf=\r\n も吸収）
     const restored = await readFile(join(root, 'app.ts'), 'utf8')
-    expect(restored).toBe('export const price = 1000\n')
+    expect(restored.replace(/\r\n/g, '\n')).toBe('export const price = 1000\n')
     // 知識ベース（knowledge.json / knowledge.md）へ退行パターンと累計合格率（1/2 = 50%）が蓄積されていること！
     expect(done.knowledge?.stats.totalRounds).toBe(2)
     expect(done.knowledge?.stats.passedRounds).toBe(1)

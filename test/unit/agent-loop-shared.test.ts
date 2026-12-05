@@ -27,6 +27,8 @@ import {
   isValidLoopRunId,
   localHealthUrlFromTargets,
   mergeLoopLessons,
+  recentLessonsExcerpt,
+  sanitizeCheckpointSummary,
   modelsForAgent,
   normalizeGoalInput,
   parseDeterministicFailureCount,
@@ -447,7 +449,8 @@ describe('判定のパースとプロンプト生成・教訓の蓄積', () => {
       ]
     })
     expect(first).toContain('- Check mobile layout')
-    expect(first).toContain('- [error] Fix null crash → No console errors')
+    // 指摘（作業項目）は教訓欄に入れない（knowledge.md で追跡する）
+    expect(first).not.toContain('Fix null crash')
     expect(first).toContain('- [human] Keep layout dense')
 
     // 同じ教訓は重複追加しない
@@ -646,5 +649,61 @@ describe('判定のパースとプロンプト生成・教訓の蓄積', () => {
     const cfg = sanitizeAgentLoopConfig({ valueRequirements: [{ id: 'V1', text: longReq, status: 'pending' }] })
     expect(cfg.valueRequirements[0]!.text).toBe(longReq)
     expect(trimSentenceSafe('最初の文です。次の長い文がここに続きますが安全に切られます。', 14)).toBe('最初の文です。')
+  })
+
+  it('時間あたりの品質向上に向けた経路・根本原因・死角の指示が各プロンプトに入る', () => {
+    const ctx = { collectedAt: '', appShots: [], benchmarkShots: [], benchmarkUrls: [], errors: [], previousLessonsCount: 0, previousFeedbackSnippet: '', valueUseCaseSummary: '' }
+    const reviewer = buildReviewerPrompt({ projectName: 'p', goal: 'g', round: 1, maxRounds: 3, context: ctx, previousRounds: [], steeringNotes: [], lessons: '' })
+    expect(reviewer).toContain('Root causes, not symptoms')
+    expect(reviewer).toContain('Balance and subtraction')
+    expect(reviewer).toContain('"uncheckedAreas"')
+    const review = { role: 'reviewer' as const, agent: 'claude' as const, model: 'fable', verdict: 'needs_changes' as const, summary: 's', findings: [], lessons: [], startedAt: '', finishedAt: '', durationMs: 1, exitCode: 0 }
+    const triage = buildMainTriagePrompt({ projectName: 'p', goal: 'g', round: 1, maxRounds: 3, review, context: ctx, previousRounds: [], steeringNotes: [], lessons: '', maxFindingsPerRound: 5 })
+    expect(triage).toContain('**Subtract**')
+    expect(triage).toContain('at most **5 root-cause findings**')
+    expect(triage).not.toContain('<= 15 Files')
+    const impl = buildImplementerPrompt({ projectName: 'p', goal: 'g', round: 1, maxRounds: 3, source: 'review', findings: [], reviewSummary: 's', context: ctx, steeringNotes: [], lessons: '' })
+    expect(impl).toContain('delete or consolidate it')
+    expect(impl).toContain('N+1')
+    expect(impl).not.toContain('ideally <= 15 files')
+  })
+
+  it('教訓はプロンプトへ新しい側から行単位で渡す', () => {
+    const lessons = ['# Agent Loop Lessons', ...Array.from({ length: 50 }, (_, i) => `- lesson ${i} ${'x'.repeat(40)}`)].join('\n')
+    const excerpt = recentLessonsExcerpt(lessons, 300)
+    expect(excerpt).toContain('lesson 49')
+    expect(excerpt).not.toContain('lesson 0 ')
+    expect(excerpt.startsWith('- lesson')).toBe(true)
+    expect(excerpt.length).toBeLessThanOrEqual(300)
+    expect(recentLessonsExcerpt('- short', 300)).toBe('- short')
+  })
+
+  it('チェックポイントの要約からスピナー・罫線・クォータ文言を除く', () => {
+    expect(sanitizeCheckpointSummary('⡿ ⢿ ⣻ ⣽ Ge  ⣾ Gen')).toBe('checkpoint')
+    expect(sanitizeCheckpointSummary('──────── > ────')).toBe('checkpoint')
+    expect(sanitizeCheckpointSummary('Upgrade your subscription to increase your limits. Resets in 95h24m53s.')).toBe('checkpoint (agent stopped: usage limit reached)')
+    expect(sanitizeCheckpointSummary('\u001b[32mResolved all 5 TypeScript errors\u001b[0m\nand synced')).toBe('Resolved all 5 TypeScript errors and synced')
+    expect(sanitizeCheckpointSummary('旧見積コードを削除')).toBe('旧見積コードを削除')
+    expect(sanitizeCheckpointSummary('')).toBe('checkpoint')
+  })
+
+  it('レビューの死角（uncheckedAreas）を解析し知識ベースのフロンティアへ積む', () => {
+    const parsed = parseStepVerdict('<ferret_verdict>{"verdict":"needs_changes","summary":"s","findings":[],"uncheckedAreas":["プロジェクト0件の初回導線 — 既存組織に注入したため — 新規組織のシード"]}</ferret_verdict>', 'reviewer')
+    expect(parsed.uncheckedItems).toEqual(['プロジェクト0件の初回導線 — 既存組織に注入したため — 新規組織のシード'])
+    const ctx = { collectedAt: '', appShots: [], benchmarkShots: [], benchmarkUrls: [], errors: [], previousLessonsCount: 0, previousFeedbackSnippet: '', valueUseCaseSummary: '' }
+    const round = {
+      round: 1, startedAt: '', context: ctx,
+      review: { role: 'reviewer' as const, agent: 'claude' as const, model: 'fable', verdict: 'needs_changes' as const, summary: 's', findings: [], lessons: [], uncheckedItems: parsed.uncheckedItems, startedAt: '', finishedAt: '', durationMs: 1, exitCode: 0 }
+    }
+    const k1 = updateExplorationKnowledge(undefined, { id: 'r', valueRequirements: [] }, round)
+    const blind = k1.frontierQueue.filter((q) => q.domain === 'coverage')
+    expect(blind).toHaveLength(1)
+    expect(blind[0]!.area).toBe('プロジェクト0件の初回導線')
+    expect(blind[0]!.priority).toBe('high')
+    // 同じ死角は重複して積まない
+    const k2 = updateExplorationKnowledge(k1, { id: 'r', valueRequirements: [] }, round)
+    expect(k2.frontierQueue.filter((q) => q.domain === 'coverage')).toHaveLength(1)
+    // JSON が壊れていても uncheckedItems は空配列
+    expect(parseStepVerdict('garbage', 'reviewer').uncheckedItems).toEqual([])
   })
 })

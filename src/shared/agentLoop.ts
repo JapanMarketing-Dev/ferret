@@ -309,6 +309,8 @@ export interface LoopStepResult {
   lessons: string[]
   /** 実際に検証した画面・機能・ベンチマークの一覧（人間が検証範囲を確認するため） */
   checkedItems?: string[]
+  /** 実際には動かせなかった中核フロー（死角）と理由 */
+  uncheckedItems?: string[]
   /** このステップで把握・理解したことの要点 */
   understandings?: string[]
   startedAt: string
@@ -708,11 +710,11 @@ export const DEFAULT_FALLBACK_IMPLEMENTER: LoopRoleConfig = {
 
 /** 速く・的確に価値を上げるための推奨実行方針プリセット（保存して毎ラウンド全 Agent へ注入） */
 export const RECOMMENDED_EFFICIENCY_STRATEGY = [
-  '1. 【ゼロ退行・1ループ品質合格率を最優先KPIにする】実装後に型チェック・全単体テスト・E2E（`npx e2e run --strict-cache`）が1件でも悪化・退行したらその変更は不合格（自動ロールバック＆失敗パターンとして知識ベースへ記録）。緑のベースラインを絶対に壊さない。',
-  '2. 【1ラウンド最大4件・単一ドメイン垂直完結（詰め込み・生煮え禁止）】1ラウンドで実装へ渡す指摘は最大4件・変更対象は原則15ファイル以内・1テーマ集中とし、残りは知識ベースの未探索フロンティアへ積む。',
-  '3. 【完全独立・敵対的レビュー×局所最適化の防止】批判的レビュー Agent は実装側の言い訳を見ず、コンセプト・価値要件・探索知識ベースの「検証済み不変条件」に照らして容赦なく粗・矛盾・別画面への波及デグレを突く。',
-  '4. 【修正確認は E2E・決定論テスト、Claude Chrome は人の違和感チェックに専念】機能や不変条件の成否は `tests/*.e2e.ts`（認証後画面・課金・権限・承認フロー含む）と単体テストで固定し、Chrome は人間の目線での違和感・体験差だけを見る。',
-  '5. 【スクショ×指摘を1対1セット＆探索知識の累積】違和感箇所は `screens/` にスクショを1対1添付し、発見した不変条件・失敗パターン・未探索領域を毎ラウンド知識ベース（`knowledge.md`）へ積み上げる。'
+  '1. 【KPI は時間あたりの品質向上】種類・件数・秒数の決まりは目的にしない。1ラウンドで最も多くの症状を消せる手（根本原因の除去）から打つ。実装後に決定論ゲート（型チェック・単体・結合・E2E）が悪化したら不合格として自動ロールバックし、失敗パターンを知識ベースへ記録する。',
+  '2. 【経路は「引き算 → 骨格 → 中身」】旧モデルのコード・データ・二重の正本・不要機能を先に消し、次に主要画面の骨格（ナビ・チャット中心の作業画面）を固め、最後に個別機能と磨き込みを足す。骨格が変わる予定の画面を先に磨かない。',
+  '3. 【指摘は根本原因で束ねる】同じ原因から出る症状は1件にまとめ、1ラウンドは少数の根本原因に集中する（溢れた分は知識ベースのフロンティアへ）。旧資産を「テストが依存しているから」残さない。旧挙動だけを固定するテストは旧資産と一緒に書き換えるか消す。',
+  '4. 【全体を見る】批判的レビュー Agent は実装側の主張を見ず、修正箇所の隣の画面・同じ値を出す全画面・同じ汎用パターン（正規表現判定・一覧内の1件ずつ問い合わせ）への波及、画面の重さ（ナビ項目数・タブ数・警告帯）のベンチマーク比、確認できなかった動的フロー（0件の初回導線・中核パイプライン・決済・AI応答）を毎回報告する。',
+  '5. 【確認手段は安く確実なものから】成否と退行は、それを確実に捕まえられる最も安い決定論テスト（単体・結合→画面をまたぐ流れは E2E）で固定する。Chrome は人間目線の違和感とベンチマーク差に使い、指摘には `screens/` のスクショを1対1で添付する。'
 ].join('\n')
 
 export const DEFAULT_DETERMINISTIC_TOOLS: LoopDeterministicToolsConfig = {
@@ -1330,6 +1332,28 @@ export function detectNetworkError(text: string): string | null {
 }
 
 /** 新しいループ実行 ID（YYYYMMDD-HHMMSS-<rand>） */
+/**
+ * チェックポイントコミットの要約を整える。Agent の生出力（スピナー・罫線・ANSI・クォータ切れの文言）が
+ * そのままコミット履歴に残ると、次のラウンドの Agent が git log から誤った経緯を読み取るため取り除く。
+ */
+export function sanitizeCheckpointSummary(raw: string): string {
+  const text = String(raw ?? '')
+    // eslint-disable-next-line no-control-regex
+    .replace(/\u001b\[[0-9;?]*[A-Za-z]/g, ' ')
+    .replace(/[\u2800-\u28FF\u2500-\u259F\u25A0-\u25FF]/g, ' ')
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/^[\s>|─-]+/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (detectQuotaExhausted(text)) return 'checkpoint (agent stopped: usage limit reached)'
+  // スピナーの切れ端（例: "Ge Gen"）だけが残った場合は意味のある要約とみなさない
+  const letters = (text.match(/\p{L}/gu) ?? []).length
+  const hasCjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]{2,}/u.test(text)
+  if (!hasCjk && letters < 8) return 'checkpoint'
+  return trimSentenceSafe(text, 72) || 'checkpoint'
+}
+
 export function createLoopRunId(now: Date = new Date(), suffix = Math.random().toString(36).slice(2, 6)): string {
   const pad = (n: number) => String(n).padStart(2, '0')
   const stamp = `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}-${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}`
@@ -1531,6 +1555,8 @@ export interface ParsedVerdict {
   findings: LoopFinding[]
   lessons: string[]
   checkedItems: string[]
+  /** レビューで実際には動かせなかった中核フロー（死角）。知識ベースのフロンティアへ積む */
+  uncheckedItems: string[]
   understandings: string[]
   parseFallback: boolean
 }
@@ -1711,8 +1737,9 @@ export function parseStepVerdict(output: string, role: 'reviewer' | 'security'):
       ? obj.lessons.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim().slice(0, 300)).slice(0, 10)
       : []
     const checkedItems = parseStringList(obj.checkedScreens ?? obj.checkedItems ?? obj.verifiedScreens, 30, 260)
+    const uncheckedItems = parseStringList(obj.uncheckedAreas ?? obj.uncheckedItems ?? obj.blindSpots, 20, 260)
     const understandings = parseStringList(obj.understandings ?? obj.keyFindings, 20, 320)
-    return { verdict, ...(valueProofScore !== undefined ? { valueProofScore } : {}), summary, findings, lessons, checkedItems, understandings, parseFallback: false }
+    return { verdict, ...(valueProofScore !== undefined ? { valueProofScore } : {}), summary, findings, lessons, checkedItems, uncheckedItems, understandings, parseFallback: false }
   }
 
   // JSON が得られなかった場合：安全側（needs_changes）として1件の指摘に包む
@@ -1731,6 +1758,7 @@ export function parseStepVerdict(output: string, role: 'reviewer' | 'security'):
     ],
     lessons: [],
     checkedItems: [],
+    uncheckedItems: [],
     understandings: [],
     parseFallback: true
   }
@@ -2354,6 +2382,18 @@ function formatKnowledgePromptBlock(
   return lines
 }
 
+/**
+ * lessons.md は新しい教訓が末尾に追記される。プロンプトの文字数枠には新しい側を入れ、
+ * 行の途中で切らない（先頭から切ると最古の教訓だけが渡り、直近の学びが Agent に届かない）。
+ */
+export function recentLessonsExcerpt(lessons: string, maxChars: number): string {
+  const text = lessons.trim()
+  if (text.length <= maxChars) return text
+  const tail = text.slice(text.length - maxChars)
+  const firstBreak = tail.indexOf('\n')
+  return firstBreak >= 0 ? tail.slice(firstBreak + 1).trim() : tail.trim()
+}
+
 function formatSteeringBlock(notes: readonly LoopSteeringNote[]): string {
   if (!notes.length) return ''
   return [
@@ -2483,6 +2523,14 @@ export function buildReviewerPrompt(input: {
           ''
         ]
       : []),
+    '## Whole-System Audit (what makes this review worth the time)',
+    '- **Root causes, not symptoms**: when several screens show the same wrong value/copy/state, report ONE finding that names the source producing it (legacy module, legacy column/seed data, a second source of truth) and list the affected screens in `detail`. Point `file` at the source, not at one screen.',
+    '- **Legacy residue is a root cause**: if code or data from a model the concept abandoned still exists (even if "only tests use it"), the expected fix is removing it, not re-patching the screen where it surfaced.',
+    '- **Side effects of previous fixes**: for every area changed in recent rounds, check the sibling screens that show the same value and any generic pattern introduced (string/regex matching on display text, per-row queries inside list endpoints, duplicated guards).',
+    '- **Balance and subtraction**: compare the weight of primary screens with the benchmarks (sidebar items, settings tabs, cards/banners above the fold, steps before the core action). Additive bloat and guardrails that leave the user blocked with no available action are value regressions, not polish.',
+    '- **Dynamic flows before static screens**: prefer state transitions over re-inspecting the same seed records — first-run with zero items, the core pipeline end to end, plan/billing changes, the AI answer path. Vary the data state instead of over-fitting to fixed audit fixtures.',
+    '- **Coverage honesty**: list every core flow you could not actually exercise in `uncheckedAreas` ("area — why not — what would make it checkable"). Unchecked is never reported as OK.',
+    '',
     ...(requireFindingScreenshots
       ? [
           '## Screenshot + Finding 1-to-1 Pairing Rule (MANDATORY FOR HUMAN & IMPLEMENTER)',
@@ -2550,7 +2598,7 @@ export function buildReviewerPrompt(input: {
     '## Previous Rounds in This Loop (verify prior findings independently — implementer self-claims are hidden)',
     formatPreviousRoundsBlock(previousRounds, { hideImplementerClaims: true }),
     '',
-    ...(lessons.trim() ? ['## Lessons from Previous Loops (.ferret/agent-loop/lessons.md)', lessons.trim().slice(0, 4000), ''] : []),
+    ...(lessons.trim() ? ['## Lessons from Previous Loops (.ferret/agent-loop/lessons.md, newest)', recentLessonsExcerpt(lessons, 4000), ''] : []),
     ...(context.previousFeedbackSnippet || context.feedbackFilePath
       ? [
           feedbackHeader,
@@ -2590,6 +2638,7 @@ export function buildReviewerPrompt(input: {
     '  "valueProofScore": 0-100,',
     '  "summary": "Concise overall evaluation of value proof and readiness",',
     '  "checkedScreens": ["Every localhost screen/route/feature & benchmark screen you actually operated/verified"],',
+    '  "uncheckedAreas": ["Core flow you could NOT exercise — why — what would make it checkable"],',
     '  "understandings": ["Key things you observed/understood about the current system quality and improvements since the previous round"],',
     '  "findings": [',
     '    {',
@@ -2665,10 +2714,12 @@ export function buildMainTriagePrompt(input: {
     '1. Read the Review Subagent\'s report and verify EVERY finding against the actual codebase and product goals.',
     '2. **Filter & Handle Subtle / Questionable Findings**: If any finding is subtle, a false positive, based on a misunderstanding, overly pedantic, or would actually harm user value, DO NOT blindly forward it to the Implementer. Either dismiss it with a clear reason, refine its direction/acceptanceCriteria so the fix improves real value, or directly handle/verify it yourself if it is a small clarification/check.',
     '3. **Verify Every Human System Value Requirement**: Independently check the Human System Value Specification below. Mark each requirement as `"verified"`, `"failed"`, or `"pending"` with concrete evidence. Set `"allHumanValuesSatisfied": true` ONLY when EVERY human value requirement is genuinely achieved in the live system.',
-    `4. **HARD SCOPE CAP — Single-Domain Vertical Slice (Max ${maxFindingsPerRound} Findings, <= 15 Files)**: Overloading one round with 15-30 unrelated items causes timeouts, half-wired code, and test regressions! Select AT MOST **${maxFindingsPerRound} cohesive findings from ONE domain/theme** (priority: (a) deterministic build/typecheck/unit-test/E2E/sync blockers first, (b) critical/high value, billing, security, or invariant regressions next, (c) UX/copy polish). Ferret will hard-cap and automatically queue any overflow into the Exploration Knowledge Base Frontier for the next round.`,
+    '4. **Choose the route before choosing findings** (goal: the most quality gained per unit of time). Work in this order and state the current phase with its reason in `summary` and the triage note: (1) **Subtract** — remove legacy code, legacy data/seed, duplicate sources of truth, and features the concept dropped that keep producing symptoms; (2) **Skeleton** — settle the primary screen structure and navigation the concept and benchmarks call for; (3) **Fill** — wire individual features and polish. Do not schedule polish on a screen whose skeleton is about to change. Deterministic build/test/sync blockers always come first.',
+    `5. **Merge by root cause, then cap**: merge findings that share one root cause into a single accepted finding (list the symptoms and every affected screen in \`detail\`). Accept at most **${maxFindingsPerRound} root-cause findings**, highest leverage first; Ferret queues the overflow into the Exploration Knowledge Base Frontier. A broad deletion that removes a root cause is one finding even if it touches many files. Never accept "keep the legacy module because tests depend on it": tests that only lock legacy behaviour are rewritten or deleted with it.`,
+    '6. **Balance and blind spots**: treat additive bloat and blocked-with-no-action guardrails reported by the reviewer as value regressions. If `uncheckedAreas` contains a core value flow, accept a finding that makes it checkable locally (fixture, sandbox mode, deterministic stub) instead of assuming it works.',
     ...(lockValuesWithDeterministicTests
       ? [
-          '5. **Verify Fixes via Deterministic E2E Suite & Prevent Local Optimization (`e2e.com` / Playwright)**: Functional fixes MUST be proven by deterministic E2E tests (`tests/*.e2e.ts` with `npx e2e run --strict-cache`), NOT just manual claims. Chrome review is only a human proxy for UX discomfort. Before marking any value requirement (`V1..V12`) as `"verified"`, confirm it is backed by passing deterministic E2E/automated tests and did not regress adjacent workflows (no local optimization!). If a critical flow lacks an E2E test, add an `acceptedFindings` item requiring the Implementer to add/update `tests/*.e2e.ts`.'
+          '7. **Lock fixes with the cheapest reliable deterministic test**: a functional fix is proven by an automated deterministic test, not by a claim. Use unit/integration tests for logic and single endpoints, and E2E (e.g. `tests/*.e2e.ts` with `npx e2e run --strict-cache`) for post-login, cross-screen and multi-step flows. Before marking a value requirement `"verified"`, confirm it is backed by passing tests and that adjacent workflows did not regress. If a critical flow has no such test, require one in an `acceptedFindings` item.'
         ]
       : []),
     '- Subscription-only rule: Operate strictly within this subscribed CLI session. Never invoke paid pay-per-token API keys.',
@@ -2702,7 +2753,7 @@ export function buildMainTriagePrompt(input: {
     '',
     ...(context.gitDiffStat ? ['## Current Git Status / Diff Stat', '```', context.gitDiffStat, '```', ''] : []),
     ...(previousRounds.length ? ['## Previous Rounds', formatPreviousRoundsBlock(previousRounds), ''] : []),
-    ...(lessons.trim() ? ['## Lessons from Previous Loops', lessons.trim().slice(0, 3000), ''] : []),
+    ...(lessons.trim() ? ['## Lessons from Previous Loops (newest)', recentLessonsExcerpt(lessons, 3000), ''] : []),
     ...(triageReportFile
       ? [
           '## Triage Markdown Note (REQUIRED)',
@@ -2757,7 +2808,7 @@ export function buildMainTriagePrompt(input: {
     'Rules:',
     '- Autonomous ADE rule: NEVER pause to ask the human questions. Decide decisively based on product value, codebase evidence, and human lessons.',
     '- Return `"verdict": "ok"` ONLY when `"acceptedFindings"` is empty AND `"allHumanValuesSatisfied"` is `true` AND every requirement in `valueChecks` is `"verified"`.',
-    '- If any human value requirement is still `"pending"` or `"failed"`, add concrete finding(s) to `"acceptedFindings"` so the Implementer builds/fixes it in this round.'
+    '- If any human value requirement is still `"pending"` or `"failed"`, make sure its root cause is either in `"acceptedFindings"` (within the cap, in phase order) or named in the triage note as queued for a later round, so the loop never ends with it silently dropped.'
   ].join('\n')
 }
 
@@ -2973,7 +3024,7 @@ export function buildImplementerPrompt(input: {
         ]
       : []),
     '',
-    ...(lessons.trim() ? ['## Lessons from Previous Loops (avoid repeating past mistakes)', lessons.trim().slice(0, 3000), ''] : []),
+    ...(lessons.trim() ? ['## Lessons from Previous Loops (newest; avoid repeating past mistakes)', recentLessonsExcerpt(lessons, 3000), ''] : []),
     ...(context.previousFeedbackSnippet
       ? [
           '## Ferret Feedback & Past Human Preferences (apply up front so repeat feedback does not come back)',
@@ -2983,17 +3034,21 @@ export function buildImplementerPrompt(input: {
         ]
       : []),
     '## Instructions (Strict Quality Gate — Finish Green & Synced)',
-    '1. Read the review report, **open & inspect every finding\'s paired screenshot (`screenshot` / `benchmarkScreenshot`) directly** so you see the exact rendered defect, and fix ONLY the focused findings assigned to this round cleanly at the root cause (no superficial patches, no unrelated refactors).',
+    '1. Read the review report, **open & inspect every finding\'s paired screenshot (`screenshot` / `benchmarkScreenshot`) directly** so you see the exact rendered defect, and fix the findings assigned to this round at the root cause:',
+    '   - If the root cause is legacy code, legacy data/seed, or a duplicate source of truth, **delete or consolidate it** instead of patching each screen. Rewrite or delete tests that only lock the legacy behaviour in the same change; "a test depends on it" is not a reason to keep it.',
+    '   - Before finishing, search for every other call site and screen that uses the changed logic or shows the same value, and make them consistent. Fixing the reported screen alone is not done.',
+    '   - Do not infer state by matching display strings or regexes on rendered text; use the underlying data. Do not add per-row queries inside list endpoints (N+1); batch them.',
+    '   - Leave unrelated refactors out.',
     ...(deferredFindingsCount > 0
       ? [`   - Note: ${deferredFindingsCount} lower-priority finding(s) were intentionally deferred to subsequent rounds so you can finish this focused batch **100% cleanly** without timing out or leaving half-finished edits.`]
       : []),
     '2. NEVER stop to ask the human questions or propose plans before editing — execute autonomously at full capability and verify everything.',
-    '3. **ZERO-REGRESSION PROMOTION GATE (CRITICAL)**: Ferret runs the full deterministic verification gate (`typecheck`, unit tests, and E2E) right after you finish. If ANY previously passing check regresses or failure counts increase, Ferret will **automatically reject & roll back your diff** (saving it to `failed.patch`) and log the failure pattern to the Exploration Knowledge Base! Keep edits tightly scoped (ideally <= 15 files, single cohesive theme), verify every new import/call/test compiles and passes, and NEVER leave broken tests behind.',
+    '3. **ZERO-REGRESSION PROMOTION GATE (CRITICAL)**: Ferret runs the full deterministic verification gate (`typecheck`, unit tests, and E2E) right after you finish. If ANY previously passing check regresses or failure counts increase, Ferret will **automatically reject & roll back your diff** (saving it to `failed.patch`) and log the failure pattern to the Exploration Knowledge Base! Keep edits to the assigned root causes (a legacy deletion may legitimately touch many files), verify every new import/call/test compiles and passes, and NEVER leave broken tests behind.',
     ...(lockValuesWithDeterministicTests
       ? [
-          '3.5. **E2E-First Verification & Deep Invariant Locking (MANDATORY — NO SHALLOW SMOKE TESTS)**: Whether your fix actually succeeded—and whether it broke any other screen—is judged by the **full deterministic test + E2E suite**, NOT by waiting for Claude Chrome! For EVERY bug fix, invariant, or Human Value Requirement (`V1..V12`) you implement in this round:',
-          '   - Add or update **meaningful** deterministic assertions in `tests/*.e2e.ts` (`@e2e-dev/web` + `e2e`, replayed via `npx e2e run --strict-cache`) covering actual post-login workflows, billing/RBAC/approval invariants, and cross-screen consistency (NOT just checking that `<h1>` exists on `/`).',
-          '   - Run the **ENTIRE deterministic suite (typecheck + unit tests + E2E)** before finishing so fixing one screen NEVER causes local-optimization regressions on another screen!'
+          '3.5. **Lock each fix with the cheapest reliable deterministic test**: whether your fix succeeded, and whether it broke another screen, is judged by the deterministic suite, not by waiting for the Chrome review. For each bug fix, invariant, or Human Value Requirement you implement:',
+          '   - Add or update a meaningful assertion at the cheapest level that would catch a regression: unit/integration for logic and endpoints, E2E (e.g. `tests/*.e2e.ts` replayed via `npx e2e run --strict-cache`) for post-login, cross-screen and multi-step flows. No shallow smoke checks (e.g. only asserting that `<h1>` exists).',
+          '   - Run the whole deterministic suite before finishing so fixing one screen does not regress another.'
         ]
       : []),
     '4. **Mandatory Verification Order Before Finishing**:',
@@ -3475,6 +3530,9 @@ export function formatRoundOverviewMarkdown(
     lines.push(`- **要約**: ${round.review.summary}`)
     if (round.review.checkedItems?.length) {
       lines.push('', '### 検証した画面・対象', ...round.review.checkedItems.map((c) => `- ${c}`))
+    }
+    if (round.review.uncheckedItems?.length) {
+      lines.push('', '### 確認できなかった中核フロー（死角）', ...round.review.uncheckedItems.map((c) => `- ${c}`))
     }
     if (round.review.understandings?.length) {
       lines.push('', '### レビューで把握したこと', ...round.review.understandings.map((u) => `- ${u}`))
@@ -4107,6 +4165,23 @@ export function updateExplorationKnowledge(
     upsertArea(screen, 'verified')
   }
 
+  // 2b. Unchecked core flows (blind spots) → frontierQueue so later rounds make them checkable
+  for (const raw of round.review?.uncheckedItems ?? []) {
+    const area = trimSentenceSafe(raw.split(/\s+[—–-]\s+/)[0] || raw, 180)
+    if (!area) continue
+    const exists = next.frontierQueue.some((q) => q.area.toLowerCase() === area.toLowerCase())
+    if (!exists) {
+      next.frontierQueue.push({
+        id: `BLIND-${next.frontierQueue.length + 1}`,
+        domain: 'coverage',
+        area,
+        priority: 'high',
+        reason: trimSentenceSafe(`未確認（死角）: ${raw}`, 240),
+        addedAt: now
+      })
+    }
+  }
+
   // 3. Value requirements verified → invariants, pending/failed → frontierQueue
   const primaryE2E = opts?.e2eTestFiles?.[0] ?? round.context.e2eTestFiles?.[0]
   for (const vc of round.triage?.valueChecks ?? []) {
@@ -4118,7 +4193,7 @@ export function updateExplorationKnowledge(
       next.frontierQueue = next.frontierQueue.filter((q) => q.id !== vc.id && q.area !== vc.id)
     } else if (vc.status === 'failed') {
       upsertArea(vc.id, 'regressed', vc.note)
-      recordFailure('value', `${vc.id} 未達/退行: ${vc.note}`, req ? `価値要件 ${vc.id} を決定論 E2E で固定してから完了する` : vc.note)
+      recordFailure('value', `${vc.id} 未達/退行: ${vc.note}`, req ? `価値要件 ${vc.id} を最も安く確実な決定論テストで固定してから完了する` : vc.note)
     }
   }
 
@@ -4128,7 +4203,7 @@ export function updateExplorationKnowledge(
     recordFailure(
       'regression',
       `Round ${round.round} 品質退行: ${round.qualityGate.reason}${summary}`,
-      '変更を単一ドメイン・少数ファイルに絞り、型チェック＋全単体テスト＋E2E全通過を確認してから終了する'
+      '担当の根本原因に絞り、決定論ゲート（型チェック・単体・結合・E2E）全通過を確認してから終了する'
     )
   }
 
@@ -4264,13 +4339,8 @@ export function mergeLoopLessons(existingMarkdown: string, run: Pick<LoopRun, 'i
     if (round.qualityGate?.rolledBack) {
       add(`[regression-guard] Round ${round.round} rolled back: ${round.qualityGate.reason}`)
     }
-    // critical / high の指摘は、次回同じ失敗を繰り返さない教訓として残す
-    const findingsToRemember = round.triage ? round.triage.acceptedFindings : (round.review?.findings ?? [])
-    for (const f of [...findingsToRemember, ...(round.security?.findings ?? [])]) {
-      if (f.severity === 'critical' || f.severity === 'high') {
-        add(`[${f.category}] ${f.title}${f.acceptanceCriteria ? ` → ${f.acceptanceCriteria}` : ''}`)
-      }
-    }
+    // 指摘そのもの（作業項目）は教訓にしない。作業項目が教訓欄を埋めると、本当の学び（手順・落とし穴）が
+    // 文字数上限で押し出され、次のループが過去の作業一覧に引きずられる。指摘は知識ベース（knowledge.md）で追跡する。
   }
   for (const note of run.steeringNotes) add(`[human] ${note.text}`)
 
