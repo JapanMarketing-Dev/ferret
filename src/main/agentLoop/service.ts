@@ -108,6 +108,7 @@ export interface AgentLoopServiceDeps extends LoopContextCollectorDeps {
 
 interface ActiveExecution {
   root: string
+  projectId: string | null
   runId: string
   controller: AbortController
 }
@@ -203,6 +204,8 @@ export class AgentLoopService {
       this.fetchModels(false).catch(() => ({})),
       this.fetchFeedbackOverview().catch(() => ({ path: null, themesCount: 0, preview: '' }))
     ])
+    const runningProjectIds = this.active?.projectId ? [this.active.projectId] : []
+    const runningProjectRoots = this.active?.root ? [this.active.root] : []
     if (!root) {
       return {
         projectRoot: null,
@@ -218,7 +221,9 @@ export class AgentLoopService {
         agentModels,
         ferretFeedback,
         defaultPrompt: this.resolveDefaultPrompt(),
-        skipPermissions: Boolean(this.deps.getAgentPrefs().skipPermissions)
+        skipPermissions: Boolean(this.deps.getAgentPrefs().skipPermissions),
+        runningProjectIds,
+        runningProjectRoots
       }
     }
     const [config, runs, lessons] = await Promise.all([
@@ -248,7 +253,9 @@ export class AgentLoopService {
       agentModels,
       ferretFeedback,
       defaultPrompt: this.resolveDefaultPrompt(),
-      skipPermissions: Boolean(this.deps.getAgentPrefs().skipPermissions)
+      skipPermissions: Boolean(this.deps.getAgentPrefs().skipPermissions),
+      runningProjectIds,
+      runningProjectRoots
     }
   }
 
@@ -328,7 +335,7 @@ export class AgentLoopService {
     await this.syncSharedMarkdownDocs(root, run.projectId, run.projectName).catch(() => undefined)
 
     const controller = new AbortController()
-    this.active = { root, runId, controller }
+    this.active = { root, projectId: run.projectId ?? project?.id ?? null, runId, controller }
     const state = await this.publish()
 
     // バックグラウンドでループを進行させる
@@ -354,7 +361,7 @@ export class AgentLoopService {
     }
     const config = await this.readConfig(root)
     const controller = new AbortController()
-    this.active = { root, runId: run.id, controller }
+    this.active = { root, projectId: run.projectId ?? this.deps.getWorkspace().project?.id ?? null, runId: run.id, controller }
     await this.writeRun(root, run)
     const state = await this.publish()
 
@@ -463,7 +470,7 @@ export class AgentLoopService {
     run.updatedAt = this.now().toISOString()
 
     const controller = new AbortController()
-    this.active = { root, runId: run.id, controller }
+    this.active = { root, projectId: run.projectId ?? this.deps.getWorkspace().project?.id ?? null, runId: run.id, controller }
     await this.writeRun(root, run)
     const state = await this.publish()
 

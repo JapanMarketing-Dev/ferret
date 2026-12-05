@@ -440,6 +440,10 @@ export interface AgentLoopState {
   defaultPrompt?: string
   /** 設定の skipPermissions が有効か（夜間無人実行での確認プロンプト停止を警告するため） */
   skipPermissions?: boolean
+  /** 現在エージェントループが実行中のプロジェクト ID 一覧（別プロジェクト表示中でも左サイドバーに動作中アイコンを出すため） */
+  runningProjectIds?: string[]
+  /** 現在エージェントループが実行中のプロジェクトルート一覧 */
+  runningProjectRoots?: string[]
 }
 
 export const AGENT_LOOP_LIMITS = {

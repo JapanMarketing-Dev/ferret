@@ -2581,6 +2581,26 @@ body[data-resizing='row'] * {
   line-height: var(--line-height-normal);
 }
 
+/* エージェントループが実行中のプロジェクトの印（左サイドバー・タブで回転） */
+.sb-project__loop-running {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  color: var(--agent-working);
+}
+
+.sb-project__loop-running > svg,
+.cview__spin {
+  animation: sb-loop-spin 1.4s linear infinite;
+}
+
+@keyframes sb-loop-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 /* Agent が動いているプロジェクトの印。ターミナルのタブの「実行中」と同じ色の3本の棒が上下する */
 .sb-project__working {
   display: inline-flex;
@@ -2635,6 +2655,8 @@ body[data-resizing='row'] * {
 
 /* 動きを減らす設定では止め、高さの違う棒として残す（動いていることは色と形で分かる） */
 @media (prefers-reduced-motion: reduce) {
+  .sb-project__loop-running > svg,
+  .cview__spin,
   .sb-project__working > span {
     animation: none;
   }

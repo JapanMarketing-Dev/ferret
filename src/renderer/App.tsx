@@ -1217,6 +1217,8 @@ function Workspace({ onOnboardingSettled }: { onOnboardingSettled: () => void })
             <Sidebar
               projects={projects}
               activeProjectId={workspace.projectId ?? null}
+              runningLoopProjectIds={agentLoop.runningProjectIds}
+              runningLoopProjectRoots={agentLoop.runningProjectRoots}
               onOverlayChange={setProjectDialogOpen}
             />
             </ErrorBoundary>

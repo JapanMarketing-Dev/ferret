@@ -1167,6 +1167,7 @@ export const en = {
   'sidebar.projectName': 'Project name',
   'sidebar.projectMenu': '{{name}} menu',
   'sidebar.agentWorking': 'Agent is running in this project',
+  'sidebar.agentLoopRunning': 'Agent Loop is running in this project',
   'sidebar.agentBlocked': 'An agent in this project is waiting for you',
   'sidebar.agentDone': 'Agents in this project have finished (not viewed yet)',
   'sidebar.removeOrchestraConfirm': "Delete the orchestra “{{name}}”? This can't be undone (archive it to bring it back later). Its projects move to the first orchestra (its folder, with human.md and the rest, is kept).",

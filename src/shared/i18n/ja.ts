@@ -1161,6 +1161,7 @@ export const ja: Messages = {
   'sidebar.projectName': 'プロジェクト名',
   'sidebar.projectMenu': '{{name}} のメニュー',
   'sidebar.agentWorking': 'このプロジェクトで Agent が実行中',
+  'sidebar.agentLoopRunning': 'このプロジェクトでエージェントループが実行中',
   'sidebar.agentBlocked': 'このプロジェクトで Agent が確認を待っています',
   'sidebar.agentDone': 'このプロジェクトの Agent の作業が完了（未確認）',
   'sidebar.removeOrchestraConfirm': "オーケストラ「{{name}}」を削除します。元に戻せません（あとで戻すならアーカイブ）。中のプロジェクトは一番上のオーケストラへ移ります（human.md などのフォルダは消えません）",

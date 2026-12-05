@@ -20,6 +20,7 @@ import {
   Network,
   Pencil,
   Plus,
+  RefreshCw,
   Settings2,
   Star,
   Trash2,
@@ -125,11 +126,17 @@ function loadCollapsedOrchestras(): Set<string> {
 function SidebarImpl({
   projects,
   activeProjectId,
+  runningLoopProjectIds = [],
+  runningLoopProjectRoots = [],
   onOverlayChange
 }: {
   projects: ProjectsState
   /** 開いているプロジェクト */
   activeProjectId: string | null
+  /** エージェントループ実行中のプロジェクト ID 一覧 */
+  runningLoopProjectIds?: readonly string[]
+  /** エージェントループ実行中のプロジェクトルート一覧 */
+  runningLoopProjectRoots?: readonly string[]
   /** 「プロジェクトを編集」のダイアログの開閉。開いている間は内蔵ブラウザのビューを隠す */
   onOverlayChange?: (open: boolean) => void
 }) {
@@ -222,18 +229,36 @@ function SidebarImpl({
     saveView(next)
   }
   const [agentActiveAt, setAgentActiveAt] = useState<Record<string, number>>(loadAgentActiveAt)
+  const isLoopRunningDirect = (project: Project): boolean => (
+    runningLoopProjectIds.includes(project.id)
+    || (!!project.folderPath && runningLoopProjectRoots.includes(project.folderPath))
+  )
+  const loopRunningProjectIdSet = new Set<string>(
+    projects.projects.filter(isLoopRunningDirect).map((p) => p.id)
+  )
+  const effectiveActivity = loopRunningProjectIdSet.size === 0
+    ? projectActivity
+    : {
+        ...projectActivity,
+        ...Object.fromEntries(
+          [...loopRunningProjectIdSet].map((id) => [
+            id,
+            projectActivity[id] === 'blocked' ? 'blocked' as const : 'working' as const
+          ])
+        )
+      }
   useEffect(() => {
-    const busy = Object.entries(projectActivity).filter(([, state]) => state === 'working' || state === 'blocked').map(([id]) => id)
+    const busy = Object.entries(effectiveActivity).filter(([, state]) => state === 'working' || state === 'blocked').map(([id]) => id)
     if (busy.length === 0) return
     setAgentActiveAt((prev) => {
       const next = { ...prev, ...Object.fromEntries(busy.map((id) => [id, Date.now()])) }
       try { localStorage.setItem(AGENT_AT_KEY, JSON.stringify(next)) } catch { /* 保存できなくても、この起動の間は効く */ }
       return next
     })
-  }, [projectActivity])
+  }, [projectActivity, runningLoopProjectIds, runningLoopProjectRoots])
   // オーケストラを親のフォルダにし、属するプロジェクトをその下に字下げして並べる（@shared/orchestras）。子の並びは今の並び順
   // アーカイブしたもの（オーケストラごと隠したものも）は並べず、下の「アーカイブ済み」に置く（@shared/projectArchive）
-  const sortContext = { activity: projectActivity, agentActiveAt }
+  const sortContext = { activity: effectiveActivity, agentActiveAt }
   const sortedProjects = sortProjects(activeProjects(projects.projects), view.sort, sortContext)
   // オーケストラ同士の並びはプロジェクトの並びと別（@shared/projectOrder の sortOrchestras。既定は手動）
   const orchestraOrder = sortOrchestras(projects.projects, view.orchestraSort, sortContext).filter((o) => !o.archived)
@@ -539,6 +564,24 @@ function SidebarImpl({
                           <Star size={11} strokeWidth={2} fill="currentColor" />
                         </span>
                       )}
+                      {(() => {
+                        const loopRunningHere = loopRunningProjectIdSet.has(project.id)
+                          || (isOrchestra(project) && !isGlobalOrchestra(project) && collapsed && activeProjects(projects.projects).some(
+                            (member) => !isOrchestra(member) && orchestraIdOf(projects.projects, member) === project.id && loopRunningProjectIdSet.has(member.id)
+                          ))
+                        if (!loopRunningHere) return null
+                        return (
+                          <span
+                            className="sb-project__loop-running"
+                            role="img"
+                            aria-label={t('sidebar.agentLoopRunning')}
+                            title={t('sidebar.agentLoopRunning')}
+                            data-testid="sidebar-project-loop-running"
+                          >
+                            <RefreshCw size={12} strokeWidth={2.2} />
+                          </span>
+                        )
+                      })()}
                       {projectActivity[project.id] === 'working' && (
                         <span className="sb-project__working" role="img" aria-label={t('sidebar.agentWorking')} title={t('sidebar.agentWorking')} data-testid="sidebar-project-working">
                           <span /><span /><span />

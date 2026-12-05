@@ -1090,4 +1090,45 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
     expect(implMd).toContain('src/Button.css')
     expect(implMd).toContain('pnpm test:unit passed')
   })
+
+  it('ループ実行中は別プロジェクトへ切り替えても runningProjectIds と runningProjectRoots を返し、終了後に空になる', async () => {
+    const { root: rootA, project: projectA } = await makeWorkspace()
+    const { root: rootB, project: projectB } = await makeWorkspace()
+    let activeWorkspace = { root: rootA, project: { ...projectA, id: 'proj-a' } }
+    let releaseReviewer!: () => void
+    const reviewerGate = new Promise<void>((resolve) => { releaseReviewer = resolve })
+    let reviewerStarted!: () => void
+    const startedPromise = new Promise<void>((resolve) => { reviewerStarted = resolve })
+
+    const service = new AgentLoopService({
+      getWorkspace: () => activeWorkspace,
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => undefined,
+      emitLog: () => undefined,
+      runner: async () => {
+        reviewerStarted()
+        await reviewerGate
+        return {
+          output: '<ferret_verdict>{"verdict":"ok","valueProofScore":98,"summary":"All good","findings":[]}</ferret_verdict>',
+          stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+        }
+      }
+    })
+
+    await service.start({ goal: 'Sidebar indicator test', securityMode: 'off', useMainAgentTriage: false })
+    await startedPromise
+
+    // 実行中に別プロジェクト B へ切り替えても、A が実行中であることが左サイドバー向けに返る
+    activeWorkspace = { root: rootB, project: { ...projectB, id: 'proj-b' } }
+    const whileRunning = await service.getState()
+    expect(whileRunning.runningProjectIds).toEqual(['proj-a'])
+    expect(whileRunning.runningProjectRoots).toEqual([rootA])
+
+    // 完了すると空に戻る
+    releaseReviewer()
+    activeWorkspace = { root: rootA, project: { ...projectA, id: 'proj-a' } }
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
+    expect(done.runningProjectIds).toEqual([])
+    expect(done.runningProjectRoots).toEqual([])
+  })
 })

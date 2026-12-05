@@ -17,7 +17,9 @@ const EMPTY_STATE: AgentLoopState = {
   browserErrors: [],
   projectBenchmarks: [],
   liveLog: null,
-  liveLogs: []
+  liveLogs: [],
+  runningProjectIds: [],
+  runningProjectRoots: []
 }
 
 /**
@@ -28,6 +30,8 @@ export function useAgentLoop(folderPath: string | null): {
   liveLog: LoopLiveLog | null
   liveLogs: LoopLiveLog[]
   running: boolean
+  runningProjectIds: string[]
+  runningProjectRoots: string[]
   awaiting: number
   reload: () => void
 } {
@@ -45,7 +49,11 @@ export function useAgentLoop(folderPath: string | null): {
   }, [])
 
   useEffect(() => {
-    setState(EMPTY_STATE)
+    setState((prev) => ({
+      ...EMPTY_STATE,
+      runningProjectIds: prev.runningProjectIds ?? [],
+      runningProjectRoots: prev.runningProjectRoots ?? []
+    }))
     setLiveLogs([])
     if (!folderPath) return
     reload()
@@ -66,6 +74,12 @@ export function useAgentLoop(folderPath: string | null): {
 
   const running = state.runs.some((r) => isLoopRunning(r.status))
   const awaiting = state.runs.filter((r) => r.status === 'awaiting_approval').length
+  const runningProjectIds = state.runningProjectIds && state.runningProjectIds.length > 0
+    ? state.runningProjectIds
+    : (running && state.projectId ? [state.projectId] : [])
+  const runningProjectRoots = state.runningProjectRoots && state.runningProjectRoots.length > 0
+    ? state.runningProjectRoots
+    : (running && state.projectRoot ? [state.projectRoot] : [])
 
-  return { state, liveLog: liveLogs[0] ?? null, liveLogs, running, awaiting, reload }
+  return { state, liveLog: liveLogs[0] ?? null, liveLogs, running, runningProjectIds, runningProjectRoots, awaiting, reload }
 }

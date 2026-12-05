@@ -168,7 +168,7 @@ export function CenterTabs({
               data-testid="ctab-agent-loop"
               title={t('centerTabs.agentLoop')}
             >
-              <RefreshCw size={13} strokeWidth={1.75} />
+              <RefreshCw size={13} strokeWidth={1.75} className={agentLoopRunning ? 'cview__spin' : undefined} />
               <span className="cview__label">{t('centerTabs.agentLoop')}</span>
               <CountBadge count={agentLoopCount > 0 ? agentLoopCount : agentLoopRunning ? 1 : 0} tone={agentLoopCount > 0 ? 'warning' : 'brand'} />
             </button>
