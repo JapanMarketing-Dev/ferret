@@ -77,7 +77,6 @@ import {
   type LoopTriageResult
 } from '@shared/agentLoop'
 import {
-  ACCEPTANCE_TESTS_PER_AUTHOR_ROUND,
   AGENT_LOOP_ACCEPTANCE_FILE,
   AGENT_LOOP_ACCEPTANCE_SNAPSHOT_DIR,
   AGENT_LOOP_QUESTIONS_MD,
@@ -108,6 +107,12 @@ import {
   type LoopScreenInventory,
   type ReportedScreen
 } from '@shared/agentLoopCoverage'
+import {
+  DEFAULT_LOOP_GUARDRAILS,
+  applyPromptGuardrails,
+  type GuardrailRole,
+  type LoopGuardrails
+} from '@shared/agentLoopGuardrails'
 import { tokenizeStartupCommand } from '@shared/agentLaunch'
 import { e2eTerminalEnv, type E2ETestingPreferences } from '@shared/e2eSettings'
 import type { AgentPreferences, Project } from '@shared/types'
@@ -237,6 +242,8 @@ class NetworkInterruptedError extends Error {
  */
 export class AgentLoopService {
   private readonly runner: AgentStepRunner
+  /** 実行中に変えられるガードレール。各ステップの依頼文を書く直前とラウンドの頭で config.json から読み直す */
+  private guardrails: LoopGuardrails = DEFAULT_LOOP_GUARDRAILS
   private readonly now: () => Date
   private readonly fetchModels: (refresh?: boolean) => Promise<Record<string, LoopModelOption[]>>
   private readonly fetchFeedbackOverview: () => Promise<FerretFeedbackOverview>
@@ -252,7 +259,9 @@ export class AgentLoopService {
   private readonly ioQueues = new Map<string, Promise<unknown>>()
 
   constructor(private readonly deps: AgentLoopServiceDeps) {
-    this.runner = deps.runner ?? runHeadlessAgentStep
+    const baseRunner = deps.runner ?? runHeadlessAgentStep
+    // 依頼文は必ずここを通る: 実行中に変えたガードレール（差し込み・削除・置き換え）を当ててから Agent へ渡す
+    this.runner = (input) => baseRunner({ ...input, prompt: applyPromptGuardrails(input.prompt, input.role as GuardrailRole, this.guardrails) })
     this.now = deps.now ?? (() => new Date())
     if (deps.discoverModels) {
       this.fetchModels = deps.discoverModels
@@ -907,7 +916,8 @@ export class AgentLoopService {
       }
       // どの状態から始めても同じ土台にそろえる: 開始時に残っている未コミットの作業（前の実行が残した新規ファイルを含む）を
       // 最初のコミットとして取り込む。以前の版で始めて再開した実行（未追跡ファイルを除外したまま）も、ここで取り込む。
-      if (gitMode !== 'off' && run.baselineSnapshotSha === undefined && run.rounds.every((r) => !r.implement || r.finishedAt)) {
+      await this.refreshGuardrails(root)
+      if (gitMode !== 'off' && this.guardrails.adoptUncommittedWorkAtStart && run.baselineSnapshotSha === undefined && run.rounds.every((r) => !r.implement || r.finishedAt)) {
         const adopted = await adoptPreexistingWork(root, run.id).catch(() => null)
         if (adopted) {
           run.baselineSnapshotSha = adopted.sha ?? ''
@@ -1176,6 +1186,7 @@ export class AgentLoopService {
           includeErrorLogs: config.includeErrorLogs,
           includePreviousFeedback: config.includePreviousFeedback,
           lessonsCount,
+          staleScreenCacheHours: this.guardrails.staleScreenCacheHours,
           deps: this.deps
         })
         if (serverHealth) context.serverHealth = serverHealth
@@ -1202,11 +1213,11 @@ export class AgentLoopService {
           // 1.4 受け入れテスト先行: まだ通っていない受け入れテストがある間は、レビューも精査も呼ばずに実装だけを回す。
           // 全部通ったら（または残りが保留・要見直しだけになったら）通常の流れに戻り、レビュー Agent が Chrome で見て次のテストを書く。
           if (run.loopMode === 'acceptance-first' && run.executionMode !== 'supervised') {
-            const defaults = applyQuestionDefaults(await this.readAcceptance(root), run.currentRound, this.now().toISOString())
+            const defaults = applyQuestionDefaults(await this.readAcceptance(root), run.currentRound, this.now().toISOString(), this.guardrails.questionDefaultAfterRounds)
             const accNow = defaults.defaulted.length > 0
               ? await this.writeAcceptanceKeepingAnswers(root, defaults.state)
               : defaults.state
-            const pendingWork = selectAcceptanceWork(accNow)
+            const pendingWork = selectAcceptanceWork(accNow, this.guardrails.acceptanceMaxAttempts)
             if (pendingWork.length > 0) {
               if (enforceGate && gateCmd) {
                 // まだ通していないテストがあるので赤が前提。実装後と比べるための基準として記録するだけ
@@ -1215,7 +1226,7 @@ export class AgentLoopService {
               }
               roundObj.acceptance = { kind: 'fix' }
               const prevForRedo = run.rounds.length >= 2 ? run.rounds[run.rounds.length - 2] : undefined
-              const redoGate = prevForRedo?.qualityGate?.rolledBack === true && prevForRedo.redoOfRound === undefined
+              const redoGate = this.guardrails.redoAfterRollback && prevForRedo?.qualityGate?.rolledBack === true && prevForRedo.redoOfRound === undefined
                 ? prevForRedo.qualityGate
                 : undefined
               const carried = redoGate && prevForRedo ? combineRoundIssues(prevForRedo).findings : []
@@ -1452,7 +1463,7 @@ export class AgentLoopService {
           // レビューと精査をやり直さず、同じ指摘を退避パッチから再開させる（連続では行わない）。
           // ここを通常経路に流すと「前ラウンドは成功した」前提の残タスクを誤って起票し、同じ作業を一から繰り返す。
           const prevRolledBack = prevRound?.qualityGate?.rolledBack === true
-          if (prevRolledBack && prevRound && prevRound.redoOfRound === undefined && run.executionMode !== 'supervised' && run.currentRound < run.maxRounds) {
+          if (this.guardrails.redoAfterRollback && prevRolledBack && prevRound && prevRound.redoOfRound === undefined && run.executionMode !== 'supervised' && run.currentRound < run.maxRounds) {
             const prevIssues = combineRoundIssues(prevRound)
             if (prevIssues.findings.length > 0) {
               roundObj.redoOfRound = prevRound.round
@@ -1495,7 +1506,7 @@ export class AgentLoopService {
           // 受け入れテスト先行では、実装だけのラウンドは 1.4 で先に分岐済みなので、ここへ来たラウンドは必ず Chrome で見る
           // （省くと、同期直後の画面を誰も見ないまま進み、次の受け入れテストも書かれない）。
           const lastRealReview = [...run.rounds.slice(0, -1)].reverse().find((r) => r.review && !r.e2eSkippedChrome)?.review
-          const reviewLeftBlindSpots = Boolean(
+          const reviewLeftBlindSpots = this.guardrails.chromeSkipRequiresFullCoverage && Boolean(
             (lastRealReview?.uncheckedItems?.length ?? 0) > 0
             || (lastRealReview?.coverage?.unvisited.length ?? 0) > 0
           )
@@ -1750,7 +1761,7 @@ export class AgentLoopService {
     decision: T
   ): Promise<T> {
     if (run.loopMode !== 'acceptance-first' || decision.verdict !== 'ok') return decision
-    const pending = selectAcceptanceWork(await this.readAcceptance(root))
+    const pending = selectAcceptanceWork(await this.readAcceptance(root), this.guardrails.acceptanceMaxAttempts)
     if (pending.length === 0) return decision
     return {
       ...decision,
@@ -1788,14 +1799,15 @@ export class AgentLoopService {
     const acceptanceMode = run.loopMode === 'acceptance-first'
     const acceptanceBefore = acceptanceMode ? await this.readAcceptance(root) : null
     const screensDirRel = `${roundRel}/screens`
-    const coverageBefore = opts?.useChrome ? await this.readScreens(root) : null
+    const guard = await this.refreshGuardrails(root)
+    const coverageBefore = opts?.useChrome && guard.fullScreenCoverage ? await this.readScreens(root) : null
     const prompt = buildReviewerPrompt({
-      ...(coverageBefore ? { coverage: { inventory: coverageBefore, runId: run.id, screensDir: screensDirRel } } : {}),
+      ...(coverageBefore ? { coverage: { inventory: coverageBefore, runId: run.id, screensDir: screensDirRel, fullPageScreenshots: guard.fullPageScreenshots } } : {}),
       ...(acceptanceBefore
         ? {
             acceptance: {
               state: acceptanceBefore,
-              maxNewTests: ACCEPTANCE_TESTS_PER_AUTHOR_ROUND,
+              maxNewTests: this.guardrails.acceptanceTestsPerRound,
               ...(run.verifyCommand?.trim() ? { verifyCommand: run.verifyCommand.trim() } : {})
             }
           }
@@ -1896,7 +1908,7 @@ export class AgentLoopService {
       let unproven = merged.unproven
       await this.writeScreens(root, inventory)
       coverageSummary = summarizeCoverage(inventory, run.id, { unproven })
-      for (let i = 0; i < COVERAGE_LIMITS.maxContinuationsPerRound; i++) {
+      for (let i = 0; i < Math.min(guard.coverageRevisits, COVERAGE_LIMITS.maxContinuationsPerRound * 3); i++) {
         if (coverageSummary.unvisited.length === 0 || execRes.timedOut || signal.aborted) break
         coverageContinued = true
         const missing = new Set(coverageSummary.unvisited)
@@ -1908,7 +1920,8 @@ export class AgentLoopService {
           screens: inventory.screens.filter((sc) => missing.has(sc.id)),
           unproven,
           screensDir: screensDirRel,
-          resultFile: contResultFile
+          resultFile: contResultFile,
+          fullPageScreenshots: guard.fullPageScreenshots
         })
         await this.writeStepPrompt(root, contPromptFile, contPrompt)
         this.startLiveLog(run.id, roundObj.round, 'reviewer', roleCfg.agent, roleCfg.model, this.now().toISOString(), {
@@ -2222,7 +2235,8 @@ export class AgentLoopService {
     const maxPerRound = run.maxFindingsPerRound ?? AGENT_LOOP_LIMITS.defaultFindingsPerRound
     // 受け入れテスト先行: これから通すテストを先に枠へ入れ、残った枠だけを通常の指摘に使う
     const accState = run.loopMode === 'acceptance-first' && source !== 'security' ? await this.readAcceptance(root) : null
-    const accWork = accState ? selectAcceptanceWork(accState).slice(0, Math.max(1, maxPerRound)) : []
+    const accMaxAttempts = this.guardrails.acceptanceMaxAttempts
+    const accWork = accState ? selectAcceptanceWork(accState, accMaxAttempts).slice(0, Math.max(1, maxPerRound)) : []
     const accFindings = findingsFromAcceptanceTests(accWork)
     const otherSlots = Math.max(0, maxPerRound - accWork.length)
     const batch = accWork.length > 0 && otherSlots === 0
@@ -2361,7 +2375,7 @@ export class AgentLoopService {
     let accResults: AcceptanceRunResult[] = []
     const accPassingBefore = accState ? summarizeAcceptance(accState).passing : 0
     // すでに通っていたテストも毎回流す（全体のゲートがそのテストを含まなくても、壊したらその場で気づけるように）
-    const accGuard = accState ? accState.tests.filter((t) => t.status === 'passing') : []
+    const accGuard = accState && this.guardrails.rerunPassingAcceptanceTests ? accState.tests.filter((t) => t.status === 'passing') : []
     let accRegressed: string[] = []
     const accProgress = (): { acceptanceProgress?: { before: number; after: number; total: number; regressed?: readonly string[] } } =>
       accState && accAfter && (accWork.length > 0 || accRegressed.length > 0)
@@ -2380,7 +2394,8 @@ export class AgentLoopService {
       accAfter = recordAcceptanceResults(accState, accResults, {
         countAttempt: !execRes.timedOut,
         now: this.now().toISOString(),
-        objections: accObjections
+        objections: accObjections,
+        maxAttempts: accMaxAttempts
       })
     }
     if (accState && accGuard.length > 0 && accStepUsable && gitChangedFiles.length > 0 && !signal.aborted) {
@@ -2405,7 +2420,8 @@ export class AgentLoopService {
     // 全か無かのロールバックは、最後の1箇所（テストの起動スクリプトなど）の失敗で1ラウンド分の正しい変更を捨ててしまう。
     let repairAttempted = false
     if (
-      qualityGate.regressionDetected && rollbackEnabled && gitMode !== 'off' && gitChangedFiles.length > 0
+      this.guardrails.repairBeforeRollback
+      && qualityGate.regressionDetected && rollbackEnabled && gitMode !== 'off' && gitChangedFiles.length > 0
       && (postVerifyGate || accRegressed.length > 0) && !execRes.timedOut && !quotaExhausted && !networkInterrupted && !signal.aborted
     ) {
       repairAttempted = true
@@ -2504,7 +2520,7 @@ export class AgentLoopService {
             const tail = accResults.find((r) => r.id === t.id && !r.ok)?.outputTail
             return { id: t.id, ok: false, ...(tail ? { outputTail: tail } : {}) }
           }),
-          { countAttempt: !execRes.timedOut, now: this.now().toISOString(), objections: accObjections }
+          { countAttempt: !execRes.timedOut, now: this.now().toISOString(), objections: accObjections, maxAttempts: accMaxAttempts }
         )
       }
     } else {
@@ -2919,6 +2935,7 @@ export class AgentLoopService {
       run.deterministicTools = latest.deterministicTools
       run.chromeReviewCadence = latest.chromeReviewCadence
       run.loopMode = latest.loopMode
+      this.guardrails = latest.guardrails
       run.efficiencyStrategy = latest.efficiencyStrategy || undefined
       if (latest.postImplementCommand) {
         run.postImplementCommand = latest.postImplementCommand
@@ -2956,13 +2973,23 @@ export class AgentLoopService {
   ): Promise<LoopPostCommandResult> {
     const first = await this.executeDeterministicGateOnce(root, rawCommand, signal, healthUrl)
     if (first.ok || signal.aborted) return first
-    const second = await this.executeDeterministicGateOnce(root, rawCommand, signal, healthUrl)
-    if (signal.aborted) return first
+    let last = first
+    let durationMs = first.durationMs
+    let retries = 0
+    while (retries < this.guardrails.gateRetries) {
+      const next = await this.executeDeterministicGateOnce(root, rawCommand, signal, healthUrl)
+      if (signal.aborted) return first
+      retries += 1
+      durationMs += next.durationMs
+      last = next
+      if (next.ok) break
+    }
+    if (retries === 0) return first
     return {
-      ...second,
-      durationMs: first.durationMs + second.durationMs,
-      retries: 1,
-      ...(second.ok ? { flaky: true } : {})
+      ...last,
+      durationMs,
+      retries,
+      ...(last.ok ? { flaky: true } : {})
     }
   }
 
@@ -3653,7 +3680,24 @@ export class AgentLoopService {
     })
   }
 
-  private async writeStepPrompt(root: string, relPath: string, prompt: string): Promise<void> {
+  /** config.json の guardrails を読み直す（失敗したら直前の値のまま） */
+  private async refreshGuardrails(root: string): Promise<LoopGuardrails> {
+    try {
+      this.guardrails = (await this.readConfig(root)).guardrails
+    } catch { /* 直前の値を使う */ }
+    return this.guardrails
+  }
+
+  private async writeStepPrompt(root: string, relPath: string, rawPrompt: string): Promise<void> {
+    // ステップの直前に最新のガードレールを読み、保存する依頼文にも同じものを当てる（ファイルを読ませる実行方式でも効くように）
+    await this.refreshGuardrails(root)
+    const fileName = relPath.split('/').pop() ?? ''
+    const role: GuardrailRole | null = fileName.startsWith('reviewer') ? 'reviewer'
+      : fileName.startsWith('main') ? 'main'
+        : fileName.startsWith('implementer') ? 'implementer'
+          : fileName.startsWith('security') ? 'security'
+            : null
+    const prompt = role ? applyPromptGuardrails(rawPrompt, role, this.guardrails) : rawPrompt
     try {
       const full = join(root, ...relPath.split('/'))
       const dir = join(root, ...relPath.split('/').slice(0, -1))

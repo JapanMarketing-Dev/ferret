@@ -23,6 +23,7 @@ import {
   type LoopScreenInventory,
   type ReportedScreen
 } from './agentLoopCoverage'
+import { DEFAULT_LOOP_GUARDRAILS, sanitizeLoopGuardrails, type LoopGuardrails } from './agentLoopGuardrails'
 
 /**
  * 自律マルチエージェント・ループ（メイン Agent 統括 × サブエージェントによる Chrome レビュー → 精査 → 実装 → 再レビュー）。
@@ -229,6 +230,8 @@ export interface AgentLoopConfig {
   lockValuesWithDeterministicTests: boolean
   /** ネイティブ決定論ツール群（セキュリティ・性能・品質: gitleaks / osv-scanner / semgrep / trivy / lighthouse / oxlint・biome） */
   deterministicTools: LoopDeterministicToolsConfig
+  /** 実行中に変えられるガードレール（各ステップの直前に読み直す。ferret-agent-loop skill から書き換える） */
+  guardrails: LoopGuardrails
   /** より速く的確に価値を上げるための実行方針・優先順位ルール（保存して毎ラウンド全 Agent へ渡す） */
   efficiencyStrategy: string
   /**
@@ -782,7 +785,7 @@ export const RECOMMENDED_EFFICIENCY_STRATEGY = [
   '3. 【小さく確実に着地させる】同じ原因から出る症状だけを1件にまとめ、無関係な課題を1件に抱き合わせない。1ラウンドは最大3件・変更40ファイル程度を目安にし、1件ずつ仕上げてテストを通してから次へ進む（溢れた分は知識ベースのフロンティアへ）。旧資産を「テストが依存しているから」残さない。',
   '3.5. 【ゲートを揺らさない】検証コマンドは外部通信・毎回の再ビルドに依存させない。ゲートが製品と無関係な理由で落ちると1ラウンドの成果が全部ロールバックされるので、揺れるゲートの修理は製品の指摘より先に行う。旧モデルで保存された古いデータが原因の症状は、画面ごとに直さず「データの正規化＋状態別のクリーンな Seed」1件で片づける。',
   '4. 【全体を見る】批判的レビュー Agent は実装側の主張を見ず、修正箇所の隣の画面・同じ値を出す全画面・同じ汎用パターン（正規表現判定・一覧内の1件ずつ問い合わせ）への波及、画面の重さ（ナビ項目数・タブ数・警告帯）のベンチマーク比、確認できなかった動的フロー（0件の初回導線・中核パイプライン・決済・AI応答）を毎回報告する。',
-  '5. 【確認手段は安く確実なものから】成否と退行は、それを確実に捕まえられる最も安い決定論テスト（単体・結合→画面をまたぐ流れは E2E）で固定する。Chrome は人間目線の違和感とベンチマーク差に使い、指摘には `screens/` のスクショを1対1で添付する。'
+  '5. 【確認手段は安く確実なものから】成否と退行は、それを確実に捕まえられる最も安い決定論テスト（単体・結合→画面をまたぐ流れは E2E）で固定する。Chrome では毎回、全画面・全機能を開いて操作し（一部の画面だけ見て終わらせない。ページは下までスクロールして全体を見る）、人間目線の違和感とベンチマーク差を見る。指摘には `screens/` のスクショを1対1で添付する。'
 ].join('\n')
 
 /** これまでの版が「推奨を適用」で書き込んだ既定方針の見出し。保存済みの方針が既定のままかを見分けるために使う */
@@ -844,6 +847,7 @@ export const DEFAULT_AGENT_LOOP_CONFIG: AgentLoopConfig = {
   lockValuesWithDeterministicTests: true,
   deterministicTools: { ...DEFAULT_DETERMINISTIC_TOOLS },
   efficiencyStrategy: '',
+  guardrails: DEFAULT_LOOP_GUARDRAILS,
   loopMode: 'acceptance-first',
   executionMode: 'auto',
   securityMode: 'off',
@@ -1259,6 +1263,7 @@ export function sanitizeAgentLoopConfig(raw: unknown): AgentLoopConfig {
     lockValuesWithDeterministicTests,
     deterministicTools,
     efficiencyStrategy,
+    guardrails: sanitizeLoopGuardrails(r.guardrails),
     loopMode,
     executionMode,
     securityMode,
@@ -2629,7 +2634,7 @@ export function buildReviewerPrompt(input: {
   /** 受け入れテスト先行モード: レビュー Agent に受け入れテストと確認事項を書かせる */
   acceptance?: { state: LoopAcceptanceState; maxNewTests: number; verifyCommand?: string }
   /** 全画面の確認: Ferret が持つ画面の一覧と照合する */
-  coverage?: { inventory: LoopScreenInventory; runId: string; screensDir: string }
+  coverage?: { inventory: LoopScreenInventory; runId: string; screensDir: string; fullPageScreenshots?: boolean }
 }): string {
   const { acceptance, coverage } = input
   const {
@@ -2670,14 +2675,14 @@ export function buildReviewerPrompt(input: {
     goal || DEFAULT_AGENT_LOOP_PROMPT,
     '',
     ...formatHumanValuesBlock(systemValueStatement, valueRequirements),
-    ...(coverage ? formatCoveragePromptBlock(coverage.inventory, { runId: coverage.runId, screensDir: coverage.screensDir }) : []),
+    ...(coverage ? formatCoveragePromptBlock(coverage.inventory, { runId: coverage.runId, screensDir: coverage.screensDir, ...(coverage.fullPageScreenshots === false ? { fullPageScreenshots: false } : {}) }) : []),
     ...(acceptance ? formatAcceptanceAuthorBlock(acceptance.state, { maxNewTests: acceptance.maxNewTests, ...(acceptance.verifyCommand ? { verifyCommand: acceptance.verifyCommand } : {}) }) : []),
     ...formatKnowledgePromptBlock(knowledge, 'critic'),
     ...formatEfficiencyStrategyBlock(efficiencyStrategy),
     ...(useChrome
       ? [
           '## Adversarial Human-Proxy Chrome Inspection (CONCEPT CRITIC — ANTI-LOCAL-OPTIMIZATION)',
-          '- **Functional & unit/E2E verification is handled by the deterministic test suite (`npx e2e run --strict-cache` / unit tests)**, NOT by slow manual clicking of trivial cases.',
+          '- **Functional & unit/E2E verification is handled by the deterministic test suite (`npx e2e run --strict-cache` / unit tests)**, so you do not need to re-prove each fix by hand. **That never reduces which screens you open**: you still open and operate every screen and feature of the running app in every full review.',
           '- Your role in **Live Chrome (`--chrome`)** is to act as a **ruthless, independent human buyer & concept critic** hunting for: (1) concept/promise contradictions across screens (e.g. old vs new pricing/copy mismatch), (2) UX discomfort (違和感), dead-end UIs, confusing hierarchy, (3) **regressions of Verified Invariants** in the Exploration Knowledge Base (fixing Screen A must NEVER break Screen B!), and (4) **Unexplored Frontier** screens/flows not yet inspected.',
           '- **DO NOT STOP AT THE TOP/LANDING PAGE**: explore logged-in/post-action flows and compare logged-in benchmark screens concisely and decisively.',
           ''
@@ -2690,7 +2695,7 @@ export function buildReviewerPrompt(input: {
     '- **Balance and subtraction**: compare the weight of primary screens with the benchmarks (sidebar items, settings tabs, cards/banners above the fold, steps before the core action). Additive bloat and guardrails that leave the user blocked with no available action are value regressions, not polish.',
     '- **Dynamic flows before static screens**: prefer state transitions over re-inspecting the same seed records — first-run with zero items, the core pipeline end to end, plan/billing changes, the AI answer path. Vary the data state instead of over-fitting to fixed audit fixtures.',
     '- **Stale data vs code**: when a screen shows values from records saved under an abandoned model (old invoices, stored reason text, legacy flags), say so. The finding is "normalize the stored data and rebuild a clean deterministic seed covering each persona/state", not one patch per screen that happens to display it.',
-    '- **Spend time where it changes the verdict**: do not re-inspect screens already verified and untouched since the last round. Cover what changed, what the frontier queue lists, and flows never exercised.',
+    '- **Breadth is fixed, depth is where you choose**: every screen is opened in every full review (see Full Screen Coverage). Spend the extra depth — varied data states, edge inputs, cross-screen comparisons — on what changed, what the frontier queue lists, and flows never exercised.',
     '- **Coverage honesty**: list every core flow you could not actually exercise in `uncheckedAreas` ("area — why not — what would make it checkable"). Unchecked is never reported as OK.',
     '',
     ...(requireFindingScreenshots

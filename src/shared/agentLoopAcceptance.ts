@@ -339,14 +339,15 @@ export function answerAcceptanceQuestion(
 export function applyQuestionDefaults(
   state: LoopAcceptanceState,
   currentRound: number,
-  now: string
+  now: string,
+  afterRounds: number = ACCEPTANCE_LIMITS.questionDefaultAfterRounds
 ): { state: LoopAcceptanceState; defaulted: string[] } {
   const defaulted: string[] = []
   const questions = state.questions.map((q) => {
     if (q.answer) return q
     // ラウンド番号は実行ごとに1から数え直す。前の実行で聞いたまま答えが無いものは、十分待ったとみなす
-    const waited = currentRound >= q.askedRound ? currentRound - q.askedRound : ACCEPTANCE_LIMITS.questionDefaultAfterRounds
-    if (waited < ACCEPTANCE_LIMITS.questionDefaultAfterRounds) return q
+    const waited = currentRound >= q.askedRound ? currentRound - q.askedRound : afterRounds
+    if (waited < afterRounds) return q
     defaulted.push(q.id)
     return { ...q, answer: q.options[q.recommended] ?? q.options[0]!, answeredAt: now, answeredBy: 'default' as const }
   })
@@ -354,8 +355,8 @@ export function applyQuestionDefaults(
 }
 
 /** いま実装 Agent に通させるテスト（これから通す・保留でない・試行上限に達していない） */
-export function selectAcceptanceWork(state: LoopAcceptanceState): LoopAcceptanceTest[] {
-  return state.tests.filter((t) => t.status === 'pending' && t.attempts < ACCEPTANCE_LIMITS.maxAttempts)
+export function selectAcceptanceWork(state: LoopAcceptanceState, maxAttempts: number = ACCEPTANCE_LIMITS.maxAttempts): LoopAcceptanceTest[] {
+  return state.tests.filter((t) => t.status === 'pending' && t.attempts < maxAttempts)
 }
 
 export interface AcceptanceRunResult {
@@ -372,8 +373,9 @@ export interface AcceptanceRunResult {
 export function recordAcceptanceResults(
   state: LoopAcceptanceState,
   results: readonly AcceptanceRunResult[],
-  opts: { countAttempt: boolean; now: string; objections?: Readonly<Record<string, string>> }
+  opts: { countAttempt: boolean; now: string; objections?: Readonly<Record<string, string>>; maxAttempts?: number }
 ): LoopAcceptanceState {
+  const maxAttempts = opts.maxAttempts ?? ACCEPTANCE_LIMITS.maxAttempts
   const byId = new Map(results.map((r) => [r.id, r]))
   return refreshAcceptanceHolds({
     ...state,
@@ -397,7 +399,7 @@ export function recordAcceptanceResults(
       }
       if (t.status === 'on_hold') return base
       // 実装 Agent が具体的な異議を出したテストは、上限を待たずにレビュー Agent へ戻す
-      return { ...base, status: attempts >= ACCEPTANCE_LIMITS.maxAttempts || objection ? ('disputed' as const) : ('pending' as const) }
+      return { ...base, status: attempts >= maxAttempts || objection ? ('disputed' as const) : ('pending' as const) }
     })
   })
 }

@@ -207,7 +207,7 @@ export function summarizeCoverage(
 /** レビュー Agent へ渡す節（全画面の一覧を作り、全部を見て、スクショで示す） */
 export function formatCoveragePromptBlock(
   inventory: LoopScreenInventory,
-  ctx: { runId: string; screensDir: string }
+  ctx: { runId: string; screensDir: string; fullPageScreenshots?: boolean }
 ): string[] {
   const live = inventory.screens.filter((s) => !s.removed)
   const sum = summarizeCoverage(inventory, ctx.runId)
@@ -217,6 +217,10 @@ export function formatCoveragePromptBlock(
     'Looking at part of the app and reporting on that part is not a review. Ferret keeps the inventory of every screen and counts a screen as reviewed only when you return it in `screenInventory` with a screenshot file that exists.',
     '- **Build and maintain the complete inventory first**: read the router / navigation / tab definitions in the code AND click through every menu. One entry per distinct view: every route, every tab inside a page, every modal or drawer with its own content, and every role or data state that changes what is shown (signed-out, new user with no data, sample, paid, admin). Add entries that are missing below; mark entries that no longer exist with `"removed": true`.',
     `- **Visit every entry in this review**, including the ones that look unrelated to this round\'s topic. For each one save a screenshot under \`${ctx.screensDir}/\` and put that file path in the entry\'s \`screenshot\`.`,
+    ...(ctx.fullPageScreenshots !== false
+      ? ['- **Capture the whole page, not one viewport**: scroll each screen to the bottom and read all of it. Use a full-page capture when the tool has one; otherwise save one screenshot per scroll position (`name-1.jpg`, `name-2.jpg`, …) and put the first in `screenshot`. Content below the fold is part of the screen.']
+      : []),
+    '- **A stale or broken local app is not a reason to stop touring**: if the running app looks older than the code, or a screen errors, report that as a finding and still visit every remaining screen. Do not switch to reading code instead of opening the screens — code reading is in addition to the tour, never a replacement.',
     '- "Lower priority", "out of scope this round" and "no time" are not reasons to skip a screen. The only acceptable reason is a technical blocker (needs 2FA, a real payment, an external account): set `"visited": false` with `blockedBy` saying exactly what would unblock it, and also list it in `uncheckedAreas`.',
     '- If you return with screens neither visited nor blocked, Ferret sends you back for exactly those screens before the round continues.',
     live.length > 0
@@ -254,6 +258,7 @@ export function buildCoverageContinuationPrompt(input: {
   unproven: readonly string[]
   screensDir: string
   resultFile?: string
+  fullPageScreenshots?: boolean
 }): string {
   const list = input.screens.slice(0, COVERAGE_LIMITS.maxContinuationScreens)
   return [
@@ -269,6 +274,7 @@ export function buildCoverageContinuationPrompt(input: {
     '',
     '## Rules',
     `- Open each screen, operate its main controls, and save a screenshot under \`${input.screensDir}/\`. A screen counts only with an existing screenshot file.`,
+    ...(input.fullPageScreenshots !== false ? ['- Scroll each screen to the bottom; capture the full page or one screenshot per scroll position.'] : []),
     '- Report real problems you see on these screens as findings (same rules as the main review: root cause, concrete evidence, screenshot).',
     '- A screen you truly cannot open for a technical reason gets `"visited": false` and a `blockedBy` that says what would unblock it. Priority and time are not reasons.',
     '',

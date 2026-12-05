@@ -30,7 +30,7 @@ export function isAgentLoopSkill(text: string): boolean {
 export function renderAgentLoopSkill(version: string): string {
   return `---
 name: ${AGENT_LOOP_SKILL_NAME}
-description: Configure, brainstorm, and drive Ferret's Agent Loop (the 3-agent autonomous value-improvement loop: Main Manager Agent + Chrome Review Subagent + Implementation Subagent) directly from the terminal. Use when the human wants to brainstorm and define what value this system must deliver ("このシステムの価値を定義したい", "価値要件をセットして", "エージェントループに設定して"), add/update benchmark sites (including logged-in Chrome exploration notes), choose Main / Review / Implement agents & models, edit the recurring loop prompt, inspect past run reports/findings, or carry human feedback forward after a long autonomous run ("このフィードバックを踏襲して次のループを回したい"). Ferret reloads changes to ${AGENT_LOOP_CONFIG_FILE} and ${AGENT_LOOP_LESSONS_FILE} live in the Agent Loop tab.
+description: Configure, brainstorm, and drive Ferret's Agent Loop (the 3-agent autonomous value-improvement loop: Main Manager Agent + Chrome Review Subagent + Implementation Subagent) directly from the terminal. Use when the human wants to brainstorm and define what value this system must deliver ("このシステムの価値を定義したい", "価値要件をセットして", "エージェントループに設定して"), add/update benchmark sites (including logged-in Chrome exploration notes), choose Main / Review / Implement agents & models, edit the recurring loop prompt, inspect past run reports/findings, carry human feedback forward after a long autonomous run ("このフィードバックを踏襲して次のループを回したい"), or watch a running loop and change how it behaves live through its guardrails without updating Ferret ("ループの動きを変えて", "ガードレールを変えて", "全画面を見るようにして", "なぜこうなったか調べて直して"). Ferret reloads changes to ${AGENT_LOOP_CONFIG_FILE} and ${AGENT_LOOP_LESSONS_FILE} live in the Agent Loop tab.
 ---
 
 ${AGENT_LOOP_SKILL_MARKER}
@@ -145,7 +145,63 @@ When the human reviews the results of a long run and gives follow-up feedback:
 3. Update \`systemValueStatement\` and \`valueRequirements\` in \`${AGENT_LOOP_CONFIG_FILE}\` to incorporate the human's new direction while keeping previously achieved quality bars intact.
 4. Keep changes valid JSON (no comments, no trailing commas) and never write plaintext API keys anywhere.
 
-## 5. Autonomous ADE Principle
+## 5. Watching a Running Loop and Steering It Live (guardrails)
+
+Ferret re-reads \`${AGENT_LOOP_CONFIG_FILE}\` at the start of every round **and again right before every agent step**. Changing the guardrails there changes the running loop from its next step on — no Ferret update, no restart, no need to stop the run. Use this whenever the human says the loop is doing the wrong thing (skipping screens, bundling too much, rolling back for the wrong reason, asking nothing, etc.).
+
+### Watch (read-only)
+
+- \`${AGENT_LOOP_RUNS_DIR}/<runId>.json\` — live state: \`status\`, \`currentRound\`, and per round \`review\` (\`verdict\`, \`coverage\`, \`uncheckedItems\`), \`triage\`, \`implement\` (\`summary\`, \`filesChanged\`, \`commitSha\`, \`timedOut\`), \`qualityGate\` (\`passed\`, \`regressionDetected\`, \`rolledBack\`, \`reason\`), \`acceptance\`, \`e2eSkippedChrome\`, \`gateSkippedReview\`, \`redoOfRound\`.
+- \`${AGENT_LOOP_DIR}/<runId>/round-<n>/<role>-prompt.md\` — the exact request each agent received (after guardrails were applied). Read this first when an agent behaves badly: the cause is usually a line in here.
+- \`${AGENT_LOOP_DIR}/<runId>/round-<n>/<role>.log\` — what the agent did. \`README.md\` in the same folder is the round summary.
+- \`${AGENT_LOOP_DIR}/screens.json\` — the inventory of every screen and when each was last reviewed with a screenshot. \`${AGENT_LOOP_DIR}/acceptance.json\` and \`questions.md\` — acceptance tests and open questions for the human.
+
+### Steer (write \`guardrails\` in \`${AGENT_LOOP_CONFIG_FILE}\`)
+
+Read the file, change only the keys you need inside \`"guardrails"\`, keep everything else, and write valid JSON. Omitted keys keep their defaults:
+
+\`\`\`json
+"guardrails": {
+  "fullScreenCoverage": true,
+  "coverageRevisits": 1,
+  "fullPageScreenshots": true,
+  "chromeSkipRequiresFullCoverage": true,
+  "gateRetries": 1,
+  "repairBeforeRollback": true,
+  "redoAfterRollback": true,
+  "adoptUncommittedWorkAtStart": true,
+  "acceptanceTestsPerRound": 5,
+  "acceptanceMaxAttempts": 3,
+  "questionDefaultAfterRounds": 2,
+  "rerunPassingAcceptanceTests": true,
+  "staleScreenCacheHours": 6,
+  "instructionsAll": "",
+  "instructionsReviewer": "",
+  "instructionsMain": "",
+  "instructionsImplementer": "",
+  "instructionsSecurity": "",
+  "promptRemove": [],
+  "promptReplace": []
+}
+\`\`\`
+
+- \`fullScreenCoverage\` — Ferret keeps the screen inventory and counts a screen as reviewed only with an existing screenshot; \`coverageRevisits\` (0–3) is how many times per round the reviewer is sent back for skipped screens; \`fullPageScreenshots\` requires scrolling to the bottom of each screen.
+- \`chromeSkipRequiresFullCoverage\` — never skip the Chrome review while the last real review left unreviewed screens or blind spots. (\`chromeReviewCadence\` and \`loopMode\` at the top level are also live.)
+- \`gateRetries\` (0–3) re-runs a failed verification command to absorb flakiness; \`repairBeforeRollback\` lets the implementer fix only the gate before everything is rolled back; \`redoAfterRollback\` restarts the same findings from the saved patch instead of re-reviewing.
+- \`adoptUncommittedWorkAtStart\` — commit uncommitted work found at the start of a run as a snapshot so later commits are self-contained.
+- \`acceptanceTestsPerRound\` (1–12), \`acceptanceMaxAttempts\` (1–10), \`questionDefaultAfterRounds\` (0–50; rounds to wait for the human before using the recommended option), \`rerunPassingAcceptanceTests\`.
+- \`instructionsAll\` / \`instructionsReviewer\` / \`instructionsMain\` / \`instructionsImplementer\` / \`instructionsSecurity\` — free text inserted at the top of that agent's request as **highest priority**. This is the main lever: write the correction the human just gave, in concrete terms (what to do, what never to do, how Ferret will check it).
+- \`promptRemove\` — each string (8+ characters) removes every built-in request line that contains it. \`promptReplace\` — \`[{ "find": "...", "with": "..." }]\` rewrites built-in wording. Copy the offending text from \`<role>-prompt.md\`. The output format block (\`<ferret_…>\`) is never changed.
+- Top-level keys that are also live for a running loop: \`maxFindingsPerRound\`, \`verifyCommand\`, \`postImplementCommand\`, \`chromeReviewCadence\`, \`loopMode\`, \`efficiencyStrategy\`, \`roles\`, \`rollbackOnRegression\`, \`enforceDeterministicGate\`.
+
+### How to use it
+
+1. When the human reports a problem with a run, first find the cause in that run's files (which prompt line, which gate result, which skipped step) — do not guess.
+2. Change the smallest guardrail that removes the cause, and tell the human exactly which key you changed, from what to what, and from which step it takes effect.
+3. Check the next \`<role>-prompt.md\` to confirm the change arrived, and the next round's result to confirm the behaviour changed. Revert a guardrail that did not help.
+4. A guardrail that proved useful across runs is worth reporting to the human as a candidate for Ferret's built-in default.
+
+## 6. Autonomous ADE Principle
 
 Maximize agent throughput: never block the human with unnecessary pre-build approval gates or speculative clarifying questions when you already have enough context to act cleanly. Execute, verify in the real running app, and iterate.
 `

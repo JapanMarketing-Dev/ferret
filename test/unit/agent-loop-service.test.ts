@@ -2715,4 +2715,72 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
     expect(review.coverage?.unvisited).toEqual(['/admin'])
     expect(review.uncheckedItems?.join('\n')).toContain('Screen /admin')
   }, 30_000)
+
+  it('ガードレールは実行中に config.json を書き換えるだけで次のステップから効く（依頼文への差し込み・削除、見に戻る回数、ゲートの流し直し）', async () => {
+    const { root, project } = await makeWorkspace()
+    const ok = (output: string) => ({ output, stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false })
+    const configPath = join(root, '.ferret', 'agent-loop', 'config.json')
+    const prompts: Record<string, string[]> = { reviewer: [], main: [], implementer: [] }
+    let gateCalls = 0
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => {},
+      emitLog: () => {},
+      discoverModels: async () => ({}),
+      runDeterministicTools: async () => [],
+      runDeterministicGate: async (_root, command) => {
+        gateCalls += 1
+        // 開始時のゲートだけ落ちる（流し直しが 0 回なら、そのまま失敗として扱われる）
+        return gateCalls === 1
+          ? { command, ok: false, exitCode: 1, durationMs: 5, outputTail: 'Tests  1 failed' }
+          : { command, ok: true, exitCode: 0, durationMs: 5, outputTail: 'Tests  1 passed' }
+      },
+      runner: async (opts) => {
+        prompts[opts.role]?.push(opts.prompt)
+        if (opts.role === 'reviewer') {
+          // レビューの途中で、ターミナルから実装 Agent 向けの指示を足す（次のステップから効く）
+          const cfg = JSON.parse(await readFile(configPath, 'utf8'))
+          cfg.guardrails.instructionsImplementer = 'LIVE-IMPLEMENTER-RULE: one file per change'
+          await writeFile(configPath, JSON.stringify(cfg))
+          return ok('<ferret_verdict>{"verdict":"ok","valueProofScore":95,"summary":"fine","findings":[],"screenInventory":[{"id":"/admin","visited":false}]}</ferret_verdict>')
+        }
+        if (opts.role === 'main') return ok('<ferret_triage>{"verdict":"ok","allHumanValuesSatisfied":true,"summary":"ok","acceptedFindings":[],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>')
+        return ok('<ferret_fix>{"summary":"Gate fixed","filesChanged":[]}</ferret_fix>')
+      }
+    })
+    await service.saveConfig({
+      guardrails: {
+        ...DEFAULT_AGENT_LOOP_CONFIG.guardrails,
+        gateRetries: 0,
+        coverageRevisits: 0,
+        instructionsReviewer: 'LIVE-REVIEWER-RULE: open every tab',
+        promptRemove: ['Root causes, not symptoms'],
+        promptReplace: [{ find: 'Coverage honesty', with: 'Coverage honesty (strict)' }]
+      }
+    })
+    await service.start({ goal: 'Live guardrails', useChrome: true, verifyCommand: 'npm test', maxRounds: 2, chromeReviewCadence: 'every-round', securityMode: 'off', gitCheckpointMode: 'off' })
+    const done = await waitForStatus(service, (s) => ['max_rounds', 'approved'].includes(s.runs[0]?.status ?? ''), 20_000)
+    const run = done.runs[0]!
+    // gateRetries: 0 → 1回落ちたらそのまま失敗（流し直さない）。Round 1 はレビューを飛ばしてゲートの修理へ
+    expect(run.rounds[0]!.gateSkippedReview).toBe(true)
+    expect(run.rounds[0]!.context.deterministicGate?.retries).toBeUndefined()
+    // 実装 Agent（Round 1）の時点では、まだ指示が足されていない
+    expect(prompts.implementer[0]).not.toContain('LIVE-IMPLEMENTER-RULE')
+    // レビュー Agent への差し込み・削除・置き換えが効いている
+    expect(prompts.reviewer[0]).toContain('Live operator guardrails')
+    expect(prompts.reviewer[0]).toContain('LIVE-REVIEWER-RULE: open every tab')
+    expect(prompts.reviewer[0]).not.toContain('Root causes, not symptoms')
+    expect(prompts.reviewer[0]).toContain('Coverage honesty (strict)')
+    expect(prompts.reviewer[0]).toContain('"verdict"')
+    // coverageRevisits: 0 → 見残しがあっても見に戻らせない（ただし承認はしない）
+    expect(prompts.reviewer).toHaveLength(1)
+    expect(run.rounds[1]!.review?.verdict).toBe('needs_changes')
+    // 保存された依頼文にも同じ内容が入っている
+    const saved = await readFile(join(root, ...run.rounds[1]!.review!.promptFile!.split('/')), 'utf8')
+    expect(saved).toContain('LIVE-REVIEWER-RULE: open every tab')
+    // レビューの途中で足した指示は、精査（main）には入らず、設定には残っている
+    expect(prompts.main[0] ?? '').not.toContain('LIVE-IMPLEMENTER-RULE')
+    expect((await service.getState()).config.guardrails.instructionsImplementer).toBe('LIVE-IMPLEMENTER-RULE: one file per change')
+  }, 30_000)
 })

@@ -41,8 +41,6 @@ import { assertContained, mkdirContained, readFileNoFollow, writeFileNoFollow } 
 import { ensureGitExclude } from '../sessions/gitexclude'
 
 const execFileAsync = promisify(execFile)
-/** これより古い画面キャッシュは、ラウンドの確認材料として渡さない */
-const STALE_SCREEN_CACHE_MS = 6 * 60 * 60 * 1000
 
 export interface LoopContextCollectorDeps {
   /** 内蔵ブラウザの見えているタブを撮影する（JPEG バイト列と URL/title）。撮れなければ null */
@@ -753,8 +751,11 @@ export async function collectLoopRoundContext(input: {
   includeErrorLogs: boolean
   includePreviousFeedback: boolean
   lessonsCount: number
+  /** これより古い画面キャッシュは、ラウンドの確認材料として渡さない（時間。既定 6） */
+  staleScreenCacheHours?: number
   deps: LoopContextCollectorDeps
 }): Promise<LoopRoundContext> {
+  const STALE_SCREEN_CACHE_MS = Math.max(0, input.staleScreenCacheHours ?? 6) * 60 * 60 * 1000
   const { root, projectId, projectName, runId, round, benchmarks, autoCaptureBenchmarks, includeErrorLogs, includePreviousFeedback, lessonsCount, deps } = input
   const collectedAt = new Date().toISOString()
   const roundDirRel = `${AGENT_LOOP_DIR}/${runId}/round-${round}`
