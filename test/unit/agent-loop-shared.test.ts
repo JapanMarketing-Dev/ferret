@@ -18,8 +18,10 @@ import {
   defaultModelForAgent,
   detectReviewStagnation,
   formatModelDisplay,
+  formatMorningSummaryMarkdown,
   isLoopRunning,
   isValidLoopRunId,
+  localHealthUrlFromTargets,
   mergeLoopLessons,
   modelsForAgent,
   normalizeGoalInput,
@@ -28,9 +30,12 @@ import {
   parseStepVerdict,
   parseStreamJsonLine,
   pickImplementerForRound,
+  roundStepArtifactPath,
   sanitizeAgentLoopConfig,
   sanitizeBenchmarkUrl,
-  sanitizeModelName
+  sanitizeLocalHealthUrl,
+  sanitizeModelName,
+  summarizeRunProgress
 } from '@shared/agentLoop'
 import { decodeCenterTab, encodeCenterTab } from '@shared/projectSession'
 
@@ -132,9 +137,13 @@ describe('エージェントループの既定値とサニタイズ', () => {
     expect(bms.every((b) => b.fromTarget)).toBe(true)
   })
 
-  it('設定の異常値（範囲外の回数・壊れた役割）を既定に丸め、parallel / useGoalCommand / useChrome を保持する', () => {
+  it('設定の異常値（範囲外の回数・壊れた役割）を既定に丸め、parallel / useGoalCommand / useChrome / 夜間オプションを保持する', () => {
     const cfg = sanitizeAgentLoopConfig({
-      maxRounds: 99,
+      maxRounds: 200,
+      maxDurationHours: 48,
+      gitCheckpointMode: 'commit',
+      healthCheckUrl: 'http://localhost:3000/health',
+      devServerCommand: 'pnpm dev',
       executionMode: 'supervised',
       securityMode: 'parallel',
       useGoalCommand: false,
@@ -144,7 +153,11 @@ describe('エージェントループの既定値とサニタイズ', () => {
         implementer: { agent: 'gemini', model: 'gemini-2.5-pro' }
       }
     })
-    expect(cfg.maxRounds).toBe(50)
+    expect(cfg.maxRounds).toBe(100)
+    expect(cfg.maxDurationHours).toBe(24)
+    expect(cfg.gitCheckpointMode).toBe('commit')
+    expect(cfg.healthCheckUrl).toBe('http://localhost:3000/health')
+    expect(cfg.devServerCommand).toBe('pnpm dev')
     expect(cfg.executionMode).toBe('supervised')
     expect(cfg.securityMode).toBe('parallel')
     expect(cfg.useGoalCommand).toBe(false)
@@ -156,6 +169,41 @@ describe('エージェントループの既定値とサニタイズ', () => {
     expect(cfg.roles.implementer.model).toBe('gemini-2.5-pro')
     expect(isLoopRunning('reviewing_and_security')).toBe(true)
     expect(isLoopRunning('triaging')).toBe(true)
+
+    // SSRF 防止: localhost 以外のヘルスチェック URL は必ず弾く
+    expect(sanitizeLocalHealthUrl('http://127.0.0.1:8797/')).toBe('http://127.0.0.1:8797/')
+    expect(sanitizeLocalHealthUrl('https://evil.example.com/')).toBe('')
+    expect(sanitizeLocalHealthUrl('file:///etc/passwd')).toBe('')
+    expect(localHealthUrlFromTargets([
+      { id: '1', label: 'Bench', url: 'https://linear.app', purpose: 'reference' },
+      { id: '2', label: 'Local', url: 'http://localhost:8797' }
+    ])).toBe('http://localhost:8797/')
+
+    const md = formatMorningSummaryMarkdown({
+      id: '20261205-000000-ab12',
+      projectId: 'p1',
+      projectName: 'DemoApp',
+      goal: 'Improve value',
+      status: 'time_limit',
+      createdAt: '2026-12-05T00:00:00.000Z',
+      updatedAt: '2026-12-05T10:00:00.000Z',
+      finishedAt: '2026-12-05T10:00:00.000Z',
+      currentRound: 2,
+      maxRounds: 30,
+      maxDurationHours: 10,
+      workingBranch: 'ferret/loop-20261205-000000-ab12',
+      executionMode: 'auto',
+      securityMode: 'off',
+      roles: DEFAULT_LOOP_ROLES,
+      benchmarks: [],
+      steeringNotes: [],
+      valueRequirements: [{ id: 'V1', text: 'Pricing aligned', status: 'verified', verifiedRound: 2 }],
+      rounds: []
+    })
+    expect(md).toContain('Agent Loop 成果レポート — DemoApp')
+    expect(md).toContain('10h 0m')
+    expect(md).toContain('ferret/loop-20261205-000000-ab12')
+    expect(md).toContain('V1')
   })
 
   it('runId と中央タブ agent-loop の検証', () => {
@@ -216,9 +264,72 @@ describe('判定のパースとプロンプト生成・教訓の蓄積', () => {
     expect(fallback.findings[0]?.category).toBe('security')
   })
 
-  it('<ferret_fix> の修正レポートをパースする', () => {
-    const fix = parseImplementReport('Done!\n<ferret_fix>{"summary":"Fixed crash","filesChanged":["src/app.ts"],"testsRun":"pnpm test:unit: 10 passed"}</ferret_fix>')
-    expect(fix).toEqual({ summary: 'Fixed crash', filesChanged: ['src/app.ts'], testsRun: 'pnpm test:unit: 10 passed' })
+  it('<ferret_fix> の修正レポート（completedItems / remainingItems 含む）をパースする', () => {
+    const fix = parseImplementReport('Done!\n<ferret_fix>{"summary":"Fixed crash","completedItems":["[F1] Fixed null deref"],"remainingItems":["[F2] Polish mobile"],"filesChanged":["src/app.ts"],"testsRun":"pnpm test:unit: 10 passed"}</ferret_fix>')
+    expect(fix).toEqual({
+      summary: 'Fixed crash',
+      filesChanged: ['src/app.ts'],
+      completedItems: ['[F1] Fixed null deref'],
+      remainingItems: ['[F2] Polish mobile'],
+      testsRun: 'pnpm test:unit: 10 passed'
+    })
+  })
+
+  it('検証対象・理解内容・ラウンド間の改善サマリー（解消した指摘・スコア変化・累計ファイル）を正しく算出する', () => {
+    const rev = parseStepVerdict(
+      '<ferret_verdict>{"verdict":"needs_changes","valueProofScore":48,"summary":"2 bugs","checkedScreens":["/","/pricing","Base44 dashboard"],"understandings":["Pricing page still shows legacy half-price copy"],"findings":[{"id":"F1","severity":"high","category":"value","title":"Update pricing copy","detail":"d"},{"id":"F2","severity":"medium","category":"ui","title":"Fix sidebar width","detail":"d"}]}</ferret_verdict>',
+      'reviewer'
+    )
+    expect(rev.checkedItems).toEqual(['/', '/pricing', 'Base44 dashboard'])
+    expect(rev.understandings).toEqual(['Pricing page still shows legacy half-price copy'])
+
+    const emptyCtx = { collectedAt: '', appShots: [], benchmarkShots: [], benchmarkUrls: [], errors: [], previousLessonsCount: 0, previousFeedbackSnippet: '', valueUseCaseSummary: '' }
+    const progress = summarizeRunProgress({
+      valueRequirements: [
+        { id: 'V1', text: 'Pricing', status: 'verified' },
+        { id: 'V2', text: 'Sidebar', status: 'failed' }
+      ],
+      rounds: [
+        {
+          round: 1,
+          startedAt: '',
+          context: emptyCtx,
+          review: {
+            role: 'reviewer', agent: 'claude', model: 'fable', verdict: 'needs_changes', valueProofScore: 48,
+            summary: '2 issues', findings: rev.findings, lessons: [], startedAt: '', finishedAt: '', durationMs: 10, exitCode: 0
+          },
+          implement: {
+            agent: 'antigravity', model: 'gemini-4-neon-high', summary: 'Updated pricing page',
+            filesChanged: ['src/pricing.tsx'], completedItems: ['[F1] Updated pricing'], startedAt: '', finishedAt: '', durationMs: 20, exitCode: 0
+          }
+        },
+        {
+          round: 2,
+          startedAt: '',
+          context: emptyCtx,
+          review: {
+            role: 'reviewer', agent: 'claude', model: 'fable', verdict: 'needs_changes', valueProofScore: 82,
+            summary: '1 issue left', findings: [rev.findings[1]!], lessons: [], startedAt: '', finishedAt: '', durationMs: 10, exitCode: 0
+          },
+          implement: {
+            agent: 'antigravity', model: 'gemini-4-neon-high', summary: 'Fixed sidebar',
+            filesChanged: ['src/sidebar.tsx', 'src/pricing.tsx'], startedAt: '', finishedAt: '', durationMs: 15, exitCode: 0
+          }
+        }
+      ]
+    })
+
+    expect(progress.firstScore).toBe(48)
+    expect(progress.latestScore).toBe(82)
+    expect(progress.scoreDelta).toBe(34)
+    expect(progress.firstFindings).toBe(2)
+    expect(progress.latestFindings).toBe(1)
+    expect(progress.resolvedTotal).toBe(1)
+    expect(progress.verifiedValues).toBe(1)
+    expect(progress.totalValues).toBe(2)
+    expect(progress.totalFilesTouched).toEqual(['src/pricing.tsx', 'src/sidebar.tsx'])
+    expect(progress.roundDeltas[1]!.resolvedFromPrevious).toEqual(['[F1] Update pricing copy'])
+    expect(roundStepArtifactPath('r1', 2, 'implementer-prompt.md')).toBe('.ferret/agent-loop/r1/round-2/implementer-prompt.md')
   })
 
   it('プロンプトにスクショ・ベンチマーク・エラーログ・前回の教訓・ステアリング指示が含まれる', () => {

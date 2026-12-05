@@ -35,6 +35,16 @@ export const LOOP_ROLES: readonly LoopRole[] = ['main', 'reviewer', 'implementer
 export type LoopExecutionMode = 'auto' | 'supervised'
 export type LoopExecutionEngine = 'terminal' | 'headless'
 export type LoopSecurityMode = 'on-approve' | 'parallel' | 'every-round' | 'off'
+export type LoopGitCheckpointMode = 'off' | 'commit' | 'branch'
+
+export interface LoopServerHealth {
+  url: string
+  ok: boolean
+  status?: number
+  restarted?: boolean
+  error?: string
+  checkedAt: string
+}
 
 export type ValueRequirementStatus = 'pending' | 'verified' | 'failed'
 
@@ -57,6 +67,7 @@ export type LoopStatus =
   | 'awaiting_approval'
   | 'approved'
   | 'max_rounds'
+  | 'time_limit'
   | 'stopped'
   | 'error'
 
@@ -105,8 +116,16 @@ export interface AgentLoopConfig {
   useMainAgentTriage: boolean
   /** terminal: 実ターミナル（PTY + xterm.js）でリアルタイム可視化＆介入可 / headless: 非対話ストリーム実行 */
   executionEngine: LoopExecutionEngine
-  /** 最大ループ回数（1〜50。既定 15） */
+  /** 最大ループ回数（1〜100。既定 30） */
   maxRounds: number
+  /** 長時間自律実行の最大時間（時間。0 は時間上限なし、1〜24。既定 10 時間） */
+  maxDurationHours: number
+  /** ラウンドごとの Git チェックポイント（branch: 専用安全ブランチ＋毎ラウンドコミット / commit: 現ブランチで毎ラウンドコミット / off: なし） */
+  gitCheckpointMode: LoopGitCheckpointMode
+  /** localhost 死活監視 URL（空ならプロジェクトのローカル確認先を自動検出） */
+  healthCheckUrl: string
+  /** localhost が落ちていたときに自動で再起動するコマンド（任意。例: pnpm dev） */
+  devServerCommand: string
   /** auto: 全価値達成・OK まで自動で回す / supervised: レビュー・監査ごとに人の確認を挟む */
   executionMode: LoopExecutionMode
   /** on-approve: レビュー OK 後に最後に1回監査 / parallel: 1レビューと3セキュリティを同時並列実行 / every-round: 毎ラウンド監査 / off: スキップ */
@@ -165,6 +184,15 @@ export interface LoopRoundContext {
   valueUseCaseSummary: string
   gitBranch?: string
   gitDiffStat?: string
+  /** ラウンド開始前（または実装後）の localhost 死活監視結果 */
+  serverHealth?: LoopServerHealth
+}
+
+export interface LoopDelegatedItem {
+  id: string
+  severity: LoopFindingSeverity
+  title: string
+  file?: string
 }
 
 export interface LoopStepResult {
@@ -177,13 +205,23 @@ export interface LoopStepResult {
   summary: string
   findings: LoopFinding[]
   lessons: string[]
+  /** 実際に検証した画面・機能・ベンチマークの一覧（人間が検証範囲を確認するため） */
+  checkedItems?: string[]
+  /** このステップで把握・理解したことの要点 */
+  understandings?: string[]
   startedAt: string
   finishedAt: string
   durationMs: number
   exitCode: number | null
   logFile?: string
+  /** このステップに渡した依頼プロンプトの相対パス */
+  promptFile?: string
+  /** このステップの JSON 結果ファイルの相対パス */
+  resultFile?: string
   /** レビューサブエージェントが書き出した Markdown レポートの相対パス（.ferret/agent-loop/.../review-report.md） */
   reportFile?: string
+  /** 時間上限に到達して途中結果で区切ったか */
+  timedOut?: boolean
   parseFallback?: boolean
 }
 
@@ -211,12 +249,20 @@ export interface LoopTriageResult {
   dismissedFindings: LoopDismissedFinding[]
   valueChecks: LoopValueCheck[]
   lessons: string[]
+  /** メイン Agent がコードや画面を照合して理解・判断した要点 */
+  understandings?: string[]
   triageReportFile?: string
+  /** メイン Agent に渡した依頼プロンプトの相対パス */
+  promptFile?: string
+  /** メイン Agent の JSON 結果ファイルの相対パス */
+  resultFile?: string
   startedAt: string
   finishedAt: string
   durationMs: number
   exitCode: number | null
   logFile?: string
+  /** 時間上限に到達して途中結果で区切ったか */
+  timedOut?: boolean
   parseFallback?: boolean
 }
 
@@ -225,14 +271,36 @@ export interface LoopImplementResult {
   model: string
   summary: string
   filesChanged: string[]
+  /** git status から検出した実変更ファイル一覧（途中区切り時や報告漏れ時も実差分を可視化） */
+  gitChangedFiles?: string[]
+  /** このラウンドで実際に改善・完了した項目 */
+  completedItems?: string[]
+  /** 次ラウンドへ持ち越した残課題 */
+  remainingItems?: string[]
+  /** この実装ステップへ依頼した指摘一覧（人間が依頼内容を即確認するため） */
+  delegatedFindings?: LoopDelegatedItem[]
+  /** 実装ステップへ渡した依頼要約 */
+  delegatedSummary?: string
   testsRun?: string
   gitDiffStat?: string
   gitDiffSnippet?: string
+  /** 完全な差分パッチファイル（.ferret/agent-loop/.../changes.diff） */
+  diffFile?: string
+  /** このラウンド後に作成した Git チェックポイントコミットの短縮 SHA */
+  commitSha?: string
+  /** このラウンドの Git コミットメッセージ */
+  commitMessage?: string
   startedAt: string
   finishedAt: string
   durationMs: number
   exitCode: number | null
   logFile?: string
+  /** 実装 Agent に渡した依頼プロンプトの相対パス */
+  promptFile?: string
+  /** 実装 Agent の JSON 結果ファイルの相対パス */
+  resultFile?: string
+  /** 時間上限に到達して途中変更を保持したまま次ラウンドへ進んだか */
+  timedOut?: boolean
   /** レビュー指摘が減らず代替 Agent へ自動切替して対応したか */
   escalated?: boolean
   /** 自動切替した理由（例: Findings did not decrease: 3 → 3） */
@@ -249,6 +317,8 @@ export interface LoopRound {
   triage?: LoopTriageResult
   implement?: LoopImplementResult
   security?: LoopStepResult
+  /** このラウンドで回復不能なエラーが発生した場合のメモ（連続失敗上限までは次ラウンドへ継続） */
+  error?: string
 }
 
 export interface LoopSteeringNote {
@@ -273,6 +343,22 @@ export interface LoopRun {
   finishedAt?: string
   currentRound: number
   maxRounds: number
+  /** 長時間自律実行の時間予算（時間。0 は無制限） */
+  maxDurationHours?: number
+  /** 時間予算の終了予定時刻（ISO 文字列） */
+  deadlineAt?: string
+  gitCheckpointMode?: LoopGitCheckpointMode
+  /** ループ開始時のブランチとコミット SHA（朝の比較・巻き戻し用） */
+  startBranch?: string
+  startCommit?: string
+  /** gitCheckpointMode === 'branch' で作成した安全ブランチ名 */
+  workingBranch?: string
+  healthCheckUrl?: string
+  devServerCommand?: string
+  /** 朝に1枚で振り返れる成果レポート（.ferret/agent-loop/<runId>/summary.md） */
+  summaryFile?: string
+  /** 実行中に OS スリープ防止（Wake Lock）が有効か */
+  wakeLockActive?: boolean
   executionMode: LoopExecutionMode
   securityMode: LoopSecurityMode
   useGoalCommand?: boolean
@@ -336,21 +422,28 @@ export interface AgentLoopState {
   ferretFeedback?: FerretFeedbackOverview
   /** グローバル設定（Settings.agentLoopPrompt）に保存された固定プロンプト（未設定時は DEFAULT_AGENT_LOOP_PROMPT） */
   defaultPrompt?: string
+  /** 設定の skipPermissions が有効か（夜間無人実行での確認プロンプト停止を警告するため） */
+  skipPermissions?: boolean
 }
 
 export const AGENT_LOOP_LIMITS = {
   minRounds: 1,
-  maxRounds: 50,
+  maxRounds: 100,
+  minDurationHours: 0,
+  maxDurationHours: 24,
   maxBenchmarks: 12,
   maxGoalChars: 4000,
   maxSystemValueChars: 12_000,
   maxValueRequirements: 40,
   maxValueReqChars: 400,
   maxSteeringChars: 2000,
+  maxDevCommandChars: 300,
   maxRunsStored: 30,
-  maxRunBytes: 4 * 1024 * 1024,
+  maxRunBytes: 16 * 1024 * 1024,
   maxLiveLogChars: 24_000,
   maxDiffChars: 16_000,
+  maxDiffFileChars: 128_000,
+  maxInlineDiffChars: 4_000,
   maxLessonsChars: 12_000
 } as const
 
@@ -374,7 +467,11 @@ export const DEFAULT_AGENT_LOOP_CONFIG: AgentLoopConfig = {
   continueUntilAllValuesMet: true,
   useMainAgentTriage: true,
   executionEngine: 'terminal',
-  maxRounds: 15,
+  maxRounds: 30,
+  maxDurationHours: 10,
+  gitCheckpointMode: 'branch',
+  healthCheckUrl: '',
+  devServerCommand: '',
   executionMode: 'auto',
   securityMode: 'off',
   useGoalCommand: true,
@@ -626,6 +723,35 @@ function hostLabel(url: string): string {
   }
 }
 
+/** localhost / 127.0.0.1 / ::1 だけを通す死活監視 URL サニタイザ（SSRF 防止） */
+export function sanitizeLocalHealthUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 500) return ''
+  try {
+    const u = new URL(trimmed)
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return ''
+    const host = u.hostname.toLowerCase()
+    if (host !== 'localhost' && host !== '127.0.0.1' && host !== '::1' && host !== '[::1]') return ''
+    u.username = ''
+    u.password = ''
+    return u.toString()
+  } catch {
+    return ''
+  }
+}
+
+/** プロジェクトの確認先から開発サーバーの localhost URL を自動推定する */
+export function localHealthUrlFromTargets(targets: readonly ProjectTarget[] | undefined): string {
+  if (!targets?.length) return ''
+  for (const target of targets) {
+    if (registeredPurpose(target) === 'reference') continue
+    const local = sanitizeLocalHealthUrl(target.url)
+    if (local) return local
+  }
+  return ''
+}
+
 export function sanitizeAgentLoopConfig(raw: unknown): AgentLoopConfig {
   if (!raw || typeof raw !== 'object') {
     return {
@@ -656,6 +782,18 @@ export function sanitizeAgentLoopConfig(raw: unknown): AgentLoopConfig {
   const executionEngine: LoopExecutionEngine = r.executionEngine === 'headless' ? 'headless' : 'terminal'
   const rawRounds = typeof r.maxRounds === 'number' && Number.isFinite(r.maxRounds) ? Math.round(r.maxRounds) : DEFAULT_AGENT_LOOP_CONFIG.maxRounds
   const maxRounds = Math.max(AGENT_LOOP_LIMITS.minRounds, Math.min(AGENT_LOOP_LIMITS.maxRounds, rawRounds))
+  const rawHours = typeof r.maxDurationHours === 'number' && Number.isFinite(r.maxDurationHours)
+    ? Math.round(r.maxDurationHours * 10) / 10
+    : DEFAULT_AGENT_LOOP_CONFIG.maxDurationHours
+  const maxDurationHours = Math.max(AGENT_LOOP_LIMITS.minDurationHours, Math.min(AGENT_LOOP_LIMITS.maxDurationHours, rawHours))
+  const gitCheckpointMode: LoopGitCheckpointMode =
+    r.gitCheckpointMode === 'off' || r.gitCheckpointMode === 'commit' || r.gitCheckpointMode === 'branch'
+      ? r.gitCheckpointMode
+      : DEFAULT_AGENT_LOOP_CONFIG.gitCheckpointMode
+  const healthCheckUrl = sanitizeLocalHealthUrl(r.healthCheckUrl)
+  const devServerCommand = typeof r.devServerCommand === 'string'
+    ? r.devServerCommand.replace(/[\r\n]+/g, ' ').trim().slice(0, AGENT_LOOP_LIMITS.maxDevCommandChars)
+    : ''
   const executionMode: LoopExecutionMode = r.executionMode === 'supervised' ? 'supervised' : 'auto'
   const securityMode: LoopSecurityMode =
     r.securityMode === 'on-approve' || r.securityMode === 'parallel' || r.securityMode === 'every-round' || r.securityMode === 'off'
@@ -678,6 +816,10 @@ export function sanitizeAgentLoopConfig(raw: unknown): AgentLoopConfig {
     useMainAgentTriage,
     executionEngine,
     maxRounds,
+    maxDurationHours,
+    gitCheckpointMode,
+    healthCheckUrl,
+    devServerCommand,
     executionMode,
     securityMode,
     useGoalCommand,
@@ -737,7 +879,7 @@ export function isLoopRunning(status: LoopStatus): boolean {
 }
 
 export function isLoopTerminal(status: LoopStatus): boolean {
-  return status === 'approved' || status === 'max_rounds' || status === 'stopped' || status === 'error'
+  return status === 'approved' || status === 'max_rounds' || status === 'time_limit' || status === 'stopped' || status === 'error'
 }
 
 /** 新しいループ実行 ID（YYYYMMDD-HHMMSS-<rand>） */
@@ -941,7 +1083,26 @@ export interface ParsedVerdict {
   summary: string
   findings: LoopFinding[]
   lessons: string[]
+  checkedItems: string[]
+  understandings: string[]
   parseFallback: boolean
+}
+
+function parseStringList(raw: unknown, maxItems = 30, maxLen = 280): string[] {
+  if (!Array.isArray(raw)) return []
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (out.length >= maxItems) break
+    if (typeof item !== 'string') continue
+    const clean = item.replace(/\s+/g, ' ').trim().slice(0, maxLen)
+    if (!clean) continue
+    const key = clean.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(clean)
+  }
+  return out
 }
 
 const SEVERITIES: readonly LoopFindingSeverity[] = ['critical', 'high', 'medium', 'low']
@@ -1044,7 +1205,9 @@ export function parseStepVerdict(output: string, role: 'reviewer' | 'security'):
     const lessons = Array.isArray(obj.lessons)
       ? obj.lessons.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim().slice(0, 300)).slice(0, 10)
       : []
-    return { verdict, ...(valueProofScore !== undefined ? { valueProofScore } : {}), summary, findings, lessons, parseFallback: false }
+    const checkedItems = parseStringList(obj.checkedScreens ?? obj.checkedItems ?? obj.verifiedScreens, 30, 260)
+    const understandings = parseStringList(obj.understandings ?? obj.keyFindings, 20, 320)
+    return { verdict, ...(valueProofScore !== undefined ? { valueProofScore } : {}), summary, findings, lessons, checkedItems, understandings, parseFallback: false }
   }
 
   // JSON が得られなかった場合：安全側（needs_changes）として1件の指摘に包む
@@ -1062,6 +1225,8 @@ export function parseStepVerdict(output: string, role: 'reviewer' | 'security'):
       }
     ],
     lessons: [],
+    checkedItems: [],
+    understandings: [],
     parseFallback: true
   }
 }
@@ -1189,6 +1354,7 @@ export interface ParsedTriage {
   dismissedFindings: LoopDismissedFinding[]
   valueChecks: LoopValueCheck[]
   lessons: string[]
+  understandings: string[]
   parseFallback: boolean
 }
 
@@ -1265,6 +1431,7 @@ export function parseMainTriage(
     const lessons = Array.isArray(obj.lessons)
       ? obj.lessons.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim().slice(0, 300)).slice(0, 10)
       : []
+    const understandings = parseStringList(obj.understandings ?? obj.keyDecisions, 20, 320)
 
     return {
       verdict,
@@ -1274,6 +1441,7 @@ export function parseMainTriage(
       dismissedFindings,
       valueChecks,
       lessons,
+      understandings,
       parseFallback: false
     }
   }
@@ -1288,6 +1456,7 @@ export function parseMainTriage(
     dismissedFindings: [],
     valueChecks: [],
     lessons: [],
+    understandings: [],
     parseFallback: true
   }
 }
@@ -1315,24 +1484,28 @@ export function applyValueChecks(
 export interface ParsedFixReport {
   summary: string
   filesChanged: string[]
+  completedItems: string[]
+  remainingItems: string[]
   testsRun?: string
 }
 
 /** Implementer の出力から `<ferret_fix>...</ferret_fix>`（または最後の段落）を取り出す */
 export function parseImplementReport(output: string): ParsedFixReport {
   const text = String(output ?? '').trim()
-  const obj = tryParseObject(extractTaggedJson(text, 'ferret_fix')) ?? tryParseObject(extractFencedJson(text))
+  const obj = tryParseObject(extractTaggedJson(text, 'ferret_fix')) ?? tryParseObject(extractFencedJson(text)) ?? tryParseObject(text)
   if (obj) {
     const summary = typeof obj.summary === 'string' && obj.summary.trim() ? obj.summary.trim().slice(0, 1500) : 'Changes applied.'
     const filesChanged = Array.isArray(obj.filesChanged)
       ? obj.filesChanged.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim().slice(0, 240)).slice(0, 100)
       : []
+    const completedItems = parseStringList(obj.completedItems ?? obj.fixedFindings ?? obj.improvements, 40, 280)
+    const remainingItems = parseStringList(obj.remainingItems ?? obj.deferredItems, 40, 280)
     const testsRun = typeof obj.testsRun === 'string' && obj.testsRun.trim() ? obj.testsRun.trim().slice(0, 500) : undefined
-    return { summary, filesChanged, ...(testsRun ? { testsRun } : {}) }
+    return { summary, filesChanged, completedItems, remainingItems, ...(testsRun ? { testsRun } : {}) }
   }
   const lines = text.split('\n').map((l) => l.trim()).filter(Boolean)
   const summary = lines.slice(-6).join('\n').slice(0, 1000) || 'Implementation step finished.'
-  return { summary, filesChanged: [] }
+  return { summary, filesChanged: [], completedItems: [], remainingItems: [] }
 }
 
 // ───────────────────────── プロンプト生成 ─────────────────────────
@@ -1523,6 +1696,15 @@ export function buildReviewerPrompt(input: {
     '',
     '## Runtime Error Logs (browser console / load failures / crashes)',
     formatErrorsBlock(context.errors),
+    ...(context.serverHealth
+      ? [
+          '',
+          '## Localhost Server Health Check',
+          context.serverHealth.ok
+            ? `- ${context.serverHealth.url} is UP (HTTP ${context.serverHealth.status ?? 200})${context.serverHealth.restarted ? ' — auto-restarted by Ferret' : ''}.`
+            : `- WARNING: ${context.serverHealth.url} is UNREACHABLE (${context.serverHealth.error || 'no response'}). Flag this as a critical runtime/build issue if the app failed to start.`
+        ]
+      : []),
     '',
     ...(context.valueUseCaseSummary ? ['## Value Use Cases (.ferret/value-usecases/)', context.valueUseCaseSummary, ''] : []),
     ...(context.gitDiffStat ? ['## Recent Git Changes', '```', context.gitDiffStat, '```', ''] : []),
@@ -1548,6 +1730,8 @@ export function buildReviewerPrompt(input: {
     '  "verdict": "ok" | "needs_changes",',
     '  "valueProofScore": 0-100,',
     '  "summary": "Concise overall evaluation of value proof and readiness",',
+    '  "checkedScreens": ["Every localhost screen/route/feature & benchmark screen you actually operated/verified"],',
+    '  "understandings": ["Key things you observed/understood about the current system quality and improvements since the previous round"],',
     '  "findings": [',
     '    {',
     '      "id": "F1",',
@@ -1649,6 +1833,7 @@ export function buildMainTriagePrompt(input: {
     '  "verdict": "ok" | "needs_changes",',
     '  "allHumanValuesSatisfied": true | false,',
     '  "summary": "Main agent decision: what goes to the implementer, what was dismissed/adjusted, and overall value status",',
+    '  "understandings": ["Key root causes verified in code and strategic decisions made for this round"],',
     '  "acceptedFindings": [',
     '    {',
     '      "id": "F1",',
@@ -1869,6 +2054,13 @@ export function buildImplementerPrompt(input: {
     '',
     '## Runtime Error Logs to Resolve',
     formatErrorsBlock(context.errors),
+    ...(context.serverHealth && !context.serverHealth.ok
+      ? [
+          '',
+          '## Localhost Server Health Warning (CRITICAL)',
+          `- ${context.serverHealth.url} was UNREACHABLE (${context.serverHealth.error || 'no response'}). Check for syntax/build/startup errors and ensure the app builds and serves cleanly.`
+        ]
+      : []),
     '',
     ...(lessons.trim() ? ['## Lessons from Previous Loops (avoid repeating past mistakes)', lessons.trim().slice(0, 3000), ''] : []),
     ...(context.previousFeedbackSnippet
@@ -1882,6 +2074,11 @@ export function buildImplementerPrompt(input: {
     '## Instructions',
     '1. Read the review report and relevant source files, then fix every finding and unfulfilled human value requirement cleanly at the root cause (no superficial patches).',
     '2. NEVER stop to ask the human questions or propose plans before editing — execute autonomously at full capability and verify everything.',
+    ...(findings.length > 8
+      ? [
+          `   - This round has ${findings.length} findings. Work in strict priority order (critical → high → medium → low). If completing all items in one pass would risk running out of time or leaving half-finished edits, cleanly finish and test the highest-impact cohesive batch, record completed items in \`completedItems\` and leftover items in \`remainingItems\`, and wrap up cleanly so the next round immediately verifies your progress and continues!`
+        ]
+      : []),
     '3. Run the project\'s typecheck / unit tests / build command if available to verify your changes do not break anything.',
     '4. Keep edits strictly scoped to this project. Do not leave debug artifacts or secrets.',
     ...(resultFile
@@ -1889,7 +2086,9 @@ export function buildImplementerPrompt(input: {
       : ['5. End your response with a single `<ferret_fix>` JSON block:']),
     '<ferret_fix>',
     '{',
-    '  "summary": "Short summary of all fixes made",',
+    '  "summary": "Short summary of all fixes made (what actually improved for users)",',
+    '  "completedItems": ["[F1] Concrete improvement completed and verified", "..."],',
+    '  "remainingItems": ["[F12] Left for next round (empty array if all done)"],',
     '  "filesChanged": ["path/to/file1.ts"],',
     '  "testsRun": "Command and result (e.g. pnpm test:unit: 42 passed)"',
     '}',
@@ -1956,6 +2155,223 @@ export function buildSecurityPrompt(input: {
     '}',
     '</ferret_verdict>'
   ].join('\n')
+}
+
+/** ラウンド内の生成ファイル（prompt / report / result / log）の標準相対パスを組み立てる */
+export function roundStepArtifactPath(runId: string, round: number, fileName: string): string {
+  return `${AGENT_LOOP_DIR}/${runId}/round-${round}/${fileName}`
+}
+
+export interface LoopRoundDelta {
+  round: number
+  score?: number
+  scoreDelta?: number
+  findingsCount?: number
+  findingsDelta?: number
+  /** 前ラウンドにはあったが今ラウンドで解消された指摘タイトル */
+  resolvedFromPrevious: string[]
+  filesChangedCount: number
+  completedItemsCount: number
+  implementSummary?: string
+  implementTimedOut?: boolean
+}
+
+export interface LoopRunProgressSummary {
+  firstScore?: number
+  latestScore?: number
+  scoreDelta?: number
+  firstFindings?: number
+  latestFindings?: number
+  resolvedTotal: number
+  totalFilesTouched: string[]
+  verifiedValues: number
+  totalValues: number
+  roundDeltas: LoopRoundDelta[]
+}
+
+function findingIdentityKey(f: Pick<LoopFinding, 'title' | 'file'>): string {
+  return `${f.title.trim().toLowerCase()}|${(f.file ?? '').trim().toLowerCase()}`
+}
+
+/**
+ * ラン全体の改善推移（スコア変化・指摘減少・解消した指摘・変更ファイル累計・価値要件進捗）を算出する。
+ * 人間が「結局どこが改善されたのか」を一目で把握するための純粋関数。
+ */
+export function summarizeRunProgress(run: Pick<LoopRun, 'rounds' | 'valueRequirements'>): LoopRunProgressSummary {
+  const roundDeltas: LoopRoundDelta[] = []
+  const allFiles = new Set<string>()
+  let firstScore: number | undefined
+  let latestScore: number | undefined
+  let prevScore: number | undefined
+  let firstFindings: number | undefined
+  let latestFindings: number | undefined
+  let prevFindingsCount: number | undefined
+  let prevRoundFindings: readonly LoopFinding[] = []
+  let resolvedTotal = 0
+
+  for (const r of run.rounds) {
+    const score = r.review?.valueProofScore
+    if (score !== undefined) {
+      if (firstScore === undefined) firstScore = score
+      latestScore = score
+    }
+    const effectiveFindings = r.triage ? r.triage.acceptedFindings : r.review?.findings
+    const findingsCount = effectiveFindings?.length
+    if (findingsCount !== undefined) {
+      if (firstFindings === undefined) firstFindings = findingsCount
+      latestFindings = findingsCount
+    }
+
+    const resolvedFromPrevious: string[] = []
+    if (prevRoundFindings.length > 0 && effectiveFindings !== undefined) {
+      const currentKeys = new Set(effectiveFindings.map((f) => findingIdentityKey(f)))
+      const currentTitles = new Set(effectiveFindings.map((f) => f.title.trim().toLowerCase()))
+      for (const prev of prevRoundFindings) {
+        if (!currentKeys.has(findingIdentityKey(prev)) && !currentTitles.has(prev.title.trim().toLowerCase())) {
+          resolvedFromPrevious.push(`[${prev.id}] ${prev.title}`)
+        }
+      }
+      resolvedTotal += resolvedFromPrevious.length
+    }
+
+    const implFiles = [
+      ...(r.implement?.filesChanged ?? []),
+      ...(r.implement?.gitChangedFiles ?? [])
+    ]
+    const roundFileSet = new Set<string>()
+    for (const f of implFiles) {
+      const clean = f.trim()
+      if (!clean) continue
+      roundFileSet.add(clean)
+      allFiles.add(clean)
+    }
+
+    roundDeltas.push({
+      round: r.round,
+      ...(score !== undefined ? { score } : {}),
+      ...(score !== undefined && prevScore !== undefined ? { scoreDelta: score - prevScore } : {}),
+      ...(findingsCount !== undefined ? { findingsCount } : {}),
+      ...(findingsCount !== undefined && prevFindingsCount !== undefined ? { findingsDelta: findingsCount - prevFindingsCount } : {}),
+      resolvedFromPrevious,
+      filesChangedCount: roundFileSet.size,
+      completedItemsCount: r.implement?.completedItems?.length ?? 0,
+      ...(r.implement?.summary ? { implementSummary: r.implement.summary } : {}),
+      ...(r.implement?.timedOut ? { implementTimedOut: true } : {})
+    })
+
+    if (score !== undefined) prevScore = score
+    if (findingsCount !== undefined) prevFindingsCount = findingsCount
+    if (effectiveFindings !== undefined) prevRoundFindings = effectiveFindings
+  }
+
+  const reqs = run.valueRequirements ?? []
+  const verifiedValues = reqs.filter((v) => v.status === 'verified').length
+
+  return {
+    ...(firstScore !== undefined ? { firstScore } : {}),
+    ...(latestScore !== undefined ? { latestScore } : {}),
+    ...(firstScore !== undefined && latestScore !== undefined && run.rounds.length > 1 ? { scoreDelta: latestScore - firstScore } : {}),
+    ...(firstFindings !== undefined ? { firstFindings } : {}),
+    ...(latestFindings !== undefined ? { latestFindings } : {}),
+    resolvedTotal,
+    totalFilesTouched: Array.from(allFiles),
+    verifiedValues,
+    totalValues: reqs.length,
+    roundDeltas
+  }
+}
+
+/**
+ * 長時間・夜間自律ループの結果を朝に1枚で把握できる成果レポート（summary.md）を生成する。
+ */
+export function formatMorningSummaryMarkdown(run: LoopRun): string {
+  const progress = summarizeRunProgress(run)
+  const startMs = Date.parse(run.createdAt)
+  const endMs = Date.parse(run.finishedAt || run.updatedAt)
+  const elapsedMin = Number.isFinite(startMs) && Number.isFinite(endMs)
+    ? Math.max(0, Math.round((endMs - startMs) / 60_000))
+    : 0
+  const elapsedText = elapsedMin >= 60
+    ? `${Math.floor(elapsedMin / 60)}h ${elapsedMin % 60}m`
+    : `${elapsedMin}m`
+
+  const lines: string[] = [
+    `# Agent Loop 成果レポート — ${run.projectName}`,
+    '',
+    `- **Run ID**: \`${run.id}\``,
+    `- **ステータス**: \`${run.status}\``,
+    `- **実行時間**: ${elapsedText}（開始: ${run.createdAt}${run.finishedAt ? ` / 終了: ${run.finishedAt}` : ''}）`,
+    `- **ラウンド数**: ${run.rounds.length} / ${run.maxRounds}${run.maxDurationHours ? `（時間予算: ${run.maxDurationHours}時間）` : ''}`,
+    ...(run.workingBranch ? [`- **作業ブランチ**: \`${run.workingBranch}\`${run.startBranch ? `（元ブランチ: \`${run.startBranch}\`${run.startCommit ? ` @ \`${run.startCommit.slice(0, 7)}\`` : ''}）` : ''}`] : []),
+    ...(progress.latestScore !== undefined
+      ? [`- **価値スコア推移**: ${progress.firstScore !== undefined && run.rounds.length > 1 ? `${progress.firstScore} → ${progress.latestScore}${progress.scoreDelta ? ` (${progress.scoreDelta > 0 ? '+' : ''}${progress.scoreDelta})` : ''}` : `${progress.latestScore}/100`}`]
+      : []),
+    ...(progress.latestFindings !== undefined
+      ? [`- **指摘件数推移**: ${progress.firstFindings !== undefined && run.rounds.length > 1 ? `${progress.firstFindings} → ${progress.latestFindings}` : `${progress.latestFindings}`}（累計解消: ${progress.resolvedTotal} 件）`]
+      : []),
+    `- **累計変更ファイル**: ${progress.totalFilesTouched.length} ファイル`,
+    ...(run.finalSummary ? [`- **総括**: ${run.finalSummary}`] : []),
+    ...(run.error ? [`- **エラー**: ${run.error}`] : []),
+    ''
+  ]
+
+  if (run.valueRequirements && run.valueRequirements.length > 0) {
+    lines.push(`## 人間が求める価値要件の達成状況 (${progress.verifiedValues}/${progress.totalValues})`, '')
+    for (const req of run.valueRequirements) {
+      const mark = req.status === 'verified' ? '✅' : req.status === 'failed' ? '❌' : '⬜'
+      const roundTag = req.verifiedRound ? ` (Round ${req.verifiedRound} 達成)` : ''
+      const note = req.lastNote ? ` — ${req.lastNote}` : ''
+      lines.push(`- ${mark} **${req.id}** [${req.status}]${roundTag}: ${req.text}${note}`)
+    }
+    lines.push('')
+  }
+
+  lines.push('## ラウンド別の検証・理解・依頼・改善ログ', '')
+  for (let i = 0; i < run.rounds.length; i++) {
+    const r = run.rounds[i]!
+    const delta = progress.roundDeltas[i]
+    const nextDelta = progress.roundDeltas[i + 1]
+    lines.push(`### Round ${r.round}`)
+    if (r.context.serverHealth) {
+      lines.push(`- **localhost 監視**: ${r.context.serverHealth.url} — ${r.context.serverHealth.ok ? 'OK' : `NG (${r.context.serverHealth.error || 'unreachable'})`}${r.context.serverHealth.restarted ? '（自動再起動済）' : ''}`)
+    }
+    if (r.review) {
+      lines.push(`- **① 検証 (${r.review.agent})**: ${r.review.summary}${r.review.valueProofScore !== undefined ? ` [Score ${r.review.valueProofScore}/100]` : ''}`)
+      if (r.review.checkedItems?.length) lines.push(`  - 検証対象: ${r.review.checkedItems.join(', ')}`)
+    }
+    if (r.triage) {
+      lines.push(`- **② 理解・判断 (${r.triage.agent})**: ${r.triage.summary}（採用 ${r.triage.acceptedFindings.length} 件 / 却下 ${r.triage.dismissedFindings.length} 件）`)
+      if (r.triage.understandings?.length) {
+        for (const u of r.triage.understandings.slice(0, 5)) lines.push(`  - 理解: ${u}`)
+      }
+    }
+    if (r.implement) {
+      const commitInfo = r.implement.commitSha ? ` [commit \`${r.implement.commitSha.slice(0, 7)}\`]` : ''
+      const partialInfo = r.implement.timedOut ? ' [時間区切り・途中保存]' : ''
+      lines.push(`- **③ 依頼 → ④ 改善 (${r.implement.agent})**${commitInfo}${partialInfo}: ${r.implement.summary}`)
+      if (r.implement.completedItems?.length) {
+        for (const c of r.implement.completedItems.slice(0, 8)) lines.push(`  - ✓ ${c}`)
+      }
+      if (r.implement.remainingItems?.length) {
+        lines.push(`  - 持ち越し: ${r.implement.remainingItems.slice(0, 5).join(' / ')}`)
+      }
+      const filesCount = new Set([...r.implement.filesChanged, ...(r.implement.gitChangedFiles ?? [])]).size
+      if (filesCount > 0) lines.push(`  - 変更ファイル数: ${filesCount}`)
+      if (r.implement.testsRun) lines.push(`  - テスト確認: ${r.implement.testsRun}`)
+    }
+    if (nextDelta?.resolvedFromPrevious.length) {
+      lines.push(`- **次ラウンドで解消確認**: ${nextDelta.resolvedFromPrevious.join(', ')}`)
+    }
+    if (delta?.resolvedFromPrevious.length && i > 0) {
+      lines.push(`- **前ラウンドから解消**: ${delta.resolvedFromPrevious.length} 件`)
+    }
+    if (r.error) {
+      lines.push(`- **ラウンドエラー**: ${r.error}`)
+    }
+    lines.push('')
+  }
+
+  return `${lines.join('\n').trimEnd()}\n`
 }
 
 // ───────────────────────── 教訓（lessons.md）の蓄積 ─────────────────────────

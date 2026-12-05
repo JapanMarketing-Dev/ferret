@@ -53,6 +53,7 @@ All files live inside the current project folder under \`${AGENT_LOOP_DIR}/\`:
 - \`${AGENT_LOOP_CONFIG_FILE}\` — Project Agent Loop configuration (system values, mandatory value requirements, benchmarks, 3-agent role/model choices, execution options). **Save this file and Ferret's Agent Loop UI updates immediately.**
 - \`${AGENT_LOOP_LESSONS_FILE}\` — Accumulated lessons and human feedback carried into every future loop.
 - \`${AGENT_LOOP_RUNS_DIR}/<runId>.json\` — Run history (rounds, verdicts, value verification status, steering notes).
+- \`${AGENT_LOOP_DIR}/<runId>/summary.md\` — Morning outcome summary report (value checklist, score trajectory, checkpoints, round-by-round progress).
 - \`${AGENT_LOOP_DIR}/<runId>/round-<n>/review-report.md\` — Full Chrome inspection Markdown report for round \`n\`.
 - \`${AGENT_LOOP_DIR}/<runId>/round-<n>/triage.md\` — Main Agent triage decision & value check report for round \`n\`.
 
@@ -99,7 +100,11 @@ Full schema of \`${AGENT_LOOP_CONFIG_FILE}\`:
   "continueUntilAllValuesMet": true,
   "useMainAgentTriage": true,
   "executionEngine": "terminal",
-  "maxRounds": 15,
+  "maxRounds": 30,
+  "maxDurationHours": 10,
+  "gitCheckpointMode": "branch",
+  "healthCheckUrl": "",
+  "devServerCommand": "",
   "executionMode": "auto",
   "securityMode": "off",
   "useGoalCommand": true,

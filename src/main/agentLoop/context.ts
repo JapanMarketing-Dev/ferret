@@ -6,10 +6,13 @@ import { promisify } from 'node:util'
 import {
   AGENT_LOOP_DIR,
   AGENT_LOOP_LIMITS,
+  sanitizeLocalHealthUrl,
   type FerretFeedbackOverview,
   type LoopBenchmarkSite,
   type LoopCapturedShot,
-  type LoopRoundContext
+  type LoopGitCheckpointMode,
+  type LoopRoundContext,
+  type LoopServerHealth
 } from '@shared/agentLoop'
 import type { BrowserErrorEntry } from '@shared/browserErrors'
 import { AGENT_SKILL_AGENTS, agentConfigDir } from '@shared/agentSkill'
@@ -61,8 +64,26 @@ async function hasGitMarker(root: string): Promise<boolean> {
   return false
 }
 
-/** プロジェクトの git 状態（ブランチ・diff stat・diff 本文）を安全に取得する */
-export async function readGitSnapshot(root: string): Promise<{ branch?: string; diffStat?: string; diffSnippet?: string }> {
+function parseGitStatusFiles(statusShort: string): string[] {
+  if (!statusShort.trim()) return []
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const rawLine of statusShort.split(/\r?\n/)) {
+    if (out.length >= 200) break
+    if (rawLine.length < 4) continue
+    let file = rawLine.slice(3).trim()
+    const renameIdx = file.indexOf(' -> ')
+    if (renameIdx >= 0) file = file.slice(renameIdx + 4).trim()
+    if (file.startsWith('"') && file.endsWith('"')) file = file.slice(1, -1)
+    if (!file || seen.has(file)) continue
+    seen.add(file)
+    out.push(file)
+  }
+  return out
+}
+
+/** プロジェクトの git 状態（ブランチ・diff stat・diff 本文・変更ファイル一覧）を安全に取得する */
+export async function readGitSnapshot(root: string): Promise<{ branch?: string; diffStat?: string; diffSnippet?: string; changedFiles?: string[] }> {
   if (!(await hasGitMarker(root))) return {}
   const git = await trustedGit(root).catch(() => null)
   if (!git) return {}
@@ -86,11 +107,156 @@ export async function readGitSnapshot(root: string): Promise<{ branch?: string; 
     run(['status', '--short'])
   ])
   const diffStat = [stat, untracked ? `Status:\n${untracked}` : ''].filter(Boolean).join('\n\n').slice(0, 4000)
-  const diffSnippet = diff ? diff.slice(0, AGENT_LOOP_LIMITS.maxDiffChars) : undefined
+  const diffSnippet = diff ? diff.slice(0, AGENT_LOOP_LIMITS.maxDiffFileChars) : undefined
+  const changedFiles = parseGitStatusFiles(untracked)
   return {
     ...(branch ? { branch } : {}),
     ...(diffStat ? { diffStat } : {}),
-    ...(diffSnippet ? { diffSnippet } : {})
+    ...(diffSnippet ? { diffSnippet } : {}),
+    ...(changedFiles.length > 0 ? { changedFiles } : {})
+  }
+}
+
+/** localhost / 127.0.0.1 の開発サーバーの死活を確認する（SSRF 防止のためローカル限定） */
+export async function probeLocalHealth(rawUrl: string, timeoutMs = 5000): Promise<LoopServerHealth> {
+  const checkedAt = new Date().toISOString()
+  const url = sanitizeLocalHealthUrl(rawUrl)
+  if (!url) {
+    return { url: rawUrl, ok: false, error: 'Invalid or non-localhost URL', checkedAt }
+  }
+  const ac = new AbortController()
+  const timer = setTimeout(() => ac.abort(), timeoutMs)
+  timer.unref?.()
+  try {
+    const res = await fetch(url, { method: 'GET', redirect: 'follow', signal: ac.signal })
+    return {
+      url,
+      ok: res.status >= 200 && res.status < 500,
+      status: res.status,
+      ...(res.status >= 500 ? { error: `HTTP ${res.status}` } : {}),
+      checkedAt
+    }
+  } catch (err) {
+    return {
+      url,
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+      checkedAt
+    }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * 長時間自律ループ開始時の Git 安全ブランチ準備。
+ * - `.ferret/` は `.git/info/exclude` で確実に除外する
+ * - `mode === 'branch'` のとき、現在の未コミット変更を保持したまま `ferret/loop-<runId>` を切って安全に作業する
+ */
+export async function prepareGitCheckpointBranch(
+  root: string,
+  runId: string,
+  mode: LoopGitCheckpointMode
+): Promise<{ startBranch?: string; startCommit?: string; workingBranch?: string }> {
+  if (mode === 'off') return {}
+  if (!(await hasGitMarker(root))) return {}
+  const git = await trustedGit(root).catch(() => null)
+  if (!git) return {}
+  await ensureGitExclude(root).catch(() => undefined)
+  const run = async (args: string[]): Promise<string> => {
+    try {
+      const { stdout } = await execFileAsync(git, [...AUTOMATIC_GIT_CONFIG, ...args], {
+        cwd: root,
+        timeout: 8000,
+        maxBuffer: 1024 * 1024,
+        windowsHide: true
+      })
+      return stdout.trim()
+    } catch {
+      return ''
+    }
+  }
+  const [startBranch, startCommit] = await Promise.all([
+    run(['rev-parse', '--abbrev-ref', 'HEAD']),
+    run(['rev-parse', 'HEAD'])
+  ])
+  if (!startCommit) return {}
+  if (mode !== 'branch') {
+    return {
+      ...(startBranch ? { startBranch, workingBranch: startBranch } : {}),
+      startCommit
+    }
+  }
+  if (startBranch.startsWith('ferret/loop-')) {
+    return { startBranch, startCommit, workingBranch: startBranch }
+  }
+  const safeId = runId.replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 48)
+  const targetBranch = `ferret/loop-${safeId}`
+  try {
+    await execFileAsync(git, [...AUTOMATIC_GIT_CONFIG, 'checkout', '-b', targetBranch], {
+      cwd: root,
+      timeout: 8000,
+      windowsHide: true
+    })
+    return { startBranch, startCommit, workingBranch: targetBranch }
+  } catch {
+    // ブランチ作成に失敗してもループ自体は止めず、現ブランチのまま続行
+    return {
+      ...(startBranch ? { startBranch, workingBranch: startBranch } : {}),
+      startCommit
+    }
+  }
+}
+
+/**
+ * 1ラウンドの実装完了後に Git チェックポイントコミットを作成する。
+ * - GPG 署名プロンプトで夜間実行が止まらないよう `-c commit.gpgsign=false` を明示する
+ * - `.ferret/` は `.git/info/exclude` により常に除外される
+ */
+export async function createGitCheckpointCommit(
+  root: string,
+  round: number,
+  summary: string
+): Promise<{ sha?: string; message?: string }> {
+  if (!(await hasGitMarker(root))) return {}
+  const git = await trustedGit(root).catch(() => null)
+  if (!git) return {}
+  await ensureGitExclude(root).catch(() => undefined)
+  const run = async (args: string[]): Promise<{ ok: boolean; stdout: string }> => {
+    try {
+      const { stdout } = await execFileAsync(git, [...AUTOMATIC_GIT_CONFIG, ...args], {
+        cwd: root,
+        timeout: 15_000,
+        maxBuffer: 2 * 1024 * 1024,
+        windowsHide: true
+      })
+      return { ok: true, stdout: stdout.trim() }
+    } catch {
+      return { ok: false, stdout: '' }
+    }
+  }
+  const status = await run(['status', '--porcelain'])
+  if (!status.ok || !status.stdout) return {}
+
+  const added = await run(['add', '-A'])
+  if (!added.ok) return {}
+
+  const cleanSummary = summary.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 72) || 'checkpoint'
+  const message = `ferret(loop): round ${round} — ${cleanSummary}`
+  let committed = await run(['-c', 'commit.gpgsign=false', 'commit', '--no-verify', '-m', message])
+  if (!committed.ok) {
+    committed = await run([
+      '-c', 'commit.gpgsign=false',
+      '-c', 'user.name=Ferret Agent Loop',
+      '-c', 'user.email=ferret-loop@local',
+      'commit', '--no-verify', '-m', message
+    ])
+  }
+  if (!committed.ok) return {}
+  const shaRes = await run(['rev-parse', '--short', 'HEAD'])
+  return {
+    ...(shaRes.ok && shaRes.stdout ? { sha: shaRes.stdout } : {}),
+    message
   }
 }
 

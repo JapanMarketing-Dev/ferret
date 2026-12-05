@@ -22,7 +22,7 @@ import { loadDevDotEnv, type SttKeyStore } from './pipeline/stt/keys'
 import { captureTargetLabel, resolveCaptureTarget, sanitizeCaptureTarget, targetFromSource, targetSourceIds } from '@shared/captureTarget'
 import { mirrorSourceParam, windowOnDisplay } from '@shared/captureComposite'
 import { AGENT_SKILL_AGENTS, type AgentSkillAgent, type SkillContext } from '@shared/agentSkill'
-import { BrowserWindow, Menu, Notification, app, clipboard, dialog, ipcMain, nativeTheme, powerMonitor, safeStorage, shell, protocol, session } from 'electron'
+import { BrowserWindow, Menu, Notification, app, clipboard, dialog, ipcMain, nativeTheme, powerMonitor, powerSaveBlocker, safeStorage, shell, protocol, session } from 'electron'
 import { basename, dirname, join } from 'node:path'
 import type { IpcEventChannel, IpcEvents, IpcRequests } from '@shared/ipc'
 import type { AiVendor, LlmApiProvider, SttRemoteProvider } from '@shared/aiProviders'
@@ -1904,6 +1904,27 @@ function getAgentLoop(): AgentLoopService {
       orchestraFolderOf: (projectId) => currentOrchestra(currentSettings().projects, projectId)?.folderPath ?? null,
       globalOrchestraFolder: () => globalOrchestraFolder(),
       getProjects: () => currentSettings().projects,
+      acquireWakeLock: () => {
+        try {
+          const id = powerSaveBlocker.start('prevent-display-sleep')
+          return () => {
+            try {
+              if (powerSaveBlocker.isStarted(id)) powerSaveBlocker.stop(id)
+            } catch { /* 既に解除済み */ }
+          }
+        } catch {
+          try {
+            const id = powerSaveBlocker.start('prevent-app-suspension')
+            return () => {
+              try {
+                if (powerSaveBlocker.isStarted(id)) powerSaveBlocker.stop(id)
+              } catch { /* 既に解除済み */ }
+            }
+          } catch {
+            return null
+          }
+        }
+      },
       emitState: (state) => send('agentLoop:changed', state),
       emitLog: (log) => send('agentLoop:log', log),
       emitLogs: (logs) => send('agentLoop:logs', logs)
@@ -2871,6 +2892,7 @@ function registerIpc(): void {
     'agentLoop:start': async (override) => getAgentLoop().start(override),
     'agentLoop:stop': async () => getAgentLoop().stop(),
     'agentLoop:continue': async (runId, steeringNote) => getAgentLoop().continueRun(runId, steeringNote),
+    'agentLoop:resume': async (runId, opts) => getAgentLoop().resumeRun(runId, opts),
     'agentLoop:approve': async (runId, note) => getAgentLoop().approveRun(runId, note),
     'agentLoop:steer': async (runId, text) => getAgentLoop().steer(runId, text),
     'agentLoop:followUp': async (previousRunId, feedbackText) => getAgentLoop().startFollowUp(previousRunId, feedbackText),
@@ -2917,7 +2939,11 @@ function registerIpc(): void {
       const root = workspace.folderPath
       if (!root || typeof relPath !== 'string') return null
       const normalized = relPath.trim().replace(/\\/g, '/')
-      if (!normalized.startsWith(`${AGENT_LOOP_DIR}/`) || (!normalized.endsWith('.md') && !normalized.endsWith('.log')) || normalized.includes('..')) return null
+      if (
+        !normalized.startsWith(`${AGENT_LOOP_DIR}/`) ||
+        (!normalized.endsWith('.md') && !normalized.endsWith('.log') && !normalized.endsWith('.json') && !normalized.endsWith('.diff')) ||
+        normalized.includes('..')
+      ) return null
       const { assertContained, readFileNoFollow } = await import('./sessions/containment')
       const full = join(root, ...normalized.split('/'))
       try {

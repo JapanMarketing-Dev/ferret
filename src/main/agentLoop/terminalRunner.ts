@@ -23,6 +23,17 @@ const BOOT_WAIT_MAX_MS = 12_000
 const SEND_RETRY_MAX = 12
 const SEND_RETRY_INTERVAL_MS = 1500
 const IDLE_AFTER_TAG_MS = 3000
+const DEFAULT_IDLE_NUDGE_MS = 25_000
+const DEFAULT_IDLE_FINISH_AFTER_NUDGE_MS = 35_000
+const DEFAULT_MIN_WORK_BEFORE_NUDGE_MS = 15_000
+
+export interface TerminalRunnerTimings {
+  pollIntervalMs?: number
+  bootWaitMaxMs?: number
+  idleNudgeMs?: number
+  idleFinishAfterNudgeMs?: number
+  minWorkBeforeNudgeMs?: number
+}
 
 /** TerminalManager の必要最小限インターフェース（テスト容易性のため） */
 export interface LoopTerminalHost {
@@ -93,8 +104,15 @@ async function readContainedText(root: string, relPath: string | undefined): Pro
  */
 export function createTerminalAgentStepRunner(
   getTerminals: () => LoopTerminalHost | null,
-  fallback: AgentStepRunner = runHeadlessAgentStep
+  fallback: AgentStepRunner = runHeadlessAgentStep,
+  timings: TerminalRunnerTimings = {}
 ): AgentStepRunner {
+  const pollIntervalMs = timings.pollIntervalMs ?? POLL_INTERVAL_MS
+  const bootWaitMaxMs = timings.bootWaitMaxMs ?? BOOT_WAIT_MAX_MS
+  const idleNudgeMs = timings.idleNudgeMs ?? DEFAULT_IDLE_NUDGE_MS
+  const idleFinishAfterNudgeMs = timings.idleFinishAfterNudgeMs ?? DEFAULT_IDLE_FINISH_AFTER_NUDGE_MS
+  const minWorkBeforeNudgeMs = timings.minWorkBeforeNudgeMs ?? DEFAULT_MIN_WORK_BEFORE_NUDGE_MS
+
   return async (input: AgentStepExecutionInput): Promise<AgentStepExecutionResult> => {
     const terminals = input.executionEngine === 'headless' ? null : getTerminals()
     if (!terminals) return fallback(input)
@@ -204,33 +222,39 @@ export function createTerminalAgentStepRunner(
     timer.unref?.()
 
     // 1. Agent の起動を待ってから依頼を自動送信する
+    let requestSentAt: number | null = null
     const deliverLoop = (async () => {
-      const bootDeadline = Date.now() + BOOT_WAIT_MAX_MS
-      await sleep(900, input.signal)
+      const bootDeadline = Date.now() + bootWaitMaxMs
+      await sleep(Math.min(900, bootWaitMaxMs), input.signal)
       while (!settled && !exited && !input.signal.aborted && Date.now() < bootDeadline) {
         const st = await terminals.agentState(tab.id).catch(() => ({ kind: 'unknown', state: 'unknown', agent: null }))
         const quietMs = Date.now() - lastDataAt
         if (st.kind !== 'unknown' && (st.state === 'idle' || (plainOutput.length > 20 && quietMs >= 700))) {
           break
         }
-        await sleep(300, input.signal)
+        await sleep(Math.min(300, pollIntervalMs), input.signal)
       }
       for (let attempt = 0; attempt < SEND_RETRY_MAX && !settled && !exited && !input.signal.aborted; attempt++) {
         const ok = await sendRequestNow()
-        if (ok) break
+        if (ok) {
+          requestSentAt = Date.now()
+          break
+        }
         await sleep(SEND_RETRY_INTERVAL_MS, input.signal)
       }
     })()
 
-    // 2. 完了条件を監視（結果 JSON ファイル出力 / 終了タグ＋アイドル / プロセス終了 / 手動完了）
+    // 2. 完了条件を監視（結果 JSON ファイル出力 / 終了タグ＋アイドル / アイドル放置の自動催促＆安全完了 / プロセス終了 / 手動完了）
     const tag = closingTagForRole(input.role)
     let tagIdleSince: number | null = null
+    let idleWithoutResultSince: number | null = null
+    let nudgedForResult = false
     let stableResultText = ''
     let stableResultCount = 0
 
     const watchLoop = (async () => {
       while (!settled && !exited && !input.signal.aborted) {
-        await sleep(POLL_INTERVAL_MS, input.signal)
+        await sleep(pollIntervalMs, input.signal)
         if (settled || exited || input.signal.aborted) break
 
         // A. 結果 JSON ファイルが有効な JSON として書き出されたか
@@ -249,18 +273,39 @@ export function createTerminalAgentStepRunner(
           continue
         }
 
+        const st = await terminals.agentState(tab.id).catch(() => ({ kind: 'unknown', state: 'unknown', agent: null }))
+        const now = Date.now()
+
         // B. ターミナル出力に終了タグが現れ、Agent がアイドル状態に戻ったか
         if (plainOutput.includes(tag)) {
-          const st = await terminals.agentState(tab.id).catch(() => ({ kind: 'unknown', state: 'unknown', agent: null }))
-          if (st.state === 'idle' || (Date.now() - lastDataAt >= IDLE_AFTER_TAG_MS)) {
-            if (tagIdleSince === null) tagIdleSince = Date.now()
-            else if (Date.now() - tagIdleSince >= IDLE_AFTER_TAG_MS) {
+          if (st.state === 'idle' || (now - lastDataAt >= IDLE_AFTER_TAG_MS)) {
+            if (tagIdleSince === null) tagIdleSince = now
+            else if (now - tagIdleSince >= IDLE_AFTER_TAG_MS) {
               finish()
               break
             }
           } else {
             tagIdleSince = null
           }
+          continue
+        }
+
+        // C. 作業後に結果 JSON を書き忘れたままアイドル状態に留まった場合は1回だけ自動催促し、それでもアイドルなら完了へ進める
+        const workedLongEnough = requestSentAt !== null && (now - requestSentAt >= minWorkBeforeNudgeMs) && plainOutput.trim().length > 200
+        if (workedLongEnough && st.kind !== 'unknown' && st.state === 'idle' && (now - lastDataAt >= Math.min(5000, idleNudgeMs))) {
+          if (idleWithoutResultSince === null) {
+            idleWithoutResultSince = now
+          } else if (!nudgedForResult && now - idleWithoutResultSince >= idleNudgeMs) {
+            nudgedForResult = true
+            idleWithoutResultSince = now
+            const nudgeLine = `Please wrap up this step now: write the valid JSON result to "${resultRel}" and print the closing ${tag} block.`
+            await terminals.sendReview(tab.id, nudgeLine).catch(() => undefined)
+          } else if (nudgedForResult && now - idleWithoutResultSince >= idleFinishAfterNudgeMs) {
+            finish()
+            break
+          }
+        } else {
+          idleWithoutResultSince = null
         }
       }
     })()

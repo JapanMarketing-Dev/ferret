@@ -1,7 +1,11 @@
+import { execFile } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
+
+const execFileAsync = promisify(execFile)
 import {
   AGENT_LOOP_LESSONS_FILE,
   isLoopRunning,
@@ -700,5 +704,298 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
     const lessons = await readFile(join(root, ...AGENT_LOOP_LESSONS_FILE.split('/')), 'utf8')
     expect(lessons).toContain('サイドバーの余白をさらに詰めて')
     expect(seenPrompts[0]).toContain('サイドバーの余白をさらに詰めて')
+  })
+
+  it('実装ステップがタイムアウトしてもログ・途中経過・依頼内容を保存して止まらず次ラウンドへ継続する', async () => {
+    const { root, project } = await makeWorkspace()
+    let reviewPass = 0
+
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => undefined,
+      emitLog: () => undefined,
+      runner: async (input) => {
+        if (input.role === 'reviewer') {
+          reviewPass++
+          if (reviewPass === 1) {
+            return {
+              output: '<ferret_verdict>{"verdict":"needs_changes","valueProofScore":40,"summary":"Many issues","checkedScreens":["/","/pricing"],"understandings":["Legacy copy still live"],"findings":[{"id":"F1","severity":"high","category":"value","title":"Fix pricing","detail":"d"}]}</ferret_verdict>',
+              stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+            }
+          }
+          return {
+            output: '<ferret_verdict>{"verdict":"ok","valueProofScore":94,"summary":"Verified improvements from partial round","checkedScreens":["/","/pricing"],"understandings":["Pricing fixed"],"findings":[]}</ferret_verdict>',
+            stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+          }
+        }
+        // Round 1 Implementer が時間上限に到達した状況をシミュレート
+        return {
+          output: 'Edited pricing.ts and ran build before time cap.',
+          stderr: '',
+          exitCode: 0,
+          durationMs: 1000,
+          aborted: false,
+          timedOut: true
+        }
+      }
+    })
+
+    await service.start({ goal: 'Keep looping after implementer timeout', maxRounds: 5, securityMode: 'off', useMainAgentTriage: false })
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
+    const run = done.runs[0]!
+
+    expect(run.rounds).toHaveLength(2)
+    const r1Impl = run.rounds[0]!.implement!
+    expect(r1Impl.timedOut).toBe(true)
+    expect(r1Impl.logFile).toMatch(/implementer\.log$/)
+    expect(r1Impl.promptFile).toMatch(/implementer-prompt\.md$/)
+    expect(r1Impl.delegatedFindings).toEqual([{ id: 'F1', severity: 'high', title: 'Fix pricing' }])
+    expect(run.rounds[0]!.review?.checkedItems).toEqual(['/', '/pricing'])
+    expect(run.rounds[0]!.review?.understandings).toEqual(['Legacy copy still live'])
+
+    // promptFile と implementer.log がディスクに保存されていて人間が読める
+    const savedPrompt = await readFile(join(root, ...r1Impl.promptFile!.split('/')), 'utf8')
+    expect(savedPrompt).toContain('Fix pricing')
+    const savedLog = await readFile(join(root, ...r1Impl.logFile!.split('/')), 'utf8')
+    expect(savedLog).toContain('Edited pricing.ts')
+  })
+
+  it('上限到達（max_rounds）で止まったランを resumeRun で自動延長して続きから完走できる', async () => {
+    const { root, project } = await makeWorkspace()
+    let reviewPass = 0
+
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => undefined,
+      emitLog: () => undefined,
+      runner: async (input) => {
+        if (input.role === 'reviewer') {
+          reviewPass++
+          if (reviewPass < 3) {
+            return {
+              output: '<ferret_verdict>{"verdict":"needs_changes","valueProofScore":60,"summary":"Still working","findings":[{"id":"F1","severity":"high","category":"bug","title":"Fix bug","detail":"d"}]}</ferret_verdict>',
+              stderr: '', exitCode: 0, durationMs: 5, aborted: false, timedOut: false
+            }
+          }
+          return {
+            output: '<ferret_verdict>{"verdict":"ok","valueProofScore":96,"summary":"All fixed after resume","findings":[]}</ferret_verdict>',
+            stderr: '', exitCode: 0, durationMs: 5, aborted: false, timedOut: false
+          }
+        }
+        return {
+          output: '<ferret_fix>{"summary":"Applied next batch","filesChanged":["src/a.ts"]}</ferret_fix>',
+          stderr: '', exitCode: 0, durationMs: 5, aborted: false, timedOut: false
+        }
+      }
+    })
+
+    await service.start({ goal: 'Resume test', maxRounds: 1, securityMode: 'off', useMainAgentTriage: false })
+    const capped = await waitForStatus(service, (s) => s.runs[0]?.status === 'max_rounds')
+    const runId = capped.runs[0]!.id
+    expect(capped.runs[0]!.rounds).toHaveLength(1)
+
+    await service.resumeRun(runId, { extraRounds: 4, note: '最後までやり切ってください' })
+    const done = await waitForStatus(service, (s) => s.runs.find((r) => r.id === runId)?.status === 'approved')
+    const resumed = done.runs.find((r) => r.id === runId)!
+    expect(resumed.maxRounds).toBe(5)
+    expect(resumed.rounds).toHaveLength(3)
+    expect(resumed.steeringNotes.some((n) => n.text.includes('最後までやり切ってください'))).toBe(true)
+  })
+
+  it('実ターミナルランナーは作業後に結果 JSON を書き忘れてアイドルになった Agent を自動催促して安全に完了する', async () => {
+    const { root } = await makeWorkspace()
+    const sentTexts: string[] = []
+    let onPlain: ((plain: string) => void) | undefined
+
+    const fakeTerminals: LoopTerminalHost = {
+      async create(options, internal) {
+        onPlain = internal?.onPlainData
+        return { id: 'pty-idle-1', title: options.title ?? 'loop', agent: options.agent ?? null, cwd: options.cwd ?? undefined }
+      },
+      async sendReview(_id, text) {
+        sentTexts.push(text)
+        if (sentTexts.length === 1) {
+          // 十分な出力を出したあと結果 JSON を書き忘れてアイドルに戻る挙動をシミュレート
+          onPlain?.('Implemented 10 files and verified build. '.repeat(12))
+        } else {
+          // 催促を受けて結果 JSON を書き出す
+          const resultAbs = join(root, '.ferret', 'agent-loop', 'r2', 'round-1', 'implementer-result.json')
+          await writeFile(resultAbs, JSON.stringify({ summary: 'Finished after nudge', filesChanged: ['src/x.ts'] }), 'utf8')
+        }
+        return { ok: true, message: 'sent', submitted: true }
+      },
+      async agentState() {
+        return { kind: 'antigravity', state: 'idle', agent: 'antigravity' }
+      },
+      close() {}
+    }
+
+    const runner = createTerminalAgentStepRunner(() => fakeTerminals, undefined, {
+      pollIntervalMs: 25,
+      bootWaitMaxMs: 50,
+      minWorkBeforeNudgeMs: 20,
+      idleNudgeMs: 40,
+      idleFinishAfterNudgeMs: 120
+    })
+    const ac = new AbortController()
+    const res = await runner({
+      agent: 'antigravity',
+      role: 'implementer',
+      model: 'gemini-4-neon-high',
+      extraArgs: '',
+      prompt: 'Fix everything',
+      cwd: root,
+      agentsPrefs: DEFAULT_AGENT_PREFERENCES,
+      executionEngine: 'terminal',
+      promptFile: '.ferret/agent-loop/r2/round-1/implementer-prompt.md',
+      resultFile: '.ferret/agent-loop/r2/round-1/implementer-result.json',
+      signal: ac.signal
+    })
+
+    expect(sentTexts).toHaveLength(2)
+    expect(sentTexts[1]).toContain('implementer-result.json')
+    expect(res.timedOut).toBe(false)
+    expect(res.output).toContain('Finished after nudge')
+  })
+
+  it('夜間10時間自律モード: Wake Lock の取得と解放・時間上限での安全終了・朝の成果レポート(summary.md)・一時エラー自動リトライ・localhost 再起動が動く', async () => {
+    const { root, project } = await makeWorkspace()
+    let wakeAcquired = 0
+    let wakeReleased = 0
+    let fakeNowMs = Date.parse('2026-12-05T00:00:00.000Z')
+    let reviewAttempts = 0
+    let healthChecks = 0
+    let restartedCount = 0
+
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => undefined,
+      emitLog: () => undefined,
+      now: () => new Date(fakeNowMs),
+      retryDelayMs: 5,
+      stepRetryCount: 2,
+      acquireWakeLock: () => {
+        wakeAcquired++
+        return () => { wakeReleased++ }
+      },
+      probeHealth: async (url) => {
+        healthChecks++
+        // 1回目は応答なし → 自動再起動後に 2回目で復帰
+        return healthChecks === 1
+          ? { url, ok: false, error: 'ECONNREFUSED', checkedAt: new Date(fakeNowMs).toISOString() }
+          : { url, ok: true, status: 200, checkedAt: new Date(fakeNowMs).toISOString() }
+      },
+      restartDevServer: async () => {
+        restartedCount++
+        return true
+      },
+      runner: async (input) => {
+        if (input.role === 'reviewer') {
+          reviewAttempts++
+          // 1回目は一時エラー → 自動リトライで 2回目に成功
+          if (reviewAttempts === 1) throw new Error('Transient CLI blip')
+          return {
+            output: '<ferret_verdict>{"verdict":"needs_changes","valueProofScore":65,"summary":"Needs more polish","findings":[{"id":"F1","severity":"high","category":"ui","title":"Polish card","detail":"d"}]}</ferret_verdict>',
+            stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+          }
+        }
+        // 実装完了後に時計を 10時間1分進めて時間予算到達をシミュレート
+        fakeNowMs += 10 * 3600_000 + 60_000
+        return {
+          output: '<ferret_fix>{"summary":"Polished card","completedItems":["[F1] Polished card"],"filesChanged":["src/card.tsx"]}</ferret_fix>',
+          stderr: '', exitCode: 0, durationMs: 20, aborted: false, timedOut: false
+        }
+      }
+    })
+
+    await service.start({
+      goal: 'Overnight autonomous run',
+      maxRounds: 30,
+      maxDurationHours: 10,
+      healthCheckUrl: 'http://localhost:3000',
+      devServerCommand: 'pnpm dev',
+      securityMode: 'off',
+      useMainAgentTriage: false
+    })
+
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'time_limit')
+    const run = done.runs[0]!
+
+    expect(wakeAcquired).toBe(1)
+    expect(wakeReleased).toBe(1)
+    expect(run.wakeLockActive).toBe(false)
+    expect(restartedCount).toBe(1)
+    expect(reviewAttempts).toBe(2)
+    expect(run.rounds).toHaveLength(1)
+    expect(run.rounds[0]!.context.serverHealth?.ok).toBe(true)
+    expect(run.rounds[0]!.context.serverHealth?.restarted).toBe(true)
+    expect(run.summaryFile).toMatch(/summary\.md$/)
+
+    const summaryMd = await readFile(join(root, ...run.summaryFile!.split('/')), 'utf8')
+    expect(summaryMd).toContain('Agent Loop 成果レポート — DemoProduct')
+    expect(summaryMd).toContain('Polished card')
+  })
+
+  it('Git チェックポイントモード（branch）で安全ブランチを切り、各ラウンドの変更を .ferret/ を除外して自動コミットし changes.diff を保存する', async () => {
+    const { root, project } = await makeWorkspace()
+    await execFileAsync('git', ['init'], { cwd: root })
+    await execFileAsync('git', ['config', 'user.name', 'Test User'], { cwd: root })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: root })
+    await writeFile(join(root, 'app.txt'), 'v1\n', 'utf8')
+    await execFileAsync('git', ['add', 'app.txt'], { cwd: root })
+    await execFileAsync('git', ['-c', 'commit.gpgsign=false', 'commit', '-m', 'initial'], { cwd: root })
+
+    let reviewCount = 0
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => undefined,
+      emitLog: () => undefined,
+      runner: async (input) => {
+        if (input.role === 'reviewer') {
+          reviewCount++
+          if (reviewCount === 1) {
+            return {
+              output: '<ferret_verdict>{"verdict":"needs_changes","valueProofScore":55,"summary":"Upgrade v1 to v2","findings":[{"id":"F1","severity":"high","category":"value","title":"Upgrade app.txt","detail":"d"}]}</ferret_verdict>',
+              stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+            }
+          }
+          return {
+            output: '<ferret_verdict>{"verdict":"ok","valueProofScore":98,"summary":"v2 verified","findings":[]}</ferret_verdict>',
+            stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+          }
+        }
+        await writeFile(join(root, 'app.txt'), 'v2 improved\n', 'utf8')
+        return {
+          output: '<ferret_fix>{"summary":"Upgraded app.txt to v2","filesChanged":["app.txt"]}</ferret_fix>',
+          stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+        }
+      }
+    })
+
+    await service.start({
+      goal: 'Git checkpoint test',
+      gitCheckpointMode: 'branch',
+      securityMode: 'off',
+      useMainAgentTriage: false
+    })
+
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
+    const run = done.runs[0]!
+
+    expect(run.workingBranch).toMatch(/^ferret\/loop-/)
+    expect(run.rounds[0]!.implement?.commitSha).toBeTruthy()
+    expect(run.rounds[0]!.implement?.diffFile).toMatch(/changes\.diff$/)
+
+    const diffText = await readFile(join(root, ...run.rounds[0]!.implement!.diffFile!.split('/')), 'utf8')
+    expect(diffText).toContain('v2 improved')
+
+    // .ferret/ はコミットに含まれていないこと
+    const { stdout: committedFiles } = await execFileAsync('git', ['show', '--name-only', '--pretty=format:', 'HEAD'], { cwd: root })
+    expect(committedFiles).toContain('app.txt')
+    expect(committedFiles).not.toContain('.ferret')
   })
 })

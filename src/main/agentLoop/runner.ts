@@ -26,9 +26,9 @@ import { defaultLocaleEnv, isHostTerminalEnv, stripAppImagePaths } from '../term
 
 const execFileAsync = promisify(execFile)
 
-/** 1ステップ（1つの Agent 実行）の上限時間（既定 20 分。/goal 有効時は 45 分） */
-export const DEFAULT_STEP_TIMEOUT_MS = 20 * 60 * 1000
-export const GOAL_STEP_TIMEOUT_MS = 45 * 60 * 1000
+/** 1ステップ（1つの Agent 実行）の上限時間（既定 45 分。/goal 有効時は 120 分） */
+export const DEFAULT_STEP_TIMEOUT_MS = 45 * 60 * 1000
+export const GOAL_STEP_TIMEOUT_MS = 120 * 60 * 1000
 /** stdout+stderr をメモリに保持する上限（文字数） */
 const MAX_CAPTURE_CHARS = 200_000
 

@@ -6,11 +6,15 @@ import {
   Check,
   CheckCircle2,
   Circle,
+  Clock,
   Code2,
+  Copy,
   Crown,
   ExternalLink,
+  Eye,
   FileText,
   Globe,
+  ListChecks,
   Play,
   Plus,
   RefreshCw,
@@ -23,10 +27,12 @@ import {
   Target,
   Terminal,
   Trash2,
+  TrendingUp,
   X,
   XCircle
 } from 'lucide-react'
 import {
+  AGENT_LOOP_DIR,
   AGENT_LOOP_LIMITS,
   DEFAULT_AGENT_LOOP_CONFIG,
   DEFAULT_AGENT_LOOP_PROMPT,
@@ -36,19 +42,24 @@ import {
   isLoopRunning,
   mergedBenchmarks,
   modelsForAgent,
+  roundStepArtifactPath,
   sanitizeBenchmarkUrl,
+  summarizeRunProgress,
   type AgentLoopConfig,
   type AgentLoopState,
   type LoopExecutionEngine,
   type LoopExecutionMode,
   type LoopFinding,
+  type LoopGitCheckpointMode,
   type LoopLiveLog,
   type LoopModelOption,
   type LoopRole,
   type LoopRound,
+  type LoopRoundDelta,
   type LoopRun,
   type LoopSecurityMode,
   type LoopStatus,
+  type LoopSteeringNote,
   type LoopValueRequirement
 } from '@shared/agentLoop'
 import type { AgentOption, TuiAgent } from '@shared/types'
@@ -79,6 +90,7 @@ const STATUS_TONE: Record<LoopStatus, BadgeTone> = {
   awaiting_approval: 'warning',
   approved: 'success',
   max_rounds: 'warning',
+  time_limit: 'warning',
   stopped: 'neutral',
   error: 'danger'
 }
@@ -125,7 +137,7 @@ export function AgentLoop({
   const [steerText, setSteerText] = useState('')
   const [busy, setBusy] = useState(false)
   const [lightbox, setLightbox] = useState<string | null>(null)
-  const [logPreview, setLogPreview] = useState<{ title: string; text: string } | null>(null)
+  const [logPreview, setLogPreview] = useState<{ title: string; relPath: string; text: string } | null>(null)
 
   useEffect(() => {
     setDraft(state.config)
@@ -357,6 +369,22 @@ export function AgentLoop({
     }
   }
 
+  const resumeRun = async (runId: string) => {
+    setBusy(true)
+    try {
+      const note = steerText.trim() || undefined
+      const next = await window.ade.invoke('agentLoop:resume', runId, { extraRounds: 5, note })
+      if (note) setSteerText('')
+      setCreatingNew(false)
+      if (next.activeRunId) setSelectedRunId(next.activeRunId)
+      toast({ tone: 'success', message: t('agentLoop.toast.resumed') })
+    } catch (err) {
+      toast({ tone: 'danger', message: errorMessage(err) })
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const approveRun = async (runId: string) => {
     setBusy(true)
     try {
@@ -421,7 +449,17 @@ export function AgentLoop({
       toast({ tone: 'warning', message: t('agentLoop.logUnavailable') })
       return
     }
-    setLogPreview({ title, text })
+    setLogPreview({ title, relPath, text })
+  }
+
+  const copyPreviewText = async () => {
+    if (!logPreview) return
+    try {
+      await navigator.clipboard.writeText(logPreview.text)
+      toast({ tone: 'success', message: t('agentLoop.audit.copied') })
+    } catch {
+      // clipboard unavailable
+    }
   }
 
   const completeStep = async (runId: string, role: LoopRole) => {
@@ -639,6 +677,13 @@ export function AgentLoop({
                 </div>
               </div>
 
+              {state.skipPermissions === false && (
+                <div className="aloop__warn-banner" role="status" data-testid="agent-loop-skip-perm-warning">
+                  <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+                  <span>{t('agentLoop.skipPermissionsWarning')}</span>
+                </div>
+              )}
+
               {/* ── 1. 人間がこのシステムに求める価値フォーム（すべてできるまで回る） ── */}
               <div className="aloop__values-box" data-testid="agent-loop-human-values">
                 <div className="aloop__card-head">
@@ -835,10 +880,44 @@ export function AgentLoop({
                     value={draft.maxRounds}
                     onChange={(e) => persistDraft({
                       ...draft,
-                      maxRounds: Math.max(AGENT_LOOP_LIMITS.minRounds, Math.min(AGENT_LOOP_LIMITS.maxRounds, Number(e.target.value) || 15))
+                      maxRounds: Math.max(AGENT_LOOP_LIMITS.minRounds, Math.min(AGENT_LOOP_LIMITS.maxRounds, Number(e.target.value) || 30))
                     })}
                     data-testid="agent-loop-max-rounds"
                   />
+                </label>
+
+                <label className="aloop__control-group" title={t('agentLoop.maxDurationHint')}>
+                  <span>{t('agentLoop.maxDurationLabel')}</span>
+                  <input
+                    type="number"
+                    min={AGENT_LOOP_LIMITS.minDurationHours}
+                    max={AGENT_LOOP_LIMITS.maxDurationHours}
+                    step={1}
+                    className="aloop__input"
+                    value={draft.maxDurationHours}
+                    onChange={(e) => {
+                      const raw = Number(e.target.value)
+                      const nextHours = Number.isFinite(raw)
+                        ? Math.max(AGENT_LOOP_LIMITS.minDurationHours, Math.min(AGENT_LOOP_LIMITS.maxDurationHours, raw))
+                        : 10
+                      persistDraft({ ...draft, maxDurationHours: nextHours })
+                    }}
+                    data-testid="agent-loop-max-hours"
+                  />
+                </label>
+
+                <label className="aloop__control-group">
+                  <span>{t('agentLoop.gitCheckpointLabel')}</span>
+                  <select
+                    className="aloop__select"
+                    value={draft.gitCheckpointMode}
+                    onChange={(e) => persistDraft({ ...draft, gitCheckpointMode: e.target.value as LoopGitCheckpointMode })}
+                    data-testid="agent-loop-git-checkpoint"
+                  >
+                    <option value="branch">{t('agentLoop.gitCheckpoint.branch')}</option>
+                    <option value="commit">{t('agentLoop.gitCheckpoint.commit')}</option>
+                    <option value="off">{t('agentLoop.gitCheckpoint.off')}</option>
+                  </select>
                 </label>
 
                 <label className="aloop__check">
@@ -991,6 +1070,32 @@ export function AgentLoop({
                   </div>
                 )
               })()}
+
+              {/* ── 4.5 localhost 死活監視・自動再起動（夜間自律実行用・任意） ── */}
+              <div className="aloop__benchmarks">
+                <div className="aloop__card-head">
+                  <span className="aloop__role-name">
+                    <RefreshCw size={13} strokeWidth={1.75} />
+                    {t('agentLoop.health.title')}
+                  </span>
+                </div>
+                <div className="aloop__health-row">
+                  <input
+                    className="aloop__input"
+                    value={draft.healthCheckUrl}
+                    onChange={(e) => persistDraft({ ...draft, healthCheckUrl: e.target.value })}
+                    placeholder={t('agentLoop.health.urlPlaceholder')}
+                    data-testid="agent-loop-health-url"
+                  />
+                  <input
+                    className="aloop__input"
+                    value={draft.devServerCommand}
+                    onChange={(e) => persistDraft({ ...draft, devServerCommand: e.target.value })}
+                    placeholder={t('agentLoop.health.cmdPlaceholder')}
+                    data-testid="agent-loop-dev-cmd"
+                  />
+                </div>
+              </div>
 
               {/* ── 5. ベンチマークサイト（Chrome で開いてログイン → サブエージェントが全画面探索） ── */}
               <div className="aloop__benchmarks">
@@ -1170,6 +1275,15 @@ export function AgentLoop({
                     <div className="aloop__run-meta" style={{ marginTop: 4 }}>
                       <Badge tone={STATUS_TONE[selectedRun.status]}>{t(`agentLoop.status.${selectedRun.status}`)}</Badge>
                       <span>{t('agentLoop.roundProgress', { current: selectedRun.currentRound, max: selectedRun.maxRounds })}</span>
+                      {selectedRun.wakeLockActive && isLoopRunning(selectedRun.status) && (
+                        <Badge tone="success">{t('agentLoop.wakeLockActive')}</Badge>
+                      )}
+                      {selectedRun.deadlineAt && isLoopRunning(selectedRun.status) && (
+                        <RemainingBudgetBadge deadlineAt={selectedRun.deadlineAt} />
+                      )}
+                      {selectedRun.workingBranch && (
+                        <Badge tone="neutral">{selectedRun.workingBranch}</Badge>
+                      )}
                       {selectedRun.executionEngine !== 'headless' && <Badge tone="brand">Terminal</Badge>}
                       {selectedRun.useGoalCommand && <Badge tone="brand">/goal</Badge>}
                       {selectedRun.useChrome && <Badge tone="neutral">Chrome</Badge>}
@@ -1201,6 +1315,19 @@ export function AgentLoop({
                   </div>
 
                   <div className="aloop__run-actions">
+                    {(selectedRun.summaryFile || selectedRun.rounds.length > 0) && (
+                      <Button
+                        variant="default"
+                        icon={<FileText size={13} />}
+                        onClick={() => void openStepFile(
+                          `${selectedRun.projectName} — ${t('agentLoop.morningSummary')}`,
+                          selectedRun.summaryFile || `${AGENT_LOOP_DIR}/${selectedRun.id}/summary.md`
+                        )}
+                        data-testid="agent-loop-morning-summary"
+                      >
+                        {t('agentLoop.morningSummary')}
+                      </Button>
+                    )}
                     {isLoopRunning(selectedRun.status) && (
                       <Button variant="danger" icon={<Square size={13} />} busy={busy} onClick={() => void stopLoop()} data-testid="agent-loop-stop">
                         {t('agentLoop.stop')}
@@ -1216,8 +1343,22 @@ export function AgentLoop({
                         </Button>
                       </>
                     )}
-                    {!isLoopRunning(selectedRun.status) && (
+                    {!isLoopRunning(selectedRun.status) && selectedRun.status !== 'awaiting_approval' && (
                       <>
+                        {(selectedRun.status === 'stopped' || selectedRun.status === 'error' || selectedRun.status === 'max_rounds' || selectedRun.status === 'time_limit') && (
+                          <Button
+                            variant="primary"
+                            icon={<Play size={13} />}
+                            busy={busy}
+                            disabled={anyRunning}
+                            onClick={() => void resumeRun(selectedRun.id)}
+                            data-testid="agent-loop-resume"
+                          >
+                            {selectedRun.status === 'max_rounds' || selectedRun.currentRound >= selectedRun.maxRounds
+                              ? t('agentLoop.resumeMore')
+                              : t('agentLoop.resume')}
+                          </Button>
+                        )}
                         <Button variant="default" icon={<RefreshCw size={13} />} disabled={anyRunning} onClick={() => setCreatingNew(true)}>
                           {t('agentLoop.newRun')}
                         </Button>
@@ -1284,6 +1425,11 @@ export function AgentLoop({
                 )}
               </section>
 
+              {/* ラン全体の改善サマリー・進捗一覧（どこがどう改善されたかを一目で確認） */}
+              {selectedRun.rounds.length > 0 && (
+                <RunProgressLedger run={selectedRun} />
+              )}
+
               {/* 実行中 Agent のライブターミナル（実 PTY xterm.js またはストリームログ） */}
               {resolvedLiveLogs.length > 0 && (
                 <div className="aloop__live-grid" data-testid="agent-loop-live-log">
@@ -1295,12 +1441,14 @@ export function AgentLoop({
                         agentModels={state.agentModels}
                         onResend={() => void resendStepPrompt(log.runId, log.role)}
                         onComplete={() => void completeStep(log.runId, log.role)}
+                        onOpenFile={openStepFile}
                       />
                     ) : (
                       <LiveLogPanel
                         key={`${log.runId}-${log.round}-${log.role}`}
                         log={log}
                         agentModels={state.agentModels}
+                        onOpenFile={openStepFile}
                       />
                     )
                   ))}
@@ -1308,15 +1456,23 @@ export function AgentLoop({
               )}
 
               {/* ラウンドごとの履歴（新しいラウンドを上に表示） */}
-              {[...selectedRun.rounds].reverse().map((round) => (
-                <RoundCard
-                  key={round.round}
-                  round={round}
-                  agentModels={state.agentModels}
-                  onZoom={setLightbox}
-                  onOpenLog={openStepFile}
-                />
-              ))}
+              {(() => {
+                const progress = summarizeRunProgress(selectedRun)
+                const deltaByRound = new Map<number, LoopRoundDelta>(progress.roundDeltas.map((d) => [d.round, d]))
+                return [...selectedRun.rounds].reverse().map((round) => (
+                  <RoundCard
+                    key={round.round}
+                    runId={selectedRun.id}
+                    round={round}
+                    roundDelta={deltaByRound.get(round.round)}
+                    nextRoundDelta={deltaByRound.get(round.round + 1)}
+                    steeringNotes={selectedRun.steeringNotes.filter((n) => n.round === round.round)}
+                    agentModels={state.agentModels}
+                    onZoom={setLightbox}
+                    onOpenLog={openStepFile}
+                  />
+                ))
+              })()}
             </>
           )}
         </div>
@@ -1375,12 +1531,20 @@ export function AgentLoop({
 
       {logPreview && (
         <div className="aloop__lightbox" onClick={() => setLogPreview(null)} role="dialog" aria-modal="true">
-          <div className="aloop__card" style={{ maxWidth: 880, width: '92vw', maxHeight: '84vh', cursor: 'default' }} onClick={(e) => e.stopPropagation()}>
+          <div className="aloop__card" style={{ maxWidth: 960, width: '94vw', maxHeight: '86vh', cursor: 'default' }} onClick={(e) => e.stopPropagation()}>
             <div className="aloop__card-head">
-              <h3 className="aloop__card-title">{logPreview.title}</h3>
-              <IconButton size="sm" icon={<X size={14} />} label={t('common.cancel')} onClick={() => setLogPreview(null)} />
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <h3 className="aloop__card-title">{logPreview.title}</h3>
+                <div className="aloop__modal-path" title={logPreview.relPath}>{logPreview.relPath}</div>
+              </div>
+              <div className="aloop__run-actions">
+                <Button variant="ghost" icon={<Copy size={12} />} onClick={() => void copyPreviewText()}>
+                  {t('agentLoop.audit.copy')}
+                </Button>
+                <IconButton size="sm" icon={<X size={14} />} label={t('common.cancel')} onClick={() => setLogPreview(null)} />
+              </div>
             </div>
-            <pre className="aloop__diff" style={{ maxHeight: '70vh', whiteSpace: 'pre-wrap' }}>{logPreview.text}</pre>
+            <pre className="aloop__diff" style={{ maxHeight: '72vh', whiteSpace: 'pre-wrap' }}>{logPreview.text}</pre>
           </div>
         </div>
       )}
@@ -1391,20 +1555,150 @@ export function AgentLoop({
 /**
  * 実行中の Agent Loop ステップを本物の内蔵ターミナル（node-pty + xterm.js）でライブ表示・直接操作するパネル。
  */
+function RemainingBudgetBadge({ deadlineAt }: { deadlineAt: string }) {
+  const t = useT()
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 30_000)
+    return () => window.clearInterval(id)
+  }, [deadlineAt])
+  const deadlineMs = Date.parse(deadlineAt)
+  if (!Number.isFinite(deadlineMs)) return null
+  const remMin = Math.max(0, Math.ceil((deadlineMs - now) / 60_000))
+  const text = remMin >= 60 ? `${Math.floor(remMin / 60)}h ${remMin % 60}m` : `${remMin}m`
+  return (
+    <Badge tone={remMin <= 15 ? 'warning' : 'brand'}>
+      <Clock size={10} style={{ marginRight: 3, verticalAlign: '-1px' }} />
+      {t('agentLoop.timeRemaining', { time: text })}
+    </Badge>
+  )
+}
+
+function useElapsedText(startedAt: string): string {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(id)
+  }, [startedAt])
+  const startMs = Date.parse(startedAt)
+  if (!Number.isFinite(startMs)) return '0:00'
+  const sec = Math.max(0, Math.floor((now - startMs) / 1000))
+  const m = Math.floor(sec / 60)
+  const s = sec % 60
+  return `${m}:${String(s).padStart(2, '0')}`
+}
+
+/**
+ * ラン全体の改善サマリー＆進捗ダッシュボード。
+ * 人間が「結局どこがどれだけ改善されたか」を一目で把握できる。
+ */
+function RunProgressLedger({ run }: { run: LoopRun }) {
+  const t = useT()
+  const progress = useMemo(() => summarizeRunProgress(run), [run])
+
+  const scoreText = progress.latestScore !== undefined
+    ? (progress.firstScore !== undefined && progress.roundDeltas.length > 1
+        ? `${progress.firstScore} → ${progress.latestScore}`
+        : `${progress.latestScore}/100`)
+    : '—'
+  const findingsText = progress.latestFindings !== undefined
+    ? (progress.firstFindings !== undefined && progress.roundDeltas.length > 1
+        ? `${progress.firstFindings} → ${progress.latestFindings}`
+        : `${progress.latestFindings}`)
+    : '—'
+
+  return (
+    <section className="aloop__progress-card" data-testid="agent-loop-progress-ledger">
+      <div className="aloop__card-head">
+        <span className="aloop__role-name">
+          <TrendingUp size={14} strokeWidth={1.75} />
+          {t('agentLoop.progress.title')}
+        </span>
+      </div>
+
+      <div className="aloop__kpi-grid">
+        <div className="aloop__kpi">
+          <span className="aloop__kpi-label">{t('agentLoop.progress.score')}</span>
+          <span className="aloop__kpi-value">
+            {scoreText}
+            {progress.scoreDelta !== undefined && progress.scoreDelta !== 0 && (
+              <Badge tone={progress.scoreDelta > 0 ? 'success' : 'warning'}>
+                {progress.scoreDelta > 0 ? `+${progress.scoreDelta}` : `${progress.scoreDelta}`}
+              </Badge>
+            )}
+          </span>
+        </div>
+
+        <div className="aloop__kpi">
+          <span className="aloop__kpi-label">{t('agentLoop.progress.findings')}</span>
+          <span className="aloop__kpi-value">
+            {findingsText}
+            {progress.resolvedTotal > 0 && (
+              <Badge tone="success">{t('agentLoop.progress.resolvedCount', { count: progress.resolvedTotal })}</Badge>
+            )}
+          </span>
+        </div>
+
+        <div className="aloop__kpi">
+          <span className="aloop__kpi-label">{t('agentLoop.progress.values')}</span>
+          <span className="aloop__kpi-value">
+            {progress.totalValues > 0 ? `${progress.verifiedValues} / ${progress.totalValues}` : '—'}
+          </span>
+        </div>
+
+        <div className="aloop__kpi">
+          <span className="aloop__kpi-label">{t('agentLoop.progress.filesTouched')}</span>
+          <span className="aloop__kpi-value">
+            {t('agentLoop.progress.filesCount', { count: progress.totalFilesTouched.length })}
+          </span>
+        </div>
+      </div>
+
+      <div className="aloop__timeline">
+        {[...progress.roundDeltas].reverse().map((d) => (
+          <div key={d.round} className="aloop__timeline-row">
+            <Badge tone="neutral">R{d.round}</Badge>
+            {d.score !== undefined && (
+              <Badge tone={d.scoreDelta && d.scoreDelta > 0 ? 'success' : 'neutral'}>
+                {d.score}/100{d.scoreDelta ? ` (${d.scoreDelta > 0 ? '+' : ''}${d.scoreDelta})` : ''}
+              </Badge>
+            )}
+            {d.resolvedFromPrevious.length > 0 && (
+              <Badge tone="success">{t('agentLoop.progress.roundResolved', { count: d.resolvedFromPrevious.length })}</Badge>
+            )}
+            {d.filesChangedCount > 0 && (
+              <Badge tone="brand">{t('agentLoop.progress.filesCount', { count: d.filesChangedCount })}</Badge>
+            )}
+            {d.implementTimedOut && (
+              <Badge tone="warning">{t('agentLoop.partialBadge')}</Badge>
+            )}
+            <span className="aloop__timeline-summary">
+              {d.implementSummary || t('agentLoop.progress.noChangesYet')}
+            </span>
+          </div>
+        ))}
+      </div>
+    </section>
+  )
+}
+
 function LiveTerminalPanel({
   log,
   agentModels,
   onResend,
-  onComplete
+  onComplete,
+  onOpenFile
 }: {
   log: LoopLiveLog
   agentModels?: Record<string, LoopModelOption[]>
   onResend: () => void
   onComplete: () => void
+  onOpenFile: (title: string, relPath?: string) => void
 }) {
   const t = useT()
   const hostRef = useRef<HTMLDivElement>(null)
   const ptyId = log.ptyId!
+  const elapsed = useElapsedText(log.startedAt)
 
   useLayoutEffect(() => {
     const key = `agent-loop:${ptyId}`
@@ -1432,7 +1726,7 @@ function LiveTerminalPanel({
   return (
     <section className="aloop__live aloop__live--terminal" data-testid={`agent-loop-live-${log.role}`}>
       <div className="aloop__live-head">
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
           <Spinner size={12} />
           <Terminal size={13} />
           <AgentIcon agent={log.agent} size={13} />
@@ -1442,8 +1736,31 @@ function LiveTerminalPanel({
             agent: log.agent,
             model: formatModelDisplay(log.model, log.agent, agentModels)
           })}
+          <Badge tone="neutral">
+            <Clock size={10} style={{ marginRight: 3, verticalAlign: '-1px' }} />
+            {t('agentLoop.audit.elapsed', { time: elapsed })}
+          </Badge>
         </span>
         <div className="aloop__run-actions">
+          {log.promptFile && (
+            <Button
+              variant="ghost"
+              icon={<FileText size={12} />}
+              onClick={() => onOpenFile(`Round ${log.round} ${log.role} Prompt`, log.promptFile)}
+              data-testid="agent-loop-live-prompt"
+            >
+              {t('agentLoop.viewPrompt')}
+            </Button>
+          )}
+          {log.reportFile && (
+            <Button
+              variant="ghost"
+              icon={<Eye size={12} />}
+              onClick={() => onOpenFile(`Round ${log.round} ${log.role} Report`, log.reportFile)}
+            >
+              {t('agentLoop.viewReport')}
+            </Button>
+          )}
           <Button variant="ghost" icon={<RotateCw size={12} />} onClick={onResend} data-testid="agent-loop-term-resend">
             {t('agentLoop.terminal.resend')}
           </Button>
@@ -1467,13 +1784,16 @@ function LiveTerminalPanel({
 
 function LiveLogPanel({
   log,
-  agentModels
+  agentModels,
+  onOpenFile
 }: {
   log: LoopLiveLog
   agentModels?: Record<string, LoopModelOption[]>
+  onOpenFile: (title: string, relPath?: string) => void
 }) {
   const t = useT()
   const preRef = useRef<HTMLPreElement>(null)
+  const elapsed = useElapsedText(log.startedAt)
 
   useEffect(() => {
     if (preRef.current) {
@@ -1484,7 +1804,7 @@ function LiveLogPanel({
   return (
     <section className="aloop__live" data-testid={`agent-loop-live-${log.role}`}>
       <div className="aloop__live-head">
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
           <Spinner size={12} />
           <AgentIcon agent={log.agent} size={13} />
           {t('agentLoop.liveRunning', {
@@ -1493,7 +1813,28 @@ function LiveLogPanel({
             agent: log.agent,
             model: formatModelDisplay(log.model, log.agent, agentModels)
           })}
+          <Badge tone="neutral">{t('agentLoop.audit.elapsed', { time: elapsed })}</Badge>
         </span>
+        <div className="aloop__run-actions">
+          {log.promptFile && (
+            <Button
+              variant="ghost"
+              icon={<FileText size={12} />}
+              onClick={() => onOpenFile(`Round ${log.round} ${log.role} Prompt`, log.promptFile)}
+            >
+              {t('agentLoop.viewPrompt')}
+            </Button>
+          )}
+          {log.reportFile && (
+            <Button
+              variant="ghost"
+              icon={<Eye size={12} />}
+              onClick={() => onOpenFile(`Round ${log.round} ${log.role} Report`, log.reportFile)}
+            >
+              {t('agentLoop.viewReport')}
+            </Button>
+          )}
+        </div>
       </div>
       <pre ref={preRef} className="aloop__live-pre">
         {log.tail || t('agentLoop.liveWaiting')}
@@ -1503,12 +1844,20 @@ function LiveLogPanel({
 }
 
 function RoundCard({
+  runId,
   round,
+  roundDelta,
+  nextRoundDelta,
+  steeringNotes,
   agentModels,
   onZoom,
   onOpenLog
 }: {
+  runId: string
   round: LoopRound
+  roundDelta?: LoopRoundDelta
+  nextRoundDelta?: LoopRoundDelta
+  steeringNotes: readonly LoopSteeringNote[]
   agentModels?: Record<string, LoopModelOption[]>
   onZoom: (src: string) => void
   onOpenLog: (title: string, relPath?: string) => void
@@ -1516,6 +1865,7 @@ function RoundCard({
   const t = useT()
   const [shots, setShots] = useState<Record<string, string>>({})
   const [showDiff, setShowDiff] = useState(false)
+  const [showAllFiles, setShowAllFiles] = useState(false)
 
   const allShots = useMemo(
     () => [...round.context.appShots, ...round.context.benchmarkShots],
@@ -1533,6 +1883,42 @@ function RoundCard({
     return () => { cancelled = true }
   }, [allShots])
 
+  // 既存ランでもプロンプトや JSON 結果を開けるよう標準パスをフォールバック解決する
+  const reviewerPromptPath = round.review?.promptFile ?? roundStepArtifactPath(runId, round.round, 'reviewer-prompt.md')
+  const reviewerResultPath = round.review?.resultFile ?? roundStepArtifactPath(runId, round.round, 'reviewer-result.json')
+  const mainPromptPath = round.triage?.promptFile ?? roundStepArtifactPath(runId, round.round, 'main-prompt.md')
+  const mainResultPath = round.triage?.resultFile ?? roundStepArtifactPath(runId, round.round, 'main-result.json')
+  const implPromptPath = round.implement?.promptFile ?? roundStepArtifactPath(runId, round.round, 'implementer-prompt.md')
+  const implResultPath = round.implement?.resultFile ?? roundStepArtifactPath(runId, round.round, 'implementer-result.json')
+  const secPromptPath = round.security?.promptFile ?? roundStepArtifactPath(runId, round.round, 'security-prompt.md')
+  const secResultPath = round.security?.resultFile ?? roundStepArtifactPath(runId, round.round, 'security-result.json')
+
+  const delegatedItems = round.implement?.delegatedFindings
+    ?? (round.triage
+      ? round.triage.acceptedFindings.map((f) => ({ id: f.id, severity: f.severity, title: f.title, file: f.file }))
+      : (round.review?.findings ?? []).map((f) => ({ id: f.id, severity: f.severity, title: f.title, file: f.file })))
+
+  const mergedFilesChanged = useMemo(() => {
+    const set = new Set<string>([
+      ...(round.implement?.filesChanged ?? []),
+      ...(round.implement?.gitChangedFiles ?? [])
+    ])
+    return Array.from(set)
+  }, [round.implement])
+
+  const understandings = useMemo(() => {
+    const out: string[] = []
+    for (const u of round.triage?.understandings ?? []) out.push(u)
+    for (const u of round.review?.understandings ?? []) {
+      if (!out.includes(u)) out.push(u)
+    }
+    return out
+  }, [round.triage, round.review])
+
+  const confirmedResolved = nextRoundDelta?.resolvedFromPrevious ?? []
+  const FILE_PREVIEW_LIMIT = 16
+  const visibleFiles = showAllFiles ? mergedFilesChanged : mergedFilesChanged.slice(0, FILE_PREVIEW_LIMIT)
+
   return (
     <section className="aloop__round" data-testid={`agent-loop-round-${round.round}`}>
       <div className="aloop__round-head">
@@ -1541,6 +1927,11 @@ function RoundCard({
           {round.review?.valueProofScore !== undefined && (
             <span className="aloop__score">
               {t('agentLoop.valueScore', { score: round.review.valueProofScore })}
+              {roundDelta?.scoreDelta !== undefined && roundDelta.scoreDelta !== 0 && (
+                <Badge tone={roundDelta.scoreDelta > 0 ? 'success' : 'warning'}>
+                  {roundDelta.scoreDelta > 0 ? `+${roundDelta.scoreDelta}` : `${roundDelta.scoreDelta}`}
+                </Badge>
+              )}
               <span className="aloop__score-bar">
                 <span
                   className={`aloop__score-fill${round.review.valueProofScore >= 85 ? ' aloop__score-fill--ok' : ''}`}
@@ -1548,6 +1939,19 @@ function RoundCard({
                 />
               </span>
             </span>
+          )}
+          {roundDelta && roundDelta.resolvedFromPrevious.length > 0 && (
+            <Badge tone="success">{t('agentLoop.progress.roundResolved', { count: roundDelta.resolvedFromPrevious.length })}</Badge>
+          )}
+          {round.context.serverHealth && (
+            <Badge tone={round.context.serverHealth.ok ? (round.context.serverHealth.restarted ? 'brand' : 'success') : 'danger'}>
+              {round.context.serverHealth.ok
+                ? (round.context.serverHealth.restarted ? t('agentLoop.health.restarted') : t('agentLoop.health.ok'))
+                : t('agentLoop.health.down')}
+            </Badge>
+          )}
+          {round.implement?.commitSha && (
+            <Badge tone="neutral">{t('agentLoop.commitCheckpoint', { sha: round.implement.commitSha })}</Badge>
           )}
           {round.context.errors.length > 0 && (
             <Badge tone="danger">{t('agentLoop.context.errors', { count: round.context.errors.length })}</Badge>
@@ -1557,6 +1961,189 @@ function RoundCard({
       </div>
 
       <div className="aloop__round-body">
+        {round.error && (
+          <div className="aloop__error-banner" role="alert">{round.error}</div>
+        )}
+        {/* ── 4段階 透明チェック（何を検証し・何を理解し・何を依頼し・どこが改善されたか） ── */}
+        <div className="aloop__audit-grid" data-testid={`agent-loop-audit-${round.round}`}>
+          {/* ① 何を検証したか */}
+          <div className="aloop__audit-box">
+            <div className="aloop__audit-head">
+              <span className="aloop__audit-title">
+                <Eye size={13} />
+                {t('agentLoop.audit.verified')}
+              </span>
+              <div className="aloop__audit-actions">
+                <Button variant="ghost" icon={<FileText size={11} />} onClick={() => onOpenLog(`Round ${round.round} Review Prompt`, reviewerPromptPath)}>
+                  {t('agentLoop.viewPrompt')}
+                </Button>
+                {round.review?.reportFile && (
+                  <Button variant="default" icon={<FileText size={11} />} onClick={() => onOpenLog(`Round ${round.round} Review Report (MD)`, round.review?.reportFile)}>
+                    {t('agentLoop.viewReport')}
+                  </Button>
+                )}
+              </div>
+            </div>
+            {round.review?.checkedItems && round.review.checkedItems.length > 0 ? (
+              <div className="aloop__audit-chips">
+                {round.review.checkedItems.slice(0, 10).map((item) => (
+                  <Badge key={item} tone="neutral">{item}</Badge>
+                ))}
+              </div>
+            ) : (
+              <p className="aloop__step-summary" style={{ fontSize: 'var(--text-xs)' }}>
+                {round.review?.summary || t('agentLoop.audit.waiting')}
+              </p>
+            )}
+            <div className="aloop__run-meta">
+              {round.context.appShots.length > 0 && (
+                <span>{t('agentLoop.shotApp')}: {round.context.appShots.length}</span>
+              )}
+              {round.context.benchmarkUrls.length > 0 && (
+                <span>{t('agentLoop.audit.benchmarksList', { list: round.context.benchmarkUrls.map((b) => b.label).join(', ') })}</span>
+              )}
+              {round.context.errors.length > 0 && (
+                <span>{t('agentLoop.context.errors', { count: round.context.errors.length })}</span>
+              )}
+            </div>
+          </div>
+
+          {/* ② 何を理解・判断したか */}
+          <div className="aloop__audit-box">
+            <div className="aloop__audit-head">
+              <span className="aloop__audit-title">
+                <Crown size={13} />
+                {t('agentLoop.audit.understood')}
+              </span>
+              <div className="aloop__audit-actions">
+                {round.triage && (
+                  <>
+                    <Button variant="ghost" icon={<FileText size={11} />} onClick={() => onOpenLog(`Round ${round.round} Main Triage Prompt`, mainPromptPath)}>
+                      {t('agentLoop.viewPrompt')}
+                    </Button>
+                    {round.triage.triageReportFile && (
+                      <Button variant="default" icon={<FileText size={11} />} onClick={() => onOpenLog(`Round ${round.round} Main Agent Triage (MD)`, round.triage?.triageReportFile)}>
+                        {t('agentLoop.viewReport')}
+                      </Button>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+            {understandings.length > 0 ? (
+              <ul className="aloop__audit-list">
+                {understandings.slice(0, 5).map((u, idx) => <li key={idx}>{u}</li>)}
+              </ul>
+            ) : (
+              <p className="aloop__step-summary" style={{ fontSize: 'var(--text-xs)' }}>
+                {round.triage?.summary || round.review?.summary || t('agentLoop.audit.waiting')}
+              </p>
+            )}
+            {round.triage && (
+              <div className="aloop__run-meta">
+                <Badge tone="brand">{t('agentLoop.triage.accepted', { count: round.triage.acceptedFindings.length })}</Badge>
+                {round.triage.dismissedFindings.length > 0 && (
+                  <Badge tone="neutral">{t('agentLoop.triage.dismissed', { count: round.triage.dismissedFindings.length })}</Badge>
+                )}
+                {round.triage.valueChecks.length > 0 && (
+                  <Badge tone={round.triage.allHumanValuesSatisfied ? 'success' : 'warning'}>
+                    {t('agentLoop.values.progress', {
+                      verified: round.triage.valueChecks.filter((v) => v.status === 'verified').length,
+                      total: round.triage.valueChecks.length
+                    })}
+                  </Badge>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* ③ 何を依頼したか */}
+          <div className="aloop__audit-box">
+            <div className="aloop__audit-head">
+              <span className="aloop__audit-title">
+                <ListChecks size={13} />
+                {t('agentLoop.audit.requested')}
+              </span>
+              <div className="aloop__audit-actions">
+                <Button variant="default" icon={<FileText size={11} />} onClick={() => onOpenLog(`Round ${round.round} Implementer Prompt`, implPromptPath)}>
+                  {t('agentLoop.viewPrompt')}
+                </Button>
+              </div>
+            </div>
+            {delegatedItems.length > 0 ? (
+              <>
+                <div className="aloop__muted">{t('agentLoop.audit.delegatedCount', { count: delegatedItems.length })}</div>
+                <ul className="aloop__audit-list">
+                  {delegatedItems.slice(0, 6).map((item) => (
+                    <li key={item.id}>
+                      <strong>[{item.id}]</strong> {item.title}
+                    </li>
+                  ))}
+                  {delegatedItems.length > 6 && (
+                    <li className="aloop__muted">… +{delegatedItems.length - 6}</li>
+                  )}
+                </ul>
+              </>
+            ) : (
+              <span className="aloop__muted">{t('agentLoop.audit.waiting')}</span>
+            )}
+            {steeringNotes.length > 0 && (
+              <div className="aloop__muted">
+                {t('agentLoop.audit.steeringIncluded', { count: steeringNotes.length })}: {steeringNotes.map((n) => n.text).join(' / ')}
+              </div>
+            )}
+          </div>
+
+          {/* ④ どこが改善されたか */}
+          <div className={`aloop__audit-box${round.implement?.timedOut ? ' aloop__audit-box--partial' : round.implement ? ' aloop__audit-box--improved' : ''}`}>
+            <div className="aloop__audit-head">
+              <span className="aloop__audit-title">
+                <TrendingUp size={13} />
+                {t('agentLoop.audit.improved')}
+              </span>
+              <div className="aloop__audit-actions">
+                {round.implement?.timedOut && <Badge tone="warning">{t('agentLoop.partialBadge')}</Badge>}
+                {round.implement?.gitDiffSnippet && (
+                  <Button variant="ghost" onClick={() => setShowDiff((v) => !v)}>
+                    {showDiff ? t('agentLoop.hideDiff') : t('agentLoop.showDiff')}
+                  </Button>
+                )}
+              </div>
+            </div>
+            {round.implement ? (
+              <>
+                <p className="aloop__step-summary" style={{ fontSize: 'var(--text-xs)' }}>{round.implement.summary}</p>
+                {round.implement.completedItems && round.implement.completedItems.length > 0 && (
+                  <ul className="aloop__audit-list">
+                    {round.implement.completedItems.slice(0, 5).map((item, idx) => (
+                      <li key={idx}>✓ {item}</li>
+                    ))}
+                  </ul>
+                )}
+                {confirmedResolved.length > 0 && (
+                  <div className="aloop__audit-chips">
+                    <Badge tone="success">{t('agentLoop.audit.resolvedNext', { count: confirmedResolved.length })}</Badge>
+                    {confirmedResolved.slice(0, 4).map((title) => (
+                      <Badge key={title} tone="success">{title}</Badge>
+                    ))}
+                  </div>
+                )}
+                <div className="aloop__run-meta">
+                  {mergedFilesChanged.length > 0 && (
+                    <Badge tone="brand">{t('agentLoop.progress.filesCount', { count: mergedFilesChanged.length })}</Badge>
+                  )}
+                  {round.implement.remainingItems && round.implement.remainingItems.length > 0 && (
+                    <Badge tone="warning">{t('agentLoop.audit.remainingItems', { count: round.implement.remainingItems.length })}</Badge>
+                  )}
+                  {round.implement.testsRun && <span>{round.implement.testsRun}</span>}
+                </div>
+              </>
+            ) : (
+              <span className="aloop__muted">{t('agentLoop.progress.noChangesYet')}</span>
+            )}
+          </div>
+        </div>
+
         {/* アプリ & ベンチマークのスクショ */}
         {allShots.length > 0 && (
           <div className="aloop__shots">
@@ -1587,15 +2174,22 @@ function RoundCard({
                 {t('agentLoop.role.reviewer')} ({round.review.agent} / {formatModelDisplay(round.review.model, round.review.agent, agentModels)})
               </span>
               <div className="aloop__run-meta">
+                {round.review.timedOut && <Badge tone="warning">{t('agentLoop.partialBadge')}</Badge>}
                 <Badge tone={round.review.verdict === 'ok' ? 'success' : 'warning'}>
                   {round.review.verdict === 'ok' ? t('agentLoop.verdict.ok') : t('agentLoop.verdict.needsChanges')}
                 </Badge>
                 <span>{(round.review.durationMs / 1000).toFixed(1)}s</span>
+                <Button variant="ghost" icon={<FileText size={12} />} onClick={() => onOpenLog(`Round ${round.round} Review Prompt`, reviewerPromptPath)}>
+                  {t('agentLoop.viewPrompt')}
+                </Button>
                 {round.review.reportFile && (
                   <Button variant="default" icon={<FileText size={12} />} onClick={() => onOpenLog(`Round ${round.round} Review Report (MD)`, round.review?.reportFile)}>
                     {t('agentLoop.viewReport')}
                   </Button>
                 )}
+                <Button variant="ghost" icon={<FileText size={12} />} onClick={() => onOpenLog(`Round ${round.round} Review Result (JSON)`, reviewerResultPath)}>
+                  {t('agentLoop.viewResultJson')}
+                </Button>
                 {round.review.logFile && (
                   <Button variant="ghost" icon={<FileText size={12} />} onClick={() => onOpenLog(`Round ${round.round} Review Log`, round.review?.logFile)}>
                     {t('agentLoop.viewLog')}
@@ -1604,6 +2198,22 @@ function RoundCard({
               </div>
             </div>
             <p className="aloop__step-summary">{round.review.summary}</p>
+            {round.review.checkedItems && round.review.checkedItems.length > 0 && (
+              <div>
+                <div className="aloop__muted" style={{ marginBottom: 4 }}>{t('agentLoop.audit.checkedScreens')}</div>
+                <div className="aloop__audit-chips">
+                  {round.review.checkedItems.map((c) => <Badge key={c} tone="neutral">{c}</Badge>)}
+                </div>
+              </div>
+            )}
+            {round.review.understandings && round.review.understandings.length > 0 && (
+              <div>
+                <div className="aloop__muted" style={{ marginBottom: 4 }}>{t('agentLoop.audit.understandings')}</div>
+                <ul className="aloop__audit-list">
+                  {round.review.understandings.map((u, idx) => <li key={idx}>{u}</li>)}
+                </ul>
+              </div>
+            )}
             {round.review.findings.length > 0 && <FindingsListView findings={round.review.findings} />}
           </div>
         )}
@@ -1618,6 +2228,7 @@ function RoundCard({
                 {t('agentLoop.triage.title')} ({round.triage.agent} / {formatModelDisplay(round.triage.model, round.triage.agent, agentModels)})
               </span>
               <div className="aloop__run-meta">
+                {round.triage.timedOut && <Badge tone="warning">{t('agentLoop.partialBadge')}</Badge>}
                 <Badge tone={round.triage.allHumanValuesSatisfied ? 'success' : 'warning'}>
                   {round.triage.allHumanValuesSatisfied ? t('agentLoop.triage.allMet') : t('agentLoop.triage.notAllMet')}
                 </Badge>
@@ -1625,11 +2236,17 @@ function RoundCard({
                   {round.triage.verdict === 'ok' ? t('agentLoop.verdict.ok') : t('agentLoop.verdict.needsChanges')}
                 </Badge>
                 <span>{(round.triage.durationMs / 1000).toFixed(1)}s</span>
+                <Button variant="ghost" icon={<FileText size={12} />} onClick={() => onOpenLog(`Round ${round.round} Main Triage Prompt`, mainPromptPath)}>
+                  {t('agentLoop.viewPrompt')}
+                </Button>
                 {round.triage.triageReportFile && (
                   <Button variant="default" icon={<FileText size={12} />} onClick={() => onOpenLog(`Round ${round.round} Main Agent Triage (MD)`, round.triage?.triageReportFile)}>
                     {t('agentLoop.viewReport')}
                   </Button>
                 )}
+                <Button variant="ghost" icon={<FileText size={12} />} onClick={() => onOpenLog(`Round ${round.round} Main Triage Result (JSON)`, mainResultPath)}>
+                  {t('agentLoop.viewResultJson')}
+                </Button>
                 {round.triage.logFile && (
                   <Button variant="ghost" icon={<FileText size={12} />} onClick={() => onOpenLog(`Round ${round.round} Main Agent Log`, round.triage?.logFile)}>
                     {t('agentLoop.viewLog')}
@@ -1638,6 +2255,36 @@ function RoundCard({
               </div>
             </div>
             <p className="aloop__step-summary">{round.triage.summary}</p>
+            {round.triage.understandings && round.triage.understandings.length > 0 && (
+              <div>
+                <div className="aloop__muted" style={{ marginBottom: 4 }}>{t('agentLoop.audit.understandings')}</div>
+                <ul className="aloop__audit-list">
+                  {round.triage.understandings.map((u, idx) => <li key={idx}>{u}</li>)}
+                </ul>
+              </div>
+            )}
+            {round.triage.valueChecks.length > 0 && (
+              <div className="aloop__dismissed-list" data-testid={`agent-loop-triage-values-${round.round}`}>
+                <div className="aloop__muted">
+                  {t('agentLoop.audit.valueChecks', { count: round.triage.valueChecks.length })}
+                </div>
+                {round.triage.valueChecks.map((vc) => (
+                  <div key={vc.id} className="aloop__val-item">
+                    {vc.status === 'verified' ? (
+                      <CheckCircle2 size={13} className="aloop__val-icon--ok" />
+                    ) : vc.status === 'failed' ? (
+                      <XCircle size={13} className="aloop__val-icon--fail" />
+                    ) : (
+                      <Circle size={13} className="aloop__val-icon--pending" />
+                    )}
+                    <Badge tone={vc.status === 'verified' ? 'success' : vc.status === 'failed' ? 'danger' : 'neutral'}>
+                      {vc.id}: {t(`agentLoop.values.status.${vc.status}`)}
+                    </Badge>
+                    {vc.note && <span className="aloop__muted">{vc.note}</span>}
+                  </div>
+                ))}
+              </div>
+            )}
             {round.triage.acceptedFindings.length > 0 && (
               <div>
                 <div className="aloop__muted" style={{ marginBottom: 4 }}>
@@ -1679,29 +2326,82 @@ function RoundCard({
                     </Badge>
                   </span>
                 )}
+                {round.implement.timedOut && (
+                  <Badge tone="warning">{t('agentLoop.partialBadge')}</Badge>
+                )}
+                {round.implement.commitSha && (
+                  <span title={round.implement.commitMessage}>
+                    <Badge tone="neutral">
+                      {t('agentLoop.commitCheckpoint', { sha: round.implement.commitSha })}
+                    </Badge>
+                  </span>
+                )}
               </span>
               <div className="aloop__run-meta">
                 <span>{(round.implement.durationMs / 1000).toFixed(1)}s</span>
+                <Button variant="ghost" icon={<FileText size={12} />} onClick={() => onOpenLog(`Round ${round.round} Implementer Prompt`, implPromptPath)}>
+                  {t('agentLoop.viewPrompt')}
+                </Button>
+                <Button variant="ghost" icon={<FileText size={12} />} onClick={() => onOpenLog(`Round ${round.round} Implement Result (JSON)`, implResultPath)}>
+                  {t('agentLoop.viewResultJson')}
+                </Button>
+                {round.implement.diffFile && (
+                  <Button variant="ghost" icon={<FileText size={12} />} onClick={() => onOpenLog(`Round ${round.round} Full Diff`, round.implement?.diffFile)}>
+                    {t('agentLoop.viewFullDiff')}
+                  </Button>
+                )}
                 {round.implement.gitDiffSnippet && (
-                  <Button variant="ghost" onClick={() => setShowDiff((v) => !v)}>
+                  <Button variant="default" onClick={() => setShowDiff((v) => !v)}>
                     {showDiff ? t('agentLoop.hideDiff') : t('agentLoop.showDiff')}
                   </Button>
                 )}
                 {round.implement.logFile && (
-                  <Button variant="ghost" icon={<FileText size={12} />} onClick={() => onOpenLog(`Round ${round.round} Implement`, round.implement?.logFile)}>
+                  <Button variant="ghost" icon={<FileText size={12} />} onClick={() => onOpenLog(`Round ${round.round} Implement Log`, round.implement?.logFile)}>
                     {t('agentLoop.viewLog')}
                   </Button>
                 )}
               </div>
             </div>
             <p className="aloop__step-summary">{round.implement.summary}</p>
+            {round.implement.completedItems && round.implement.completedItems.length > 0 && (
+              <div>
+                <div className="aloop__muted" style={{ marginBottom: 4 }}>
+                  {t('agentLoop.audit.completedItems', { count: round.implement.completedItems.length })}
+                </div>
+                <ul className="aloop__audit-list">
+                  {round.implement.completedItems.map((item, idx) => <li key={idx}>✓ {item}</li>)}
+                </ul>
+              </div>
+            )}
+            {round.implement.remainingItems && round.implement.remainingItems.length > 0 && (
+              <div>
+                <div className="aloop__muted" style={{ marginBottom: 4 }}>
+                  {t('agentLoop.audit.remainingItems', { count: round.implement.remainingItems.length })}
+                </div>
+                <ul className="aloop__audit-list aloop__audit-list--muted">
+                  {round.implement.remainingItems.map((item, idx) => <li key={idx}>• {item}</li>)}
+                </ul>
+              </div>
+            )}
             {round.implement.testsRun && (
               <div className="aloop__muted">{t('agentLoop.testsRun')}: {round.implement.testsRun}</div>
             )}
-            {round.implement.filesChanged.length > 0 && (
-              <div className="aloop__bm-list">
-                {round.implement.filesChanged.map((f) => <Badge key={f} tone="neutral">{f}</Badge>)}
+            {mergedFilesChanged.length > 0 && (
+              <div>
+                <div className="aloop__bm-list">
+                  {visibleFiles.map((f) => <Badge key={f} tone="neutral">{f}</Badge>)}
+                  {mergedFilesChanged.length > FILE_PREVIEW_LIMIT && (
+                    <Button variant="ghost" onClick={() => setShowAllFiles((v) => !v)}>
+                      {showAllFiles
+                        ? t('agentLoop.audit.collapseFiles')
+                        : t('agentLoop.audit.showAllFiles', { count: mergedFilesChanged.length })}
+                    </Button>
+                  )}
+                </div>
               </div>
+            )}
+            {round.implement.gitDiffStat && (
+              <pre className="aloop__diff-stat">{round.implement.gitDiffStat}</pre>
             )}
             {showDiff && round.implement.gitDiffSnippet && (
               <UnifiedDiffView diff={round.implement.gitDiffSnippet} />
@@ -1718,12 +2418,19 @@ function RoundCard({
                 {t('agentLoop.role.security')} ({round.security.agent} / {formatModelDisplay(round.security.model, round.security.agent, agentModels)})
               </span>
               <div className="aloop__run-meta">
+                {round.security.timedOut && <Badge tone="warning">{t('agentLoop.partialBadge')}</Badge>}
                 <Badge tone={round.security.verdict === 'ok' ? 'success' : 'danger'}>
                   {round.security.verdict === 'ok' ? t('agentLoop.verdict.ok') : t('agentLoop.verdict.needsChanges')}
                 </Badge>
                 <span>{(round.security.durationMs / 1000).toFixed(1)}s</span>
+                <Button variant="ghost" icon={<FileText size={12} />} onClick={() => onOpenLog(`Round ${round.round} Security Prompt`, secPromptPath)}>
+                  {t('agentLoop.viewPrompt')}
+                </Button>
+                <Button variant="ghost" icon={<FileText size={12} />} onClick={() => onOpenLog(`Round ${round.round} Security Result (JSON)`, secResultPath)}>
+                  {t('agentLoop.viewResultJson')}
+                </Button>
                 {round.security.logFile && (
-                  <Button variant="ghost" icon={<FileText size={12} />} onClick={() => onOpenLog(`Round ${round.round} Security`, round.security?.logFile)}>
+                  <Button variant="ghost" icon={<FileText size={12} />} onClick={() => onOpenLog(`Round ${round.round} Security Log`, round.security?.logFile)}>
                     {t('agentLoop.viewLog')}
                   </Button>
                 )}

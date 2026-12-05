@@ -1,3 +1,4 @@
+import { spawn, type ChildProcess } from 'node:child_process'
 import { lstat, readdir, unlink } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import {
@@ -17,8 +18,10 @@ import {
   buildSecurityPrompt,
   createLoopRunId,
   detectReviewStagnation,
+  formatMorningSummaryMarkdown,
   isLoopRunning,
   isValidLoopRunId,
+  localHealthUrlFromTargets,
   mergeLoopLessons,
   mergedBenchmarks,
   normalizeGoalInput,
@@ -27,6 +30,7 @@ import {
   parseStepVerdict,
   pickImplementerForRound,
   sanitizeAgentLoopConfig,
+  sanitizeLocalHealthUrl,
   type AgentLoopConfig,
   type AgentLoopState,
   type FerretFeedbackOverview,
@@ -38,14 +42,22 @@ import {
   type LoopRole,
   type LoopRound,
   type LoopRun,
+  type LoopServerHealth,
   type LoopStepResult,
   type LoopTriageResult
 } from '@shared/agentLoop'
+import { tokenizeStartupCommand } from '@shared/agentLaunch'
 import type { AgentPreferences, Project } from '@shared/types'
+import { searchDirs } from '../agentDetection'
+import { resolveTrustedExecutable } from '../agentExecutable'
+import { resolveSpawn } from '../platform/windowsSpawn'
 import { assertContained, mkdirContained, readFileNoFollow, writeFileNoFollow } from '../sessions/containment'
 import { ensureGitExclude } from '../sessions/gitexclude'
 import {
   collectLoopRoundContext,
+  createGitCheckpointCommit,
+  prepareGitCheckpointBranch,
+  probeLocalHealth,
   readFerretFeedbackOverview,
   readGitSnapshot,
   type LoopContextCollectorDeps
@@ -70,6 +82,16 @@ export interface AgentLoopServiceDeps extends LoopContextCollectorDeps {
   discoverModels?: (refresh?: boolean) => Promise<Record<string, LoopModelOption[]>>
   /** テストで差し替え可能な他フィードバック概要の取得 */
   readFeedbackOverview?: () => Promise<FerretFeedbackOverview>
+  /** 長時間実行中の OS スリープ防止（Wake Lock）を取得し、解除関数を返す */
+  acquireWakeLock?: () => (() => void) | null
+  /** テストで差し替え可能な localhost 死活監視 */
+  probeHealth?: (url: string) => Promise<LoopServerHealth>
+  /** テストで差し替え可能な開発サーバー自動再起動 */
+  restartDevServer?: (root: string, command: string) => Promise<boolean>
+  /** ステップ失敗時のリトライ回数（既定 2） */
+  stepRetryCount?: number
+  /** リトライ待機ミリ秒（既定 5000。テスト時は短縮可） */
+  retryDelayMs?: number
   /** テストで差し替え可能な現在時刻 */
   now?: () => Date
 }
@@ -94,6 +116,8 @@ export class AgentLoopService {
   private readonly fetchModels: (refresh?: boolean) => Promise<Record<string, LoopModelOption[]>>
   private readonly fetchFeedbackOverview: () => Promise<FerretFeedbackOverview>
   private active: ActiveExecution | null = null
+  private wakeLockRelease: (() => void) | null = null
+  private managedDevServer: ChildProcess | null = null
   private liveLogsMap = new Map<LoopRole, LoopLiveLog>()
   private stepControls = new Map<LoopRole, AgentStepControls>()
   private lastLogEmitAt = 0
@@ -183,7 +207,8 @@ export class AgentLoopService {
         liveLogs: [],
         agentModels,
         ferretFeedback,
-        defaultPrompt: this.resolveDefaultPrompt()
+        defaultPrompt: this.resolveDefaultPrompt(),
+        skipPermissions: Boolean(this.deps.getAgentPrefs().skipPermissions)
       }
     }
     const [config, runs, lessons] = await Promise.all([
@@ -195,7 +220,7 @@ export class AgentLoopService {
     // アプリ再起動などで実行中のまま残ったランは stopped として扱う
     const normalizedRuns = runs.map((r) => (
       isLoopRunning(r.status) && r.id !== activeRunId
-        ? { ...r, status: 'stopped' as const, error: r.error ?? 'Interrupted (app restarted)' }
+        ? { ...r, status: 'stopped' as const, wakeLockActive: false, error: r.error ?? 'Interrupted (app restarted)' }
         : r
     ))
     const activeLogs = this.active?.root === root ? this.currentLiveLogs() : []
@@ -212,7 +237,8 @@ export class AgentLoopService {
       liveLogs: activeLogs,
       agentModels,
       ferretFeedback,
-      defaultPrompt: this.resolveDefaultPrompt()
+      defaultPrompt: this.resolveDefaultPrompt(),
+      skipPermissions: Boolean(this.deps.getAgentPrefs().skipPermissions)
     }
   }
 
@@ -243,8 +269,13 @@ export class AgentLoopService {
 
     const projectBenchmarks = benchmarksFromProjectTargets(project?.urls)
     const benchmarks = mergedBenchmarks(projectBenchmarks, config.benchmarks)
-    const createdAt = this.now().toISOString()
-    const runId = createLoopRunId(this.now())
+    const effectiveHealthUrl = sanitizeLocalHealthUrl(config.healthCheckUrl) || localHealthUrlFromTargets(project?.urls)
+    const nowDate = this.now()
+    const createdAt = nowDate.toISOString()
+    const deadlineAt = config.maxDurationHours > 0
+      ? new Date(nowDate.getTime() + config.maxDurationHours * 3600_000).toISOString()
+      : undefined
+    const runId = createLoopRunId(nowDate)
     // 新しいランでは各価値要件を未確認（pending）から誠実に検証し直す
     const initialValueRequirements = config.valueRequirements.map((v) => ({
       id: v.id,
@@ -266,6 +297,11 @@ export class AgentLoopService {
       updatedAt: createdAt,
       currentRound: 1,
       maxRounds: config.maxRounds,
+      maxDurationHours: config.maxDurationHours,
+      ...(deadlineAt ? { deadlineAt } : {}),
+      gitCheckpointMode: config.gitCheckpointMode,
+      ...(effectiveHealthUrl ? { healthCheckUrl: effectiveHealthUrl } : {}),
+      ...(config.devServerCommand ? { devServerCommand: config.devServerCommand } : {}),
       executionMode: config.executionMode,
       securityMode: config.securityMode,
       useGoalCommand: config.useGoalCommand,
@@ -315,6 +351,115 @@ export class AgentLoopService {
     return state
   }
 
+  /**
+   * 停止・エラー・上限到達で止まったランを続きから再開する（必要なら最大ラウンド数を自動延長）。
+   * 実装ステップが途中で止まっていても、作業ツリーに実変更があれば途中経過として記録し次ラウンドの検証から続行する。
+   */
+  async resumeRun(runId: string, opts?: { extraRounds?: number; note?: string }): Promise<AgentLoopState> {
+    const { root } = this.deps.getWorkspace()
+    if (!root) throw new Error('Open a project folder first.')
+    if (this.active) throw new Error('An Agent Loop is already running.')
+    const run = await this.readRun(root, runId)
+    if (!run) throw new Error(`Run not found: ${runId}`)
+    if (isLoopRunning(run.status)) throw new Error('This run is already running.')
+    if (run.status === 'awaiting_approval') {
+      return this.continueRun(runId, opts?.note)
+    }
+
+    const note = opts?.note?.trim()
+    if (note) {
+      run.steeringNotes.push({
+        at: this.now().toISOString(),
+        round: run.currentRound,
+        text: note.slice(0, AGENT_LOOP_LIMITS.maxSteeringChars)
+      })
+    }
+
+    const latest = run.rounds[run.rounds.length - 1]
+    let resumePending = false
+    if (latest) {
+      const useTriage = run.useMainAgentTriage ?? true
+      const triageDone = !useTriage || Boolean(latest.triage)
+      if (latest.implement || latest.finishedAt) {
+        run.currentRound = latest.round + 1
+        run.pendingNext = null
+      } else if (latest.review && triageDone) {
+        // 前回が実装途中で止まった場合、作業ツリーに実変更が残っていれば途中成果として記録して次ラウンドの再検証へ進める
+        const git = await readGitSnapshot(root)
+        const hasNewEdits = Boolean((git.changedFiles?.length ?? 0) > 0 && git.diffStat !== latest.context.gitDiffStat)
+        if (hasNewEdits) {
+          const roundRel = `${AGENT_LOOP_DIR}/${run.id}/round-${latest.round}`
+          const delegated = (latest.triage ? latest.triage.acceptedFindings : latest.review.findings).map((f) => ({
+            id: f.id,
+            severity: f.severity,
+            title: f.title,
+            ...(f.file ? { file: f.file } : {})
+          }))
+          latest.implement = {
+            agent: run.roles.implementer.agent,
+            model: run.roles.implementer.model,
+            summary: `Recovered partial implementation progress from workspace (${git.changedFiles?.length ?? 0} files modified) before resuming in next round.`,
+            filesChanged: git.changedFiles ?? [],
+            ...(git.changedFiles?.length ? { gitChangedFiles: git.changedFiles } : {}),
+            ...(delegated.length ? { delegatedFindings: delegated } : {}),
+            ...(git.diffStat ? { gitDiffStat: git.diffStat } : {}),
+            ...(git.diffSnippet ? { gitDiffSnippet: git.diffSnippet } : {}),
+            promptFile: `${roundRel}/implementer-prompt.md`,
+            resultFile: `${roundRel}/implementer-result.json`,
+            startedAt: latest.triage?.finishedAt ?? latest.review.finishedAt,
+            finishedAt: this.now().toISOString(),
+            durationMs: 0,
+            exitCode: null,
+            timedOut: true
+          }
+          latest.finishedAt = this.now().toISOString()
+          run.currentRound = latest.round + 1
+          run.pendingNext = null
+        } else {
+          run.currentRound = latest.round
+          run.pendingNext = 'implement'
+          resumePending = true
+        }
+      } else {
+        latest.finishedAt = this.now().toISOString()
+        run.currentRound = latest.round + 1
+        run.pendingNext = null
+      }
+    }
+
+    const extra = typeof opts?.extraRounds === 'number' && Number.isFinite(opts.extraRounds)
+      ? Math.max(0, Math.min(20, Math.round(opts.extraRounds)))
+      : 5
+    if (run.currentRound > run.maxRounds || run.status === 'max_rounds' || (extra > 0 && run.currentRound >= run.maxRounds)) {
+      const targetMax = Math.max(run.currentRound, run.maxRounds + Math.max(1, extra))
+      run.maxRounds = Math.min(AGENT_LOOP_LIMITS.maxRounds, targetMax)
+    }
+
+    const config = await this.readConfig(root)
+    const hours = run.maxDurationHours ?? config.maxDurationHours
+    if (hours > 0) {
+      const nowMs = this.now().getTime()
+      const existingDeadline = run.deadlineAt ? Date.parse(run.deadlineAt) : 0
+      if (!Number.isFinite(existingDeadline) || existingDeadline <= nowMs + 60_000) {
+        run.deadlineAt = new Date(nowMs + hours * 3600_000).toISOString()
+      }
+    }
+
+    run.status = 'collecting'
+    delete run.error
+    delete run.finishedAt
+    delete run.finalSummary
+    run.updatedAt = this.now().toISOString()
+
+    const controller = new AbortController()
+    this.active = { root, runId: run.id, controller }
+    await this.writeRun(root, run)
+    const state = await this.publish()
+
+    void this.driveLoop(root, run, config, controller.signal, resumePending).catch(() => undefined)
+    return state
+  }
+
   /** 人が今の状態で OK としてループを完了させる */
   async approveRun(runId: string, note?: string): Promise<AgentLoopState> {
     const { root } = this.deps.getWorkspace()
@@ -336,9 +481,11 @@ export class AgentLoopService {
     }
     run.status = 'approved'
     run.pendingNext = null
+    run.wakeLockActive = false
     run.finishedAt = this.now().toISOString()
     run.updatedAt = run.finishedAt
     run.finalSummary = run.finalSummary || 'Approved by human.'
+    await this.persistMorningSummary(root, run)
     await this.persistLessons(root, run)
     await this.writeRun(root, run)
     return this.publish()
@@ -397,11 +544,14 @@ export class AgentLoopService {
       if (run && isLoopRunning(run.status)) {
         run.status = 'stopped'
         run.pendingNext = null
+        run.wakeLockActive = false
         run.finishedAt = this.now().toISOString()
         run.updatedAt = run.finishedAt
+        await this.persistMorningSummary(current.root, run)
         await this.writeRun(current.root, run)
         await this.persistLessons(current.root, run)
       }
+      this.releaseLoopWakeLock()
       this.active = null
       this.stepControls.clear()
       this.clearLiveLogs()
@@ -409,12 +559,14 @@ export class AgentLoopService {
     return this.publish()
   }
 
-  /** アプリ終了時に動いている Agent プロセスを確実に止める */
+  /** アプリ終了時に動いている Agent プロセス・管理 dev サーバー・Wake Lock を確実に止める */
   shutdown(): void {
     if (this.active) {
       this.active.controller.abort()
       this.active = null
     }
+    this.releaseLoopWakeLock()
+    this.stopManagedDevServer()
     if (this.logTimer) clearTimeout(this.logTimer)
     this.logTimer = null
     this.stepControls.clear()
@@ -456,6 +608,8 @@ export class AgentLoopService {
     signal: AbortSignal,
     resuming = false
   ): Promise<void> {
+    this.acquireLoopWakeLock()
+    run.wakeLockActive = Boolean(this.wakeLockRelease)
     try {
       let extraEnv: Record<string, string> = {}
       if (this.deps.getBrowserEnv) {
@@ -467,6 +621,22 @@ export class AgentLoopService {
       const useMainTriage = run.useMainAgentTriage ?? config.useMainAgentTriage
       const executionEngine: LoopExecutionEngine = run.executionEngine ?? config.executionEngine ?? 'terminal'
       const requireAllHumanValues = run.continueUntilAllValuesMet ?? config.continueUntilAllValuesMet ?? true
+      const gitMode = run.gitCheckpointMode ?? config.gitCheckpointMode ?? 'branch'
+
+      // 初回開始時に安全ブランチ＆ベースラインコミットを準備（失敗してもループは止めない）
+      if (gitMode !== 'off' && !run.workingBranch) {
+        const prep: { startBranch?: string; startCommit?: string; workingBranch?: string } =
+          await prepareGitCheckpointBranch(root, run.id, gitMode).catch(() => ({}))
+        if (prep.startBranch) run.startBranch = prep.startBranch
+        if (prep.startCommit) run.startCommit = prep.startCommit
+        if (prep.workingBranch) run.workingBranch = prep.workingBranch
+      }
+
+      const isTimeBudgetExceeded = (): boolean => {
+        if (!run.deadlineAt) return false
+        const deadline = Date.parse(run.deadlineAt)
+        return Number.isFinite(deadline) && this.now().getTime() >= deadline
+      }
 
       const unverifiedValueFindings = (): LoopFinding[] => {
         if (!requireAllHumanValues || !run.valueRequirements?.length) return []
@@ -586,18 +756,35 @@ export class AgentLoopService {
         }
       }
 
+      let consecutiveRoundErrors = 0
+
       while (run.currentRound <= run.maxRounds) {
         if (signal.aborted) return
+        // 時間予算（例: 10時間）に達していたら、進行中ラウンドを壊さずここで綺麗に完了して朝の成果レポートを保存する
+        if (run.rounds.length > 0 && isTimeBudgetExceeded()) {
+          await this.finishRun(
+            root,
+            run,
+            'time_limit',
+            `Reached time budget (${run.maxDurationHours ?? config.maxDurationHours}h) after ${run.rounds.length} round(s).`
+          )
+          return
+        }
         // 途中で差し込まれたステアリング指示を最新の保存状態から取り込む
         await this.syncSteeringFromDisk(root, run)
 
-        // 1. コンテキスト収集（スクショ・ベンチマーク・エラーログ・Ferret他フィードバック・git 差分）
+        // 1. コンテキスト収集（スクショ・ベンチマーク・エラーログ・Ferret他フィードバック・git 差分・localhost 死活監視）
         run.status = 'collecting'
         run.updatedAt = this.now().toISOString()
         await this.writeRun(root, run)
         await this.publish()
 
-        const lessonsText = await this.readLessons(root)
+        const [lessonsText, serverHealth] = await Promise.all([
+          this.readLessons(root),
+          this.ensureServerHealthy(root, run, signal)
+        ])
+        if (signal.aborted) return
+
         const lessonsCount = lessonsText.split(/\r?\n/).filter((l) => l.trim().startsWith('- ')).length
         const context = await collectLoopRoundContext({
           root,
@@ -612,6 +799,7 @@ export class AgentLoopService {
           lessonsCount,
           deps: this.deps
         })
+        if (serverHealth) context.serverHealth = serverHealth
         if (signal.aborted) return
 
         const roundObj: LoopRound = {
@@ -623,48 +811,140 @@ export class AgentLoopService {
         await this.writeRun(root, run)
         await this.publish()
 
-        // 2-A. 並列モード（1. レビュー + 3. セキュリティを同時実行 → メイン精査 → まとめて 2. 実装で修正）
-        if (run.securityMode === 'parallel') {
-          run.status = 'reviewing_and_security'
-          run.updatedAt = this.now().toISOString()
-          await this.writeRun(root, run)
-          await this.publish()
+        try {
+          // 2-A. 並列モード（1. レビュー + 3. セキュリティを同時実行 → メイン精査 → まとめて 2. 実装で修正）
+          if (run.securityMode === 'parallel') {
+            run.status = 'reviewing_and_security'
+            run.updatedAt = this.now().toISOString()
+            await this.writeRun(root, run)
+            await this.publish()
 
-          const [review, sec] = await Promise.all([
-            this.runReviewStep(root, run, roundObj, lessonsText, extraEnv, signal, {
-              useChrome,
-              useGoalCommand,
-              executionEngine,
-              manageStatus: false
-            }),
-            this.runSecurityStep(root, run, roundObj, extraEnv, signal, {
-              useGoalCommand,
-              executionEngine,
-              manageStatus: false
-            })
-          ])
-          if (signal.aborted) return
+            const [review, sec] = await Promise.all([
+              this.runStepWithRetry(
+                () => this.runReviewStep(root, run, roundObj, lessonsText, extraEnv, signal, {
+                  useChrome,
+                  useGoalCommand,
+                  executionEngine,
+                  manageStatus: false
+                }),
+                signal
+              ),
+              this.runStepWithRetry(
+                () => this.runSecurityStep(root, run, roundObj, extraEnv, signal, {
+                  useGoalCommand,
+                  executionEngine,
+                  manageStatus: false
+                }),
+                signal
+              )
+            ])
+            if (signal.aborted) return
 
-          if (useMainTriage) {
-            await this.runMainTriageStep(root, run, roundObj, review, lessonsText, extraEnv, signal, {
+            if (useMainTriage) {
+              await this.runStepWithRetry(
+                () => this.runMainTriageStep(root, run, roundObj, review, lessonsText, extraEnv, signal, {
+                  useChrome,
+                  useGoalCommand,
+                  executionEngine
+                }),
+                signal
+              )
+              if (signal.aborted) return
+            }
+
+            const decision = effectiveReviewDecision(roundObj)
+            if (decision.verdict === 'ok' && sec.verdict === 'ok') {
+              roundObj.finishedAt = this.now().toISOString()
+              await this.finishRun(root, run, 'approved', decision.summary)
+              return
+            }
+
+            const { source, findings, summary } = combineRoundIssues(roundObj)
+            if (run.currentRound >= run.maxRounds) {
+              roundObj.finishedAt = this.now().toISOString()
+              await this.finishRun(root, run, 'max_rounds', summary)
+              return
+            }
+
+            if (run.executionMode === 'supervised') {
+              await this.pauseForApproval(root, run, 'implement')
+              return
+            }
+
+            await this.runImplementStep(root, run, roundObj, source, findings, summary, extraEnv, signal, { useGoalCommand, executionEngine })
+            if (signal.aborted) return
+            roundObj.finishedAt = this.now().toISOString()
+            consecutiveRoundErrors = 0
+            await this.persistMorningSummary(root, run)
+            run.currentRound += 1
+            continue
+          }
+
+          // 2-B. 通常モード（1. Reviewer Subagent → 2. Main Agent 精査・価値確認 → 必要なら 3. Implementer Subagent → 最後に Security）
+          const review = await this.runStepWithRetry(
+            () => this.runReviewStep(root, run, roundObj, lessonsText, extraEnv, signal, {
               useChrome,
               useGoalCommand,
               executionEngine
-            })
+            }),
+            signal
+          )
+          if (signal.aborted) return
+
+          if (useMainTriage) {
+            await this.runStepWithRetry(
+              () => this.runMainTriageStep(root, run, roundObj, review, lessonsText, extraEnv, signal, {
+                useChrome,
+                useGoalCommand,
+                executionEngine
+              }),
+              signal
+            )
             if (signal.aborted) return
           }
 
           const decision = effectiveReviewDecision(roundObj)
-          if (decision.verdict === 'ok' && sec.verdict === 'ok') {
+          if (decision.verdict === 'ok') {
+            // レビュー＋メイン価値検証 OK → セキュリティチェックへ（on-approve または every-round）
+            if (run.securityMode !== 'off') {
+              if (run.executionMode === 'supervised') {
+                await this.pauseForApproval(root, run, 'security')
+                return
+              }
+              const sec = await this.runStepWithRetry(
+                () => this.runSecurityStep(root, run, roundObj, extraEnv, signal, { useGoalCommand, executionEngine }),
+                signal
+              )
+              if (signal.aborted) return
+              if (sec.verdict === 'ok') {
+                roundObj.finishedAt = this.now().toISOString()
+                await this.finishRun(root, run, 'approved', decision.summary)
+                return
+              }
+              // セキュリティで指摘が出た → Implementer に修正させて次のラウンドで再レビュー！
+              if (run.currentRound >= run.maxRounds) {
+                roundObj.finishedAt = this.now().toISOString()
+                await this.finishRun(root, run, 'max_rounds', `Security audit found issues on final round ${run.maxRounds}.`)
+                return
+              }
+              await this.runImplementStep(root, run, roundObj, 'security', sec.findings, sec.summary, extraEnv, signal, { useGoalCommand, executionEngine })
+              if (signal.aborted) return
+              roundObj.finishedAt = this.now().toISOString()
+              consecutiveRoundErrors = 0
+              await this.persistMorningSummary(root, run)
+              run.currentRound += 1
+              continue
+            }
+
             roundObj.finishedAt = this.now().toISOString()
             await this.finishRun(root, run, 'approved', decision.summary)
             return
           }
 
-          const { source, findings, summary } = combineRoundIssues(roundObj)
+          // 要修正（needs_changes）または人間の価値要件が未達
           if (run.currentRound >= run.maxRounds) {
             roundObj.finishedAt = this.now().toISOString()
-            await this.finishRun(root, run, 'max_rounds', summary)
+            await this.finishRun(root, run, 'max_rounds', decision.summary)
             return
           }
 
@@ -673,91 +953,43 @@ export class AgentLoopService {
             return
           }
 
-          await this.runImplementStep(root, run, roundObj, source, findings, summary, extraEnv, signal, { useGoalCommand, executionEngine })
+          // 3. Implementer Subagent（既定: Antigravity / Gemini 4 Neon High）で修正
+          await this.runImplementStep(root, run, roundObj, 'review', decision.findings, decision.summary, extraEnv, signal, { useGoalCommand, executionEngine })
           if (signal.aborted) return
+
+          // every-round なら修正直後にもセキュリティチェックを走らせる
+          if (run.securityMode === 'every-round') {
+            const sec = await this.runStepWithRetry(
+              () => this.runSecurityStep(root, run, roundObj, extraEnv, signal, { useGoalCommand, executionEngine }),
+              signal
+            )
+            if (signal.aborted) return
+            if (sec.verdict === 'needs_changes') {
+              await this.runImplementStep(root, run, roundObj, 'security', sec.findings, sec.summary, extraEnv, signal, { useGoalCommand, executionEngine })
+              if (signal.aborted) return
+            }
+          }
+
           roundObj.finishedAt = this.now().toISOString()
+          consecutiveRoundErrors = 0
+          await this.persistMorningSummary(root, run)
           run.currentRound += 1
-          continue
-        }
-
-        // 2-B. 通常モード（1. Reviewer Subagent → 2. Main Agent 精査・価値確認 → 必要なら 3. Implementer Subagent → 最後に Security）
-        const review = await this.runReviewStep(root, run, roundObj, lessonsText, extraEnv, signal, {
-          useChrome,
-          useGoalCommand,
-          executionEngine
-        })
-        if (signal.aborted) return
-
-        if (useMainTriage) {
-          await this.runMainTriageStep(root, run, roundObj, review, lessonsText, extraEnv, signal, {
-            useChrome,
-            useGoalCommand,
-            executionEngine
-          })
-          if (signal.aborted) return
-        }
-
-        const decision = effectiveReviewDecision(roundObj)
-        if (decision.verdict === 'ok') {
-          // レビュー＋メイン価値検証 OK → セキュリティチェックへ（on-approve または every-round）
-          if (run.securityMode !== 'off') {
-            if (run.executionMode === 'supervised') {
-              await this.pauseForApproval(root, run, 'security')
-              return
-            }
-            const sec = await this.runSecurityStep(root, run, roundObj, extraEnv, signal, { useGoalCommand, executionEngine })
-            if (signal.aborted) return
-            if (sec.verdict === 'ok') {
-              roundObj.finishedAt = this.now().toISOString()
-              await this.finishRun(root, run, 'approved', decision.summary)
-              return
-            }
-            // セキュリティで指摘が出た → Implementer に修正させて次のラウンドで再レビュー！
-            if (run.currentRound >= run.maxRounds) {
-              roundObj.finishedAt = this.now().toISOString()
-              await this.finishRun(root, run, 'max_rounds', `Security audit found issues on final round ${run.maxRounds}.`)
-              return
-            }
-            await this.runImplementStep(root, run, roundObj, 'security', sec.findings, sec.summary, extraEnv, signal, { useGoalCommand, executionEngine })
-            if (signal.aborted) return
-            roundObj.finishedAt = this.now().toISOString()
-            run.currentRound += 1
-            continue
-          }
-
+        } catch (roundErr) {
+          if (signal.aborted) throw roundErr
+          const msg = roundErr instanceof Error ? roundErr.message : String(roundErr)
+          roundObj.error = msg
           roundObj.finishedAt = this.now().toISOString()
-          await this.finishRun(root, run, 'approved', decision.summary)
-          return
-        }
-
-        // 要修正（needs_changes）または人間の価値要件が未達
-        if (run.currentRound >= run.maxRounds) {
-          roundObj.finishedAt = this.now().toISOString()
-          await this.finishRun(root, run, 'max_rounds', decision.summary)
-          return
-        }
-
-        if (run.executionMode === 'supervised') {
-          await this.pauseForApproval(root, run, 'implement')
-          return
-        }
-
-        // 3. Implementer Subagent（既定: Antigravity / Gemini 4 Neon High）で修正
-        await this.runImplementStep(root, run, roundObj, 'review', decision.findings, decision.summary, extraEnv, signal, { useGoalCommand, executionEngine })
-        if (signal.aborted) return
-
-        // every-round なら修正直後にもセキュリティチェックを走らせる
-        if (run.securityMode === 'every-round') {
-          const sec = await this.runSecurityStep(root, run, roundObj, extraEnv, signal, { useGoalCommand, executionEngine })
-          if (signal.aborted) return
-          if (sec.verdict === 'needs_changes') {
-            await this.runImplementStep(root, run, roundObj, 'security', sec.findings, sec.summary, extraEnv, signal, { useGoalCommand, executionEngine })
-            if (signal.aborted) return
+          consecutiveRoundErrors += 1
+          await this.persistMorningSummary(root, run).catch(() => undefined)
+          await this.writeRun(root, run).catch(() => undefined)
+          await this.publish().catch(() => undefined)
+          // 1〜2回の突発エラーでは夜間長時間実行を止めず、次ラウンドで自動回復を試みる
+          if (consecutiveRoundErrors >= 3 || run.currentRound >= run.maxRounds) {
+            throw roundErr
           }
+          await this.delayWithAbort(this.deps.retryDelayMs ?? 5000, signal)
+          run.currentRound += 1
         }
-
-        roundObj.finishedAt = this.now().toISOString()
-        run.currentRound += 1
       }
 
       await this.finishRun(root, run, 'max_rounds', `Reached max rounds (${run.maxRounds}).`)
@@ -765,20 +997,26 @@ export class AgentLoopService {
       if (signal.aborted) {
         if (isLoopRunning(run.status)) {
           run.status = 'stopped'
+          run.wakeLockActive = false
           run.finishedAt = this.now().toISOString()
           run.updatedAt = run.finishedAt
+          await this.persistMorningSummary(root, run).catch(() => undefined)
           await this.writeRun(root, run).catch(() => undefined)
         }
       } else {
         run.status = 'error'
+        run.wakeLockActive = false
         run.error = err instanceof Error ? err.message : String(err)
         run.finishedAt = this.now().toISOString()
         run.updatedAt = run.finishedAt
+        await this.persistMorningSummary(root, run).catch(() => undefined)
         await this.writeRun(root, run).catch(() => undefined)
         await this.persistLessons(root, run).catch(() => undefined)
       }
       await this.publish().catch(() => undefined)
     } finally {
+      this.releaseLoopWakeLock()
+      run.wakeLockActive = false
       if (this.active?.runId === run.id) {
         this.active = null
       }
@@ -825,6 +1063,7 @@ export class AgentLoopService {
       resultFile
     })
 
+    await this.writeStepPrompt(root, promptFile, prompt)
     const startedAt = this.now().toISOString()
     this.startLiveLog(run.id, roundObj.round, 'reviewer', roleCfg.agent, roleCfg.model, startedAt, {
       promptFile,
@@ -855,13 +1094,21 @@ export class AgentLoopService {
     this.stepControls.delete('reviewer')
     this.clearLiveLogs('reviewer')
 
-    if (execRes.timedOut) throw new Error('Reviewer agent timed out.')
     if (execRes.aborted) throw new Error('Aborted')
 
-    const logFile = await this.writeStepLog(root, run.id, roundObj.round, 'reviewer', execRes.output, execRes.stderr)
-    const parsed = parseStepVerdict(execRes.output, 'reviewer')
+    const existingReport = await this.readContainedOptional(root, reviewReportFile)
+    const effectiveOutput = execRes.output.trim() || existingReport.trim()
+    const logFile = await this.writeStepLog(root, run.id, roundObj.round, 'reviewer', effectiveOutput, execRes.stderr)
+    if (execRes.timedOut && !effectiveOutput) {
+      throw new Error('Reviewer agent timed out with no output.')
+    }
+
+    const parsed = parseStepVerdict(effectiveOutput, 'reviewer')
+    const summaryText = execRes.timedOut
+      ? `[Partial / time limit reached] ${parsed.summary}`
+      : parsed.summary
     const ensuredReport = await this.ensureMarkdownReport(root, reviewReportFile, () =>
-      this.formatFallbackReviewMarkdown(roundObj.round, roleCfg.agent, roleCfg.model, parsed.summary, parsed.findings, parsed.valueProofScore)
+      this.formatFallbackReviewMarkdown(roundObj.round, roleCfg.agent, roleCfg.model, summaryText, parsed.findings, parsed.valueProofScore)
     )
     const step: LoopStepResult = {
       role: 'reviewer',
@@ -869,15 +1116,20 @@ export class AgentLoopService {
       model: roleCfg.model,
       verdict: parsed.verdict,
       ...(parsed.valueProofScore !== undefined ? { valueProofScore: parsed.valueProofScore } : {}),
-      summary: parsed.summary,
+      summary: summaryText,
       findings: parsed.findings,
       lessons: parsed.lessons,
+      ...(parsed.checkedItems.length > 0 ? { checkedItems: parsed.checkedItems } : {}),
+      ...(parsed.understandings.length > 0 ? { understandings: parsed.understandings } : {}),
       startedAt,
       finishedAt: this.now().toISOString(),
       durationMs: execRes.durationMs,
       exitCode: execRes.exitCode,
+      promptFile,
+      resultFile,
       ...(logFile ? { logFile } : {}),
       ...(ensuredReport ? { reportFile: ensuredReport } : {}),
+      ...(execRes.timedOut ? { timedOut: true } : {}),
       ...(parsed.parseFallback ? { parseFallback: true } : {})
     }
     roundObj.review = step
@@ -926,6 +1178,7 @@ export class AgentLoopService {
       valueRequirements: run.valueRequirements
     })
 
+    await this.writeStepPrompt(root, promptFile, prompt)
     const startedAt = this.now().toISOString()
     this.startLiveLog(run.id, roundObj.round, 'main', roleCfg.agent, roleCfg.model, startedAt, {
       promptFile,
@@ -956,33 +1209,41 @@ export class AgentLoopService {
     this.stepControls.delete('main')
     this.clearLiveLogs('main')
 
-    if (execRes.timedOut) throw new Error('Main agent timed out during triage.')
     if (execRes.aborted) throw new Error('Aborted')
 
-    const logFile = await this.writeStepLog(root, run.id, roundObj.round, 'main', execRes.output, execRes.stderr)
-    const parsed = parseMainTriage(execRes.output, review.findings, run.valueRequirements ?? [])
+    const existingTriage = await this.readContainedOptional(root, triageReportFile)
+    const effectiveOutput = execRes.output.trim() || existingTriage.trim()
+    const logFile = await this.writeStepLog(root, run.id, roundObj.round, 'main', effectiveOutput, execRes.stderr)
+    const parsed = parseMainTriage(effectiveOutput, review.findings, run.valueRequirements ?? [])
     if (run.valueRequirements?.length && parsed.valueChecks.length > 0) {
       run.valueRequirements = applyValueChecks(run.valueRequirements, parsed.valueChecks, roundObj.round)
     }
+    const summaryText = execRes.timedOut
+      ? `[Partial / time limit reached] ${parsed.summary}`
+      : parsed.summary
     const ensuredTriage = await this.ensureMarkdownReport(root, triageReportFile, () =>
-      this.formatFallbackTriageMarkdown(roundObj.round, roleCfg.agent, roleCfg.model, parsed)
+      this.formatFallbackTriageMarkdown(roundObj.round, roleCfg.agent, roleCfg.model, { ...parsed, summary: summaryText })
     )
     const triage: LoopTriageResult = {
       agent: roleCfg.agent,
       model: roleCfg.model,
       verdict: parsed.verdict,
       allHumanValuesSatisfied: parsed.allHumanValuesSatisfied,
-      summary: parsed.summary,
+      summary: summaryText,
       acceptedFindings: parsed.acceptedFindings,
       dismissedFindings: parsed.dismissedFindings,
       valueChecks: parsed.valueChecks,
       lessons: parsed.lessons,
+      ...(parsed.understandings.length > 0 ? { understandings: parsed.understandings } : {}),
       ...(ensuredTriage ? { triageReportFile: ensuredTriage } : {}),
+      promptFile,
+      resultFile,
       startedAt,
       finishedAt: this.now().toISOString(),
       durationMs: execRes.durationMs,
       exitCode: execRes.exitCode,
       ...(logFile ? { logFile } : {}),
+      ...(execRes.timedOut ? { timedOut: true } : {}),
       ...(parsed.parseFallback ? { parseFallback: true } : {})
     }
     roundObj.triage = triage
@@ -1044,6 +1305,14 @@ export class AgentLoopService {
         : {})
     })
 
+    await this.writeStepPrompt(root, promptFile, prompt)
+    const delegatedFindings = findings.map((f) => ({
+      id: f.id,
+      severity: f.severity,
+      title: f.title,
+      ...(f.file ? { file: f.file } : {})
+    }))
+
     const startedAt = this.now().toISOString()
     this.startLiveLog(run.id, roundObj.round, 'implementer', roleCfg.agent, roleCfg.model, startedAt, {
       promptFile,
@@ -1071,27 +1340,57 @@ export class AgentLoopService {
     this.stepControls.delete('implementer')
     this.clearLiveLogs('implementer')
 
-    if (execRes.timedOut) throw new Error('Implementer agent timed out.')
     if (execRes.aborted) throw new Error('Aborted')
 
+    // タイムアウトしても途中成果とログ・git 差分を確実に記録し、ループを止めずに次ラウンドの再検証へ進める
     const [logFile, git] = await Promise.all([
       this.writeStepLog(root, run.id, roundObj.round, 'implementer', execRes.output, execRes.stderr),
       readGitSnapshot(root)
     ])
     const parsed = parseImplementReport(execRes.output)
+    const gitChangedFiles = git.changedFiles ?? []
+    const filesChanged = parsed.filesChanged.length > 0 ? parsed.filesChanged : gitChangedFiles
+    const summary = execRes.timedOut
+      ? (parsed.summary && parsed.summary !== 'Implementation step finished.'
+          ? `[Partial / time limit reached — continuing to next round] ${parsed.summary}`
+          : `Reached step time limit with partial progress saved (${filesChanged.length} file(s) modified). Continuing to the next round to verify and complete remaining fixes.`)
+      : parsed.summary
+    // 完全な差分は round-N/changes.diff に退避し、run JSON の肥大化（50ラウンド超）を防ぐ
+    const diffFile = git.diffSnippet
+      ? await this.writeStepDiff(root, run.id, roundObj.round, git.diffSnippet)
+      : null
+    const inlineDiff = git.diffSnippet ? git.diffSnippet.slice(0, AGENT_LOOP_LIMITS.maxInlineDiffChars) : undefined
+
+    // Git チェックポイントモードが有効なら、このラウンドの変更をコミットして安全に巻き戻せる履歴を残す
+    const gitMode = run.gitCheckpointMode ?? 'branch'
+    const checkpoint: { sha?: string; message?: string } = gitMode !== 'off' && gitChangedFiles.length > 0
+      ? await createGitCheckpointCommit(root, roundObj.round, summary).catch(() => ({}))
+      : {}
+
     const impl: LoopImplementResult = {
       agent: roleCfg.agent,
       model: roleCfg.model,
-      summary: parsed.summary,
-      filesChanged: parsed.filesChanged,
+      summary,
+      filesChanged,
+      ...(gitChangedFiles.length > 0 ? { gitChangedFiles } : {}),
+      ...(parsed.completedItems.length > 0 ? { completedItems: parsed.completedItems } : {}),
+      ...(parsed.remainingItems.length > 0 ? { remainingItems: parsed.remainingItems } : {}),
+      ...(delegatedFindings.length > 0 ? { delegatedFindings } : {}),
+      ...(reviewSummary.trim() ? { delegatedSummary: reviewSummary.trim().slice(0, 600) } : {}),
       ...(parsed.testsRun ? { testsRun: parsed.testsRun } : {}),
       ...(git.diffStat ? { gitDiffStat: git.diffStat } : {}),
-      ...(git.diffSnippet ? { gitDiffSnippet: git.diffSnippet } : {}),
+      ...(inlineDiff ? { gitDiffSnippet: inlineDiff } : {}),
+      ...(diffFile ? { diffFile } : {}),
+      ...(checkpoint.sha ? { commitSha: checkpoint.sha } : {}),
+      ...(checkpoint.message ? { commitMessage: checkpoint.message } : {}),
       startedAt,
       finishedAt: this.now().toISOString(),
       durationMs: execRes.durationMs,
       exitCode: execRes.exitCode,
+      promptFile,
+      resultFile,
       ...(logFile ? { logFile } : {}),
+      ...(execRes.timedOut ? { timedOut: true } : {}),
       ...(escalated ? { escalated: true, ...(stagnation.reason ? { escalationReason: stagnation.reason } : {}) } : {})
     }
     roundObj.implement = impl
@@ -1134,6 +1433,7 @@ export class AgentLoopService {
       resultFile
     })
 
+    await this.writeStepPrompt(root, promptFile, prompt)
     const startedAt = this.now().toISOString()
     this.startLiveLog(run.id, roundObj.round, 'security', roleCfg.agent, roleCfg.model, startedAt, {
       promptFile,
@@ -1161,24 +1461,31 @@ export class AgentLoopService {
     this.stepControls.delete('security')
     this.clearLiveLogs('security')
 
-    if (execRes.timedOut) throw new Error('Security agent timed out.')
     if (execRes.aborted) throw new Error('Aborted')
 
     const logFile = await this.writeStepLog(root, run.id, roundObj.round, 'security', execRes.output, execRes.stderr)
+    if (execRes.timedOut && !execRes.output.trim()) {
+      throw new Error('Security agent timed out with no output.')
+    }
     const parsed = parseStepVerdict(execRes.output, 'security')
     const sec: LoopStepResult = {
       role: 'security',
       agent: roleCfg.agent,
       model: roleCfg.model,
       verdict: parsed.verdict,
-      summary: parsed.summary,
+      summary: execRes.timedOut ? `[Partial / time limit reached] ${parsed.summary}` : parsed.summary,
       findings: parsed.findings,
       lessons: parsed.lessons,
+      ...(parsed.checkedItems.length > 0 ? { checkedItems: parsed.checkedItems } : {}),
+      ...(parsed.understandings.length > 0 ? { understandings: parsed.understandings } : {}),
       startedAt,
       finishedAt: this.now().toISOString(),
       durationMs: execRes.durationMs,
       exitCode: execRes.exitCode,
+      promptFile,
+      resultFile,
       ...(logFile ? { logFile } : {}),
+      ...(execRes.timedOut ? { timedOut: true } : {}),
       ...(parsed.parseFallback ? { parseFallback: true } : {})
     }
     roundObj.security = sec
@@ -1190,25 +1497,186 @@ export class AgentLoopService {
 
   private async pauseForApproval(root: string, run: LoopRun, next: 'implement' | 'security' | 'review'): Promise<void> {
     if (this.active?.runId === run.id) this.active = null
+    this.releaseLoopWakeLock()
     this.clearLiveLogs()
     run.status = 'awaiting_approval'
     run.pendingNext = next
+    run.wakeLockActive = false
     run.updatedAt = this.now().toISOString()
+    await this.persistMorningSummary(root, run)
     await this.writeRun(root, run)
     await this.publish()
   }
 
-  private async finishRun(root: string, run: LoopRun, status: 'approved' | 'max_rounds', summary: string): Promise<void> {
+  private async finishRun(root: string, run: LoopRun, status: 'approved' | 'max_rounds' | 'time_limit', summary: string): Promise<void> {
     if (this.active?.runId === run.id) this.active = null
+    this.releaseLoopWakeLock()
     this.clearLiveLogs()
     run.status = status
     run.pendingNext = null
+    run.wakeLockActive = false
     run.finalSummary = summary
     run.finishedAt = this.now().toISOString()
     run.updatedAt = run.finishedAt
+    await this.persistMorningSummary(root, run)
     await this.persistLessons(root, run)
     await this.writeRun(root, run)
     await this.publish()
+  }
+
+  // ───────────────────────── 長時間自律実行サポート（Wake Lock / リトライ / localhost 監視 / 成果レポート） ─────────────────────────
+
+  private acquireLoopWakeLock(): void {
+    if (this.wakeLockRelease) return
+    try {
+      this.wakeLockRelease = this.deps.acquireWakeLock?.() ?? null
+    } catch {
+      this.wakeLockRelease = null
+    }
+  }
+
+  private releaseLoopWakeLock(): void {
+    const rel = this.wakeLockRelease
+    this.wakeLockRelease = null
+    if (!rel) return
+    try { rel() } catch { /* 既に解除済み */ }
+  }
+
+  private delayWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted || ms <= 0) return Promise.resolve()
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        signal.removeEventListener('abort', onAbort)
+        resolve()
+      }, ms)
+      timer.unref?.()
+      const onAbort = () => {
+        clearTimeout(timer)
+        resolve()
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
+  }
+
+  private async runStepWithRetry<T>(fn: () => Promise<T>, signal: AbortSignal): Promise<T> {
+    const maxRetries = Math.max(0, this.deps.stepRetryCount ?? 2)
+    const baseDelay = Math.max(0, this.deps.retryDelayMs ?? 5000)
+    let lastErr: unknown
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (signal.aborted) throw new Error('Aborted')
+      try {
+        return await fn()
+      } catch (err) {
+        lastErr = err
+        if (signal.aborted || attempt >= maxRetries) throw err
+        await this.delayWithAbort(baseDelay * (attempt + 1), signal)
+      }
+    }
+    throw lastErr
+  }
+
+  private async ensureServerHealthy(root: string, run: LoopRun, signal: AbortSignal): Promise<LoopServerHealth | null> {
+    const url = sanitizeLocalHealthUrl(run.healthCheckUrl)
+    if (!url) return null
+    const probe = this.deps.probeHealth ?? ((u: string) => probeLocalHealth(u))
+    const initial = await probe(url).catch((err): LoopServerHealth => ({
+      url,
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+      checkedAt: this.now().toISOString()
+    }))
+    if (initial.ok || !run.devServerCommand?.trim() || signal.aborted) {
+      return initial
+    }
+
+    const restartedOk = this.deps.restartDevServer
+      ? await this.deps.restartDevServer(root, run.devServerCommand).catch(() => false)
+      : await this.spawnManagedDevServer(root, run.devServerCommand)
+    if (!restartedOk || signal.aborted) {
+      return { ...initial, restarted: false }
+    }
+
+    // 再起動後、最大 30 秒間（テスト時は短縮）起動を待つ
+    const pollDelay = Math.min(2000, Math.max(10, this.deps.retryDelayMs ?? 2000))
+    const attempts = pollDelay >= 1000 ? 15 : 5
+    let latest = initial
+    for (let i = 0; i < attempts && !signal.aborted; i++) {
+      await this.delayWithAbort(pollDelay, signal)
+      if (signal.aborted) break
+      latest = await probe(url).catch(() => latest)
+      if (latest.ok) return { ...latest, restarted: true }
+    }
+    return { ...latest, restarted: true }
+  }
+
+  private async spawnManagedDevServer(root: string, rawCommand: string): Promise<boolean> {
+    const parsed = tokenizeStartupCommand(rawCommand, process.platform === 'win32' ? 'literal' : 'escape')
+    if (!parsed.ok || parsed.tokens.length === 0) return false
+    const head = parsed.tokens[0]!
+    const args = parsed.tokens.slice(1)
+    const dirs = process.platform === 'win32' ? undefined : await searchDirs().catch(() => undefined)
+    const trusted = await resolveTrustedExecutable(head, { env: process.env, cwd: root, dirs }).catch(() => ({ ok: false as const, reason: 'not-found' }))
+    if (!trusted.ok) return false
+
+    this.stopManagedDevServer()
+    try {
+      const resolved = resolveSpawn(trusted.path, args, process.env)
+      const child = spawn(resolved.file, resolved.args, {
+        cwd: root,
+        env: resolved.env,
+        stdio: 'ignore',
+        detached: process.platform !== 'win32',
+        windowsHide: true,
+        ...(resolved.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {})
+      })
+      child.unref?.()
+      child.once('exit', () => {
+        if (this.managedDevServer === child) this.managedDevServer = null
+      })
+      this.managedDevServer = child
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  private stopManagedDevServer(): void {
+    const child = this.managedDevServer
+    this.managedDevServer = null
+    const pid = child?.pid
+    if (!pid || pid <= 0) return
+    try {
+      if (process.platform !== 'win32') process.kill(-pid, 'SIGTERM')
+      else child.kill('SIGTERM')
+    } catch {
+      try { child.kill('SIGTERM') } catch { /* 既に終了 */ }
+    }
+  }
+
+  private async persistMorningSummary(root: string, run: LoopRun): Promise<void> {
+    try {
+      const rel = `${AGENT_LOOP_DIR}/${run.id}/summary.md`
+      const dir = join(root, ...`${AGENT_LOOP_DIR}/${run.id}`.split('/'))
+      const file = join(root, ...rel.split('/'))
+      await mkdirContained(dir, { root })
+      assertContained(root, file)
+      await this.writeTextSafe(file, formatMorningSummaryMarkdown(run))
+      run.summaryFile = rel
+    } catch { /* 非致命 */ }
+  }
+
+  private async writeStepDiff(root: string, runId: string, round: number, diff: string): Promise<string | null> {
+    try {
+      const rel = `${AGENT_LOOP_DIR}/${runId}/round-${round}/changes.diff`
+      const dir = join(root, ...`${AGENT_LOOP_DIR}/${runId}/round-${round}`.split('/'))
+      const file = join(root, ...rel.split('/'))
+      await mkdirContained(dir, { root })
+      assertContained(root, file)
+      await this.writeTextSafe(file, diff.slice(0, AGENT_LOOP_LIMITS.maxDiffFileChars))
+      return rel
+    } catch {
+      return null
+    }
   }
 
   // ───────────────────────── ライブログ配信（並列対応・間引きあり） ─────────────────────────
@@ -1462,6 +1930,26 @@ export class AgentLoopService {
     })
   }
 
+  private async writeStepPrompt(root: string, relPath: string, prompt: string): Promise<void> {
+    try {
+      const full = join(root, ...relPath.split('/'))
+      const dir = join(root, ...relPath.split('/').slice(0, -1))
+      await mkdirContained(dir, { root })
+      assertContained(root, full)
+      await this.writeTextSafe(full, prompt)
+    } catch { /* 非致命 */ }
+  }
+
+  private async readContainedOptional(root: string, relPath: string): Promise<string> {
+    try {
+      const full = join(root, ...relPath.split('/'))
+      assertContained(root, full)
+      return await readFileNoFollow(full, 'utf8', { maxBytes: 512 * 1024 })
+    } catch {
+      return ''
+    }
+  }
+
   private async writeStepLog(root: string, runId: string, round: number, role: LoopRole, stdout: string, stderr: string): Promise<string | null> {
     try {
       const rel = `${AGENT_LOOP_DIR}/${runId}/round-${round}/${role}.log`
@@ -1479,13 +1967,27 @@ export class AgentLoopService {
 
   private async writeRun(root: string, run: LoopRun): Promise<void> {
     if (!isValidLoopRunId(run.id)) throw new Error('Invalid loop run id')
+    // 長時間（30〜100ラウンド）でも runs/<id>.json が肥大化しないよう、保存時のみ長文フィールドを圧縮する（原文は各ラウンドの promptFile / diffFile に保存済み）
+    const compactRun: LoopRun = {
+      ...run,
+      rounds: run.rounds.map((r) => ({
+        ...r,
+        context: {
+          ...r.context,
+          previousFeedbackSnippet: r.context.previousFeedbackSnippet.slice(0, 1200)
+        },
+        ...(r.implement && r.implement.gitDiffSnippet && r.implement.gitDiffSnippet.length > AGENT_LOOP_LIMITS.maxInlineDiffChars
+          ? { implement: { ...r.implement, gitDiffSnippet: r.implement.gitDiffSnippet.slice(0, AGENT_LOOP_LIMITS.maxInlineDiffChars) } }
+          : {})
+      }))
+    }
     return this.withIoLock(root, async () => {
       const dir = join(root, ...AGENT_LOOP_RUNS_DIR.split('/'))
       const file = join(dir, `${run.id}.json`)
       await ensureGitExclude(root).catch(() => undefined)
       await mkdirContained(dir, { root })
       assertContained(root, file)
-      await this.writeTextSafe(file, `${JSON.stringify(run, null, 2)}\n`)
+      await this.writeTextSafe(file, `${JSON.stringify(compactRun, null, 2)}\n`)
     })
   }
 

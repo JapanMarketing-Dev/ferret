@@ -923,3 +923,204 @@
   gap: 6px;
   font-size: var(--text-xs);
 }
+
+/* ── 改善サマリー＆進捗ダッシュボード ─────────────────── */
+
+.aloop__progress-card {
+  border: var(--size-border) solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-panel);
+  padding: var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.aloop__kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+@media (max-width: 860px) {
+  .aloop__kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.aloop__kpi {
+  border: var(--size-border) solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-elevated);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.aloop__kpi-label {
+  font-size: 11px;
+  color: var(--color-text-muted);
+}
+
+.aloop__kpi-value {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--color-text);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.aloop__timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: var(--size-border) solid var(--color-border);
+}
+
+.aloop__timeline-row {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  padding: 4px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-app);
+}
+
+.aloop__timeline-summary {
+  flex: 1;
+  min-width: 180px;
+  color: var(--color-text);
+}
+
+/* ── ラウンド4段階透明チェック（検証→理解→依頼→改善） ── */
+
+.aloop__audit-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+@media (max-width: 900px) {
+  .aloop__audit-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.aloop__audit-box {
+  border: var(--size-border) solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-elevated);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.aloop__audit-box--improved {
+  border-color: var(--color-success);
+}
+
+.aloop__audit-box--partial {
+  border-color: var(--color-warning);
+}
+
+.aloop__audit-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.aloop__audit-title {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--color-text);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.aloop__audit-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.aloop__audit-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: var(--text-xs);
+  color: var(--color-text);
+  line-height: 1.45;
+}
+
+.aloop__audit-list--muted {
+  color: var(--color-text-muted);
+}
+
+.aloop__audit-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.aloop__diff-stat {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: var(--size-border) solid var(--color-border);
+  background: var(--color-bg-panel);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.4;
+  max-height: 140px;
+  overflow: auto;
+  white-space: pre-wrap;
+  color: var(--color-text-muted);
+}
+
+.aloop__modal-path {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aloop__warn-banner {
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: var(--size-border) solid var(--color-warning);
+  background: var(--color-bg-elevated);
+  color: var(--color-text);
+  font-size: var(--text-xs);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.aloop__health-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px;
+}
+
+@media (max-width: 860px) {
+  .aloop__health-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
