@@ -998,4 +998,96 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
     expect(committedFiles).toContain('app.txt')
     expect(committedFiles).not.toContain('.ferret')
   })
+
+  it('すべての成果物（README・教訓・エラーログ・フィードバック・ラウンドまとめ・実装レポート・画像リンク）を .ferret/agent-loop 配下の実 Markdown ファイルに書き出し prepareDoc で開ける', async () => {
+    const { root, project } = await makeWorkspace()
+    let reviewCount = 0
+
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => undefined,
+      emitLog: () => undefined,
+      captureActiveBrowser: async () => ({
+        jpeg: Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
+        url: 'http://localhost:3000/dashboard',
+        title: 'Dashboard'
+      }),
+      getBrowserErrors: () => [{
+        id: 'err-1',
+        kind: 'console-error',
+        message: 'Hydration warning on /dashboard',
+        url: 'http://localhost:3000/dashboard',
+        at: '2026-12-05T00:00:00.000Z'
+      }],
+      runner: async (input) => {
+        if (input.role === 'reviewer') {
+          reviewCount++
+          if (reviewCount === 1) {
+            return {
+              output: '<ferret_verdict>{"verdict":"needs_changes","valueProofScore":60,"summary":"CTA clarity needs work","checkedItems":["/dashboard"],"understandings":["Primary button is low contrast"],"findings":[{"id":"F1","severity":"high","category":"ui","title":"Strengthen CTA contrast","detail":"Button blends into card"}]}</ferret_verdict>',
+              stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+            }
+          }
+          return {
+            output: '<ferret_verdict>{"verdict":"ok","valueProofScore":95,"summary":"CTA contrast verified","checkedItems":["/dashboard"],"understandings":["CTA stands out cleanly"],"findings":[]}</ferret_verdict>',
+            stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+          }
+        }
+        return {
+          output: '<ferret_fix>{"summary":"Boosted CTA button contrast","filesChanged":["src/Button.css"],"completedItems":["[F1] Strengthen CTA contrast"],"testsRun":"pnpm test:unit passed"}</ferret_fix>',
+          stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+        }
+      }
+    })
+
+    await service.start({
+      goal: 'Markdown workspace export test',
+      securityMode: 'off',
+      useMainAgentTriage: false
+    })
+
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
+    const run = done.runs[0]!
+
+    // 自動生成された round-1/README.md と implement-report.md を検証
+    expect(run.rounds[0]!.readmeFile).toBe(`.ferret/agent-loop/${run.id}/round-1/README.md`)
+    expect(run.rounds[0]!.implement?.reportFile).toBe(`.ferret/agent-loop/${run.id}/round-1/implement-report.md`)
+
+    // prepareDoc で全種類の MD ファイルが生成・返却されること
+    const indexPath = await service.prepareDoc({ kind: 'index' })
+    const lessonsPath = await service.prepareDoc({ kind: 'lessons' })
+    const errorsPath = await service.prepareDoc({ kind: 'errors' })
+    const feedbackPath = await service.prepareDoc({ kind: 'feedback' })
+    const summaryPath = await service.prepareDoc({ kind: 'summary', runId: run.id })
+    const roundPath = await service.prepareDoc({ kind: 'round', runId: run.id, round: 1 })
+    const implPath = await service.prepareDoc({ kind: 'implement', runId: run.id, round: 1 })
+
+    expect(indexPath).toBe('.ferret/agent-loop/README.md')
+    expect(lessonsPath).toBe('.ferret/agent-loop/lessons.md')
+    expect(errorsPath).toBe('.ferret/agent-loop/errors.md')
+    expect(feedbackPath).toBe('.ferret/agent-loop/ferret-feedback.md')
+    expect(summaryPath).toBe(`.ferret/agent-loop/${run.id}/summary.md`)
+    expect(roundPath).toBe(`.ferret/agent-loop/${run.id}/round-1/README.md`)
+    expect(implPath).toBe(`.ferret/agent-loop/${run.id}/round-1/implement-report.md`)
+
+    const indexMd = await readFile(join(root, ...indexPath!.split('/')), 'utf8')
+    expect(indexMd).toContain('lessons.md')
+    expect(indexMd).toContain(`${run.id}/summary.md`)
+
+    const errorsMd = await readFile(join(root, ...errorsPath!.split('/')), 'utf8')
+    expect(errorsMd).toContain('Hydration warning on /dashboard')
+
+    const roundMd = await readFile(join(root, ...roundPath!.split('/')), 'utf8')
+    expect(roundMd).toContain('Round 1')
+    expect(roundMd).toContain('![')
+    expect(roundMd).toContain('(screens/')
+    expect(roundMd).toContain('Strengthen CTA contrast')
+    expect(roundMd).toContain('implement-report.md')
+
+    const implMd = await readFile(join(root, ...implPath!.split('/')), 'utf8')
+    expect(implMd).toContain('Boosted CTA button contrast')
+    expect(implMd).toContain('src/Button.css')
+    expect(implMd).toContain('pnpm test:unit passed')
+  })
 })

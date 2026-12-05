@@ -165,11 +165,16 @@ describe('クイックオープンの絞り込み', () => {
 })
 
 describe('一覧から外すディレクトリ', () => {
-  it('.git・node_modules・録画の置き場所の下は外す', () => {
+  it('.git・node_modules・録画の置き場所の下は外すが、.ferret/agent-loop の成果物は監視対象に含める', () => {
     expect(shouldIncludePath('src/a.ts')).toBe(true)
     expect(shouldIncludePath('.github/workflows/ci.yml')).toBe(true)
     expect(shouldIncludePath('.git/config')).toBe(false)
     expect(shouldIncludePath('packages/x/node_modules/y/index.js')).toBe(false)
     expect(shouldIncludePath('.ade-movie/reviews/1/review.json')).toBe(false)
+    expect(shouldIncludePath('.ferret/recordings/a.webm')).toBe(false)
+    expect(shouldIncludePath('.ferret/agent-loop')).toBe(true)
+    expect(shouldIncludePath('.ferret/agent-loop/README.md')).toBe(true)
+    expect(shouldIncludePath('.ferret/agent-loop/lessons.md')).toBe(true)
+    expect(shouldIncludePath('.ferret/agent-loop/run-1/round-1/README.md')).toBe(true)
   })
 })

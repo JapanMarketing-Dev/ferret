@@ -24,6 +24,18 @@ export const AGENT_LOOP_DIR = '.ferret/agent-loop'
 export const AGENT_LOOP_RUNS_DIR = `${AGENT_LOOP_DIR}/runs`
 export const AGENT_LOOP_CONFIG_FILE = `${AGENT_LOOP_DIR}/config.json`
 export const AGENT_LOOP_LESSONS_FILE = `${AGENT_LOOP_DIR}/lessons.md`
+export const AGENT_LOOP_ERRORS_FILE = `${AGENT_LOOP_DIR}/errors.md`
+export const AGENT_LOOP_FEEDBACK_FILE = `${AGENT_LOOP_DIR}/ferret-feedback.md`
+export const AGENT_LOOP_INDEX_FILE = `${AGENT_LOOP_DIR}/README.md`
+
+export type LoopDocRequest =
+  | { kind: 'index' }
+  | { kind: 'lessons' }
+  | { kind: 'errors' }
+  | { kind: 'feedback' }
+  | { kind: 'summary'; runId: string }
+  | { kind: 'round'; runId: string; round: number }
+  | { kind: 'implement'; runId: string; round: number }
 
 /** 設定に未入力のときに使う既定のループプロンプト（毎回同じ依頼で回せる） */
 export const DEFAULT_AGENT_LOOP_PROMPT =
@@ -299,6 +311,8 @@ export interface LoopImplementResult {
   promptFile?: string
   /** 実装 Agent の JSON 結果ファイルの相対パス */
   resultFile?: string
+  /** 実装・改善レポート（Markdown）の相対パス（.ferret/agent-loop/.../implement-report.md） */
+  reportFile?: string
   /** 時間上限に到達して途中変更を保持したまま次ラウンドへ進んだか */
   timedOut?: boolean
   /** レビュー指摘が減らず代替 Agent へ自動切替して対応したか */
@@ -319,6 +333,8 @@ export interface LoopRound {
   security?: LoopStepResult
   /** このラウンドで回復不能なエラーが発生した場合のメモ（連続失敗上限までは次ラウンドへ継続） */
   error?: string
+  /** このラウンドの総合まとめ Markdown（画像埋め込み＋検証・理解・依頼・改善: round-N/README.md） */
+  readmeFile?: string
 }
 
 export interface LoopSteeringNote {
@@ -1680,6 +1696,7 @@ export function buildReviewerPrompt(input: {
           '2. Every benchmark screen/feature inspected in Chrome (including post-login views) and concrete gaps',
           '3. Status of each item in "Human System Value Specification"',
           '4. Detailed list of every bug, value-eroding issue, and UX discomfort (severity, reproduction steps, affected file/screen, expected behavior)',
+          '5. Save any captured screenshots under the round `screens/` directory next to this report and embed them with relative Markdown links like `![Screen](screens/...)` so humans can preview them in any Markdown editor.',
           ''
         ]
       : []),
@@ -2331,7 +2348,15 @@ export function formatMorningSummaryMarkdown(run: LoopRun): string {
     const r = run.rounds[i]!
     const delta = progress.roundDeltas[i]
     const nextDelta = progress.roundDeltas[i + 1]
-    lines.push(`### Round ${r.round}`)
+    lines.push(`### [Round ${r.round}](round-${r.round}/README.md)`)
+    const roundLinks: string[] = [
+      `[まとめ](round-${r.round}/README.md)`,
+      ...(r.review?.reportFile ? [`[レビュー MD](round-${r.round}/review-report.md)`] : []),
+      ...(r.triage?.triageReportFile ? [`[精査 MD](round-${r.round}/triage.md)`] : []),
+      ...(r.implement?.reportFile ? [`[実装レポート MD](round-${r.round}/implement-report.md)`] : []),
+      ...(r.implement?.diffFile ? [`[差分 (.diff)](round-${r.round}/changes.diff)`] : [])
+    ]
+    lines.push(`- **関連ドキュメント**: ${roundLinks.join(' / ')}`)
     if (r.context.serverHealth) {
       lines.push(`- **localhost 監視**: ${r.context.serverHealth.url} — ${r.context.serverHealth.ok ? 'OK' : `NG (${r.context.serverHealth.error || 'unreachable'})`}${r.context.serverHealth.restarted ? '（自動再起動済）' : ''}`)
     }
@@ -2371,6 +2396,263 @@ export function formatMorningSummaryMarkdown(run: LoopRun): string {
     lines.push('')
   }
 
+  return `${lines.join('\n').trimEnd()}\n`
+}
+
+function relativeImageFromRound(roundPrefix: string, imagePath: string): string {
+  if (imagePath.startsWith(roundPrefix)) return imagePath.slice(roundPrefix.length)
+  const idx = imagePath.indexOf('/screens/')
+  if (idx >= 0) return imagePath.slice(idx + 1)
+  return imagePath
+}
+
+/** 1ラウンドの完全まとめ Markdown（.ferret/agent-loop/<runId>/round-<n>/README.md）。画像・検証・理解・依頼・改善を1枚でプレビューできる */
+export function formatRoundOverviewMarkdown(
+  run: Pick<LoopRun, 'id' | 'projectName' | 'steeringNotes'>,
+  round: LoopRound,
+  roundDelta?: LoopRoundDelta,
+  nextRoundDelta?: LoopRoundDelta
+): string {
+  const roundPrefix = `${AGENT_LOOP_DIR}/${run.id}/round-${round.round}/`
+  const lines: string[] = [
+    `# Round ${round.round} 検証・判断・依頼・改善まとめ — ${run.projectName}`,
+    '',
+    `- **Run ID**: \`${run.id}\` / [ラン全体の成果レポート (summary.md)](../summary.md)`,
+    `- **開始**: ${round.startedAt}${round.finishedAt ? ` / **終了**: ${round.finishedAt}` : ''}`,
+    ...(round.context.gitBranch ? [`- **ブランチ**: \`${round.context.gitBranch}\``] : []),
+    ...(round.context.serverHealth
+      ? [`- **localhost 監視**: \`${round.context.serverHealth.url}\` — ${round.context.serverHealth.ok ? 'OK' : `NG (${round.context.serverHealth.error || 'unreachable'})`}${round.context.serverHealth.restarted ? '（自動再起動済）' : ''}`]
+      : []),
+    ...(round.review?.valueProofScore !== undefined
+      ? [`- **価値スコア**: ${round.review.valueProofScore}/100${roundDelta?.scoreDelta ? ` (${roundDelta.scoreDelta > 0 ? '+' : ''}${roundDelta.scoreDelta})` : ''}`]
+      : []),
+    ...(round.implement?.commitSha ? [`- **Git チェックポイント**: \`${round.implement.commitSha}\` (${round.implement.commitMessage || ''})`] : []),
+    ...(round.error ? [`- **ラウンドエラー**: ${round.error}`] : []),
+    '',
+    '## 関連ファイル',
+    '',
+    `- [レビュー依頼プロンプト](reviewer-prompt.md) / [レビュー MD](review-report.md) / [結果 JSON](reviewer-result.json)`,
+    ...(round.triage ? [`- [メイン精査プロンプト](main-prompt.md) / [精査 MD](triage.md) / [結果 JSON](main-result.json)`] : []),
+    `- [実装依頼プロンプト](implementer-prompt.md) / [実装レポート MD](implement-report.md) / [完全差分 (.diff)](changes.diff)`,
+    ''
+  ]
+
+  const allShots = [...round.context.appShots, ...round.context.benchmarkShots]
+  if (allShots.length > 0) {
+    lines.push('## 撮影したスクリーンショット', '')
+    for (const s of allShots) {
+      const relImg = relativeImageFromRound(roundPrefix, s.image)
+      const tag = s.kind === 'benchmark' ? 'ベンチマーク' : 'アプリ'
+      lines.push(`### [${tag}] ${s.label}${s.url ? ` (${s.url})` : ''}`, '', `![${s.label}](${relImg})`, '')
+    }
+  }
+
+  lines.push('## ① 何を検証したか', '')
+  if (round.review) {
+    lines.push(`- **担当**: \`${round.review.agent}\` (${round.review.model || 'default'}) / 判定: \`${round.review.verdict}\` / ${(round.review.durationMs / 1000).toFixed(1)}s`)
+    lines.push(`- **要約**: ${round.review.summary}`)
+    if (round.review.checkedItems?.length) {
+      lines.push('', '### 検証した画面・対象', ...round.review.checkedItems.map((c) => `- ${c}`))
+    }
+    if (round.review.understandings?.length) {
+      lines.push('', '### レビューで把握したこと', ...round.review.understandings.map((u) => `- ${u}`))
+    }
+    if (round.review.findings.length > 0) {
+      lines.push('', `### 指摘一覧 (${round.review.findings.length} 件)`, formatFindingsBlock(round.review.findings))
+    }
+  } else {
+    lines.push('- まだレビューは完了していません。')
+  }
+  lines.push('')
+
+  lines.push('## ② 何を理解・判断したか（メイン Agent 精査）', '')
+  if (round.triage) {
+    lines.push(`- **担当**: \`${round.triage.agent}\` (${round.triage.model || 'default'}) / 判定: \`${round.triage.verdict}\` / 全価値達成: ${round.triage.allHumanValuesSatisfied ? 'はい' : '未達'}`)
+    lines.push(`- **要約**: ${round.triage.summary}`)
+    if (round.triage.understandings?.length) {
+      lines.push('', '### コード照合・判断の要点', ...round.triage.understandings.map((u) => `- ${u}`))
+    }
+    if (round.triage.valueChecks.length > 0) {
+      lines.push('', '### 価値要件の判定', '')
+      lines.push('| ID | 状態 | 根拠 |', '| --- | --- | --- |')
+      for (const vc of round.triage.valueChecks) {
+        lines.push(`| ${vc.id} | \`${vc.status}\` | ${vc.note.replaceAll('|', '&#124;').replace(/\r?\n/g, ' ')} |`)
+      }
+    }
+    if (round.triage.dismissedFindings.length > 0) {
+      lines.push('', '### 却下 / メインで対応した指摘', ...round.triage.dismissedFindings.map((d) => `- [${d.id}] **${d.title}** (${d.action ?? 'dismissed'}): ${d.reason}`))
+    }
+  } else {
+    lines.push('- メイン Agent 精査は実行されていません。')
+  }
+  lines.push('')
+
+  const delegated = round.implement?.delegatedFindings
+    ?? (round.triage
+      ? round.triage.acceptedFindings.map((f) => ({ id: f.id, severity: f.severity, title: f.title, file: f.file }))
+      : (round.review?.findings ?? []).map((f) => ({ id: f.id, severity: f.severity, title: f.title, file: f.file })))
+  const roundNotes = run.steeringNotes.filter((n) => n.round === round.round)
+  lines.push('## ③ 何を依頼したか', '')
+  if (delegated.length > 0) {
+    for (const d of delegated) {
+      lines.push(`- [${d.id}] [${d.severity}] ${d.title}${d.file ? ` (\`${d.file}\`)` : ''}`)
+    }
+  } else {
+    lines.push('- 依頼項目なし')
+  }
+  if (roundNotes.length > 0) {
+    lines.push('', '### 人間の追加指示', ...roundNotes.map((n) => `- ${n.text}`))
+  }
+  lines.push('')
+
+  lines.push('## ④ どこが改善されたか', '')
+  if (round.implement) {
+    lines.push(`- **担当**: \`${round.implement.agent}\` (${round.implement.model || 'default'})${round.implement.timedOut ? ' **[時間区切り・途中保存]**' : ''}`)
+    lines.push(`- **要約**: ${round.implement.summary}`)
+    if (round.implement.testsRun) lines.push(`- **テスト・確認**: ${round.implement.testsRun}`)
+    if (round.implement.completedItems?.length) {
+      lines.push('', '### 完了した改善', ...round.implement.completedItems.map((c) => `- ✅ ${c}`))
+    }
+    if (round.implement.remainingItems?.length) {
+      lines.push('', '### 次ラウンドへ持ち越し', ...round.implement.remainingItems.map((r) => `- ⬜ ${r}`))
+    }
+    if (nextRoundDelta?.resolvedFromPrevious.length) {
+      lines.push('', '### 次ラウンドで解消確認された指摘', ...nextRoundDelta.resolvedFromPrevious.map((t) => `- ✅ ${t}`))
+    }
+    const files = Array.from(new Set([...round.implement.filesChanged, ...(round.implement.gitChangedFiles ?? [])]))
+    if (files.length > 0) {
+      lines.push('', `### 変更ファイル (${files.length} 件)`, ...files.slice(0, 100).map((f) => `- \`${f}\``))
+      if (files.length > 100) lines.push(`- …ほか ${files.length - 100} ファイル`)
+    }
+    if (round.implement.gitDiffStat) {
+      lines.push('', '### Git Diff Stat', '```', round.implement.gitDiffStat, '```')
+    }
+  } else {
+    lines.push('- まだ実装変更は記録されていません。')
+  }
+  lines.push('')
+  return `${lines.join('\n').trimEnd()}\n`
+}
+
+/** 実装ステップの Markdown レポート（.ferret/agent-loop/<runId>/round-<n>/implement-report.md） */
+export function formatImplementReportMarkdown(round: number, impl: LoopImplementResult): string {
+  const files = Array.from(new Set([...impl.filesChanged, ...(impl.gitChangedFiles ?? [])]))
+  const lines: string[] = [
+    `# Round ${round} 実装・改善レポート (${impl.agent}${impl.model ? ` / ${impl.model}` : ''})`,
+    '',
+    `- **所要時間**: ${(impl.durationMs / 1000).toFixed(1)}s`,
+    ...(impl.timedOut ? ['- **状態**: 時間上限で区切り（途中変更を保持して次ラウンドへ継続）'] : []),
+    ...(impl.escalated ? [`- **代替 Agent 切替**: ${impl.escalationReason || '停滞検出により自動切替'}`] : []),
+    ...(impl.commitSha ? [`- **Git チェックポイント**: \`${impl.commitSha}\` — ${impl.commitMessage || ''}`] : []),
+    ...(impl.testsRun ? [`- **検証コマンド**: ${impl.testsRun}`] : []),
+    `- **要約**: ${impl.summary}`,
+    ''
+  ]
+  if (impl.delegatedFindings?.length) {
+    lines.push(`## 依頼された指摘 (${impl.delegatedFindings.length} 件)`, '')
+    for (const d of impl.delegatedFindings) {
+      lines.push(`- [${d.id}] [${d.severity}] ${d.title}${d.file ? ` (\`${d.file}\`)` : ''}`)
+    }
+    lines.push('')
+  }
+  if (impl.completedItems?.length) {
+    lines.push(`## 完了した改善 (${impl.completedItems.length} 件)`, '', ...impl.completedItems.map((c) => `- ✅ ${c}`), '')
+  }
+  if (impl.remainingItems?.length) {
+    lines.push(`## 持ち越し (${impl.remainingItems.length} 件)`, '', ...impl.remainingItems.map((r) => `- ⬜ ${r}`), '')
+  }
+  if (files.length > 0) {
+    lines.push(`## 変更ファイル (${files.length} 件)`, '', ...files.map((f) => `- \`${f}\``), '')
+  }
+  if (impl.gitDiffStat) {
+    lines.push('## Git Diff Stat', '', '```', impl.gitDiffStat, '```', '')
+  }
+  if (impl.diffFile) {
+    lines.push('## 完全差分', '', '- [changes.diff](changes.diff)', '')
+  }
+  if (impl.gitDiffSnippet) {
+    lines.push('## 差分プレビュー', '', '```diff', impl.gitDiffSnippet, '```', '')
+  }
+  return `${lines.join('\n').trimEnd()}\n`
+}
+
+/** 収集したブラウザエラーの Markdown（.ferret/agent-loop/errors.md） */
+export function formatBrowserErrorsMarkdown(errors: readonly BrowserErrorEntry[]): string {
+  const lines: string[] = [
+    '# 収集されたブラウザのランタイムエラー',
+    '',
+    `- **記録件数**: ${errors.length} 件`,
+    `- **更新時刻**: ${new Date().toISOString()}`,
+    ''
+  ]
+  if (errors.length === 0) {
+    lines.push('ランタイムエラーはまだ記録されていません。', '')
+    return `${lines.join('\n')}`
+  }
+  for (const err of errors) {
+    const loc = err.source ? ` (\`${err.source}${err.line ? `:${err.line}` : ''}\`)` : err.url ? ` (${err.url})` : ''
+    lines.push(`- **[${err.kind}]** \`${err.at}\` — ${err.message}${loc}`)
+  }
+  lines.push('')
+  return `${lines.join('\n')}`
+}
+
+/** Ferret 横断フィードバックの Markdown（.ferret/agent-loop/ferret-feedback.md） */
+export function formatFerretFeedbackMarkdown(overview: FerretFeedbackOverview): string {
+  const lines: string[] = [
+    '# Ferret 横断フィードバック（エージェントループ参照用）',
+    '',
+    ...(overview.path ? [`- **参照元**: \`${overview.path}\``] : []),
+    `- **繰り返しテーマ数**: ${overview.themesCount} 件`,
+    ''
+  ]
+  if (!overview.preview.trim()) {
+    lines.push('まだ横断フィードバックはありません。他プロジェクトのレビューや指摘が蓄積されるとここに反映されます。', '')
+    return `${lines.join('\n')}`
+  }
+  lines.push(overview.preview.trim(), '')
+  return `${lines.join('\n')}`
+}
+
+/** .ferret/agent-loop/README.md — ツリー全体の目次 Markdown */
+export function formatAgentLoopIndexMarkdown(
+  projectName: string,
+  runs: readonly LoopRun[],
+  lessonsCount: number,
+  errorsCount: number,
+  feedbackThemesCount: number
+): string {
+  const lines: string[] = [
+    `# Agent Loop ドキュメント一覧 — ${projectName}`,
+    '',
+    'このフォルダ（`.ferret/agent-loop/`）に、エージェントループの教訓・エラーログ・各ランの検証/理解/依頼/改善レポート・撮影したスクリーンショットがすべて Markdown と画像ファイルとして保存されています。',
+    'Ferret 内のプレビューでも、VS Code・Cursor・Obsidian などの外部エディタでもそのまま閲覧できます。',
+    '',
+    '## 共通ドキュメント',
+    '',
+    `- [前回の指摘・教訓 (lessons.md)](lessons.md)（${lessonsCount} 件）`,
+    `- [ブラウザのエラーログ (errors.md)](errors.md)（${errorsCount} 件）`,
+    `- [Ferret 横断フィードバック (ferret-feedback.md)](ferret-feedback.md)（${feedbackThemesCount} テーマ）`,
+    `- [ループ設定 (config.json)](config.json)`,
+    '',
+    `## 実行履歴 (${runs.length} 件)`,
+    ''
+  ]
+  if (runs.length === 0) {
+    lines.push('- まだ実行履歴はありません。', '')
+    return `${lines.join('\n')}`
+  }
+  for (const run of runs) {
+    const progress = summarizeRunProgress(run)
+    const score = progress.latestScore !== undefined ? ` / Score ${progress.latestScore}/100` : ''
+    const vals = progress.totalValues > 0 ? ` / 価値 ${progress.verifiedValues}/${progress.totalValues}` : ''
+    lines.push(`### [${run.id}](${run.id}/summary.md) — \`${run.status}\` (Round ${run.currentRound}/${run.maxRounds}${vals}${score})`)
+    if (run.workingBranch) lines.push(`- ブランチ: \`${run.workingBranch}\``)
+    if (run.rounds.length > 0) {
+      lines.push(`- ラウンド: ${run.rounds.map((r) => `[Round ${r.round}](${run.id}/round-${r.round}/README.md)`).join(' · ')}`)
+    }
+    lines.push('')
+  }
   return `${lines.join('\n').trimEnd()}\n`
 }
 

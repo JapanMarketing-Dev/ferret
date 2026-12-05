@@ -4,6 +4,9 @@ import { basename, join } from 'node:path'
 import {
   AGENT_LOOP_CONFIG_FILE,
   AGENT_LOOP_DIR,
+  AGENT_LOOP_ERRORS_FILE,
+  AGENT_LOOP_FEEDBACK_FILE,
+  AGENT_LOOP_INDEX_FILE,
   AGENT_LOOP_LESSONS_FILE,
   AGENT_LOOP_LIMITS,
   AGENT_LOOP_RUNS_DIR,
@@ -18,7 +21,12 @@ import {
   buildSecurityPrompt,
   createLoopRunId,
   detectReviewStagnation,
+  formatAgentLoopIndexMarkdown,
+  formatBrowserErrorsMarkdown,
+  formatFerretFeedbackMarkdown,
+  formatImplementReportMarkdown,
   formatMorningSummaryMarkdown,
+  formatRoundOverviewMarkdown,
   isLoopRunning,
   isValidLoopRunId,
   localHealthUrlFromTargets,
@@ -31,9 +39,11 @@ import {
   pickImplementerForRound,
   sanitizeAgentLoopConfig,
   sanitizeLocalHealthUrl,
+  summarizeRunProgress,
   type AgentLoopConfig,
   type AgentLoopState,
   type FerretFeedbackOverview,
+  type LoopDocRequest,
   type LoopExecutionEngine,
   type LoopFinding,
   type LoopImplementResult,
@@ -315,6 +325,7 @@ export class AgentLoopService {
       pendingNext: null
     }
     await this.writeRun(root, run)
+    await this.syncSharedMarkdownDocs(root, run.projectId, run.projectName).catch(() => undefined)
 
     const controller = new AbortController()
     this.active = { root, runId, controller }
@@ -586,10 +597,67 @@ export class AgentLoopService {
     return this.publish()
   }
 
-  clearBrowserErrors(): Promise<AgentLoopState> {
-    const { project } = this.deps.getWorkspace()
+  async clearBrowserErrors(): Promise<AgentLoopState> {
+    const { root, project } = this.deps.getWorkspace()
     this.deps.clearBrowserErrors?.(project?.id ?? null)
+    if (root) {
+      await this.syncSharedMarkdownDocs(root, project?.id ?? null, project?.name || basename(root)).catch(() => undefined)
+    }
     return this.publish()
+  }
+
+  /**
+   * エディタ／Markdown プレビューで開くために、指定ドキュメントを `.ferret/agent-loop/` 配下の実 .md ファイルとして最新化・生成して相対パスを返す。
+   * Ferret 内部のモーダルに閉じ込めず、常にファイルツリー上の実ファイルとして閲覧・外部編集できるようにする。
+   */
+  async prepareDoc(req: LoopDocRequest): Promise<string | null> {
+    const { root, project } = this.deps.getWorkspace()
+    if (!root || !req || typeof req !== 'object') return null
+    const projectId = project?.id ?? null
+    const projectName = project?.name || basename(root)
+
+    if (req.kind === 'lessons') {
+      await this.ensureLessonsFile(root)
+      return AGENT_LOOP_LESSONS_FILE
+    }
+    if (req.kind === 'errors') {
+      const errors = this.deps.getBrowserErrors ? this.deps.getBrowserErrors(projectId).slice(0, 100) : []
+      await this.writeContainedMarkdown(root, AGENT_LOOP_ERRORS_FILE, formatBrowserErrorsMarkdown(errors))
+      return AGENT_LOOP_ERRORS_FILE
+    }
+    if (req.kind === 'feedback') {
+      const fb = await this.fetchFeedbackOverview().catch(() => ({ path: null, themesCount: 0, preview: '' }))
+      await this.writeContainedMarkdown(root, AGENT_LOOP_FEEDBACK_FILE, formatFerretFeedbackMarkdown(fb))
+      return AGENT_LOOP_FEEDBACK_FILE
+    }
+    if (req.kind === 'index') {
+      await this.syncSharedMarkdownDocs(root, projectId, projectName)
+      return AGENT_LOOP_INDEX_FILE
+    }
+    if (req.kind === 'summary') {
+      if (!isValidLoopRunId(req.runId)) return null
+      const run = await this.readRun(root, req.runId)
+      if (!run) return null
+      await this.persistAllRunMarkdown(root, run)
+      return run.summaryFile ?? `${AGENT_LOOP_DIR}/${run.id}/summary.md`
+    }
+    if (req.kind === 'round') {
+      if (!isValidLoopRunId(req.runId)) return null
+      const run = await this.readRun(root, req.runId)
+      if (!run) return null
+      const roundObj = run.rounds.find((r) => r.round === req.round)
+      if (!roundObj) return null
+      return this.persistRoundReadme(root, run, roundObj)
+    }
+    if (req.kind === 'implement') {
+      if (!isValidLoopRunId(req.runId)) return null
+      const run = await this.readRun(root, req.runId)
+      if (!run) return null
+      const roundObj = run.rounds.find((r) => r.round === req.round)
+      if (!roundObj?.implement) return null
+      return this.persistImplementReport(root, run.id, roundObj.round, roundObj.implement)
+    }
+    return null
   }
 
   /** テスト・UI 確認用: 現在の状態を購読者へ通知する */
@@ -1134,6 +1202,7 @@ export class AgentLoopService {
     }
     roundObj.review = step
     run.updatedAt = step.finishedAt
+    await this.persistRoundReadme(root, run, roundObj)
     await this.writeRun(root, run)
     await this.publish()
     return step
@@ -1248,6 +1317,7 @@ export class AgentLoopService {
     }
     roundObj.triage = triage
     run.updatedAt = triage.finishedAt
+    await this.persistRoundReadme(root, run, roundObj)
     await this.writeRun(root, run)
     await this.publish()
     return triage
@@ -1393,8 +1463,11 @@ export class AgentLoopService {
       ...(execRes.timedOut ? { timedOut: true } : {}),
       ...(escalated ? { escalated: true, ...(stagnation.reason ? { escalationReason: stagnation.reason } : {}) } : {})
     }
+    const implReportFile = await this.persistImplementReport(root, run.id, roundObj.round, impl)
+    if (implReportFile) impl.reportFile = implReportFile
     roundObj.implement = impl
     run.updatedAt = impl.finishedAt
+    await this.persistRoundReadme(root, run, roundObj)
     await this.writeRun(root, run)
     await this.publish()
     return impl
@@ -1490,6 +1563,7 @@ export class AgentLoopService {
     }
     roundObj.security = sec
     run.updatedAt = sec.finishedAt
+    await this.persistRoundReadme(root, run, roundObj)
     await this.writeRun(root, run)
     await this.publish()
     return sec
@@ -1655,14 +1729,81 @@ export class AgentLoopService {
 
   private async persistMorningSummary(root: string, run: LoopRun): Promise<void> {
     try {
-      const rel = `${AGENT_LOOP_DIR}/${run.id}/summary.md`
-      const dir = join(root, ...`${AGENT_LOOP_DIR}/${run.id}`.split('/'))
-      const file = join(root, ...rel.split('/'))
+      await this.persistAllRunMarkdown(root, run)
+      await this.syncSharedMarkdownDocs(root, run.projectId, run.projectName)
+    } catch { /* 非致命 */ }
+  }
+
+  private async writeContainedMarkdown(root: string, relPath: string, content: string): Promise<string | null> {
+    try {
+      const dir = join(root, ...relPath.split('/').slice(0, -1))
+      const file = join(root, ...relPath.split('/'))
+      await ensureGitExclude(root).catch(() => undefined)
       await mkdirContained(dir, { root })
       assertContained(root, file)
-      await this.writeTextSafe(file, formatMorningSummaryMarkdown(run))
-      run.summaryFile = rel
-    } catch { /* 非致命 */ }
+      await this.writeTextSafe(file, content)
+      return relPath
+    } catch {
+      return null
+    }
+  }
+
+  private async ensureLessonsFile(root: string): Promise<void> {
+    const existing = await this.readLessons(root)
+    if (existing.trim().length > 0) return
+    await this.writeContainedMarkdown(
+      root,
+      AGENT_LOOP_LESSONS_FILE,
+      '# Agent Loop Lessons（前回の指摘・教訓）\n\nまだ教訓は記録されていません。ループで見つかった指摘や人間からのフィードバックがここに自動蓄積されます。\n'
+    )
+  }
+
+  private async syncSharedMarkdownDocs(root: string, projectId: string | null, projectName: string): Promise<void> {
+    const [lessonsText, runs, fb] = await Promise.all([
+      this.readLessons(root),
+      this.listRuns(root),
+      this.fetchFeedbackOverview().catch(() => ({ path: null, themesCount: 0, preview: '' }))
+    ])
+    const errors = this.deps.getBrowserErrors ? this.deps.getBrowserErrors(projectId).slice(0, 100) : []
+    const lessonsCount = lessonsText.split(/\r?\n/).filter((l) => l.trim().startsWith('- ')).length
+    await Promise.all([
+      this.ensureLessonsFile(root),
+      this.writeContainedMarkdown(root, AGENT_LOOP_ERRORS_FILE, formatBrowserErrorsMarkdown(errors)),
+      this.writeContainedMarkdown(root, AGENT_LOOP_FEEDBACK_FILE, formatFerretFeedbackMarkdown(fb)),
+      this.writeContainedMarkdown(
+        root,
+        AGENT_LOOP_INDEX_FILE,
+        formatAgentLoopIndexMarkdown(projectName, runs, lessonsCount, errors.length, fb.themesCount)
+      )
+    ])
+  }
+
+  private async persistImplementReport(root: string, runId: string, round: number, impl: LoopImplementResult): Promise<string | null> {
+    const rel = `${AGENT_LOOP_DIR}/${runId}/round-${round}/implement-report.md`
+    return this.writeContainedMarkdown(root, rel, formatImplementReportMarkdown(round, impl))
+  }
+
+  private async persistRoundReadme(root: string, run: LoopRun, roundObj: LoopRound): Promise<string | null> {
+    const progress = summarizeRunProgress(run)
+    const delta = progress.roundDeltas.find((d) => d.round === roundObj.round)
+    const nextDelta = progress.roundDeltas.find((d) => d.round === roundObj.round + 1)
+    if (roundObj.implement && !roundObj.implement.reportFile) {
+      const implMd = await this.persistImplementReport(root, run.id, roundObj.round, roundObj.implement)
+      if (implMd) roundObj.implement.reportFile = implMd
+    }
+    const rel = `${AGENT_LOOP_DIR}/${run.id}/round-${roundObj.round}/README.md`
+    const saved = await this.writeContainedMarkdown(root, rel, formatRoundOverviewMarkdown(run, roundObj, delta, nextDelta))
+    if (saved) roundObj.readmeFile = saved
+    return saved
+  }
+
+  private async persistAllRunMarkdown(root: string, run: LoopRun): Promise<void> {
+    for (const r of run.rounds) {
+      await this.persistRoundReadme(root, run, r)
+    }
+    const rel = `${AGENT_LOOP_DIR}/${run.id}/summary.md`
+    const saved = await this.writeContainedMarkdown(root, rel, formatMorningSummaryMarkdown(run))
+    if (saved) run.summaryFile = saved
   }
 
   private async writeStepDiff(root: string, runId: string, round: number, diff: string): Promise<string | null> {

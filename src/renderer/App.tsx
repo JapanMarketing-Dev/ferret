@@ -1297,6 +1297,7 @@ function Workspace({ onOnboardingSettled }: { onOnboardingSettled: () => void })
                     liveLogs={agentLoop.liveLogs}
                     folderPath={workspace.folderPath}
                     onOpenBrowser={() => setCenterTab('browser')}
+                    onOpenFile={(relPath) => files.open(relPath)}
                   />
                 </Suspense></ErrorBoundary>
               ) : centerTab === 'browser' ? (

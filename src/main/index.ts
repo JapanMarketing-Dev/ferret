@@ -2953,6 +2953,7 @@ function registerIpc(): void {
         return null
       }
     },
+    'agentLoop:prepareDoc': async (req) => getAgentLoop().prepareDoc(req),
     'agentLoop:image': async (relPath) => {
       const root = workspace.folderPath
       if (!root || typeof relPath !== 'string') return null

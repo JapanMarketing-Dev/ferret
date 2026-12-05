@@ -127,6 +127,8 @@ export function isCollapsedByDefault(name: string): boolean {
  * Orca由来: src/shared/quick-open-filter.ts の shouldIncludeQuickOpenPath（MIT）
  */
 export function shouldIncludePath(path: string): boolean {
+  // .ferret/agent-loop/ 配下は人間がファイルツリーや Markdown プレビューで直接読む成果物（MD・画像）なので監視対象に含める
+  if (path === '.ferret/agent-loop' || path.startsWith('.ferret/agent-loop/')) return true
   let start = 0
   const len = path.length
   while (start < len) {

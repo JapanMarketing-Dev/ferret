@@ -13,6 +13,7 @@ import {
   ExternalLink,
   Eye,
   FileText,
+  FolderOpen,
   Globe,
   ListChecks,
   Play,
@@ -32,7 +33,6 @@ import {
   XCircle
 } from 'lucide-react'
 import {
-  AGENT_LOOP_DIR,
   AGENT_LOOP_LIMITS,
   DEFAULT_AGENT_LOOP_CONFIG,
   DEFAULT_AGENT_LOOP_PROMPT,
@@ -47,6 +47,7 @@ import {
   summarizeRunProgress,
   type AgentLoopConfig,
   type AgentLoopState,
+  type LoopDocRequest,
   type LoopExecutionEngine,
   type LoopExecutionMode,
   type LoopFinding,
@@ -109,13 +110,15 @@ export function AgentLoop({
   liveLog,
   liveLogs,
   folderPath,
-  onOpenBrowser
+  onOpenBrowser,
+  onOpenFile
 }: {
   state: AgentLoopState
   liveLog: LoopLiveLog | null
   liveLogs?: LoopLiveLog[]
   folderPath: string | null
   onOpenBrowser?: () => void
+  onOpenFile?: (relPath: string) => void
 }) {
   const t = useT()
   const toast = useToast()
@@ -129,9 +132,6 @@ export function AgentLoop({
   const [newValueReq, setNewValueReq] = useState('')
   const [editingPrompt, setEditingPrompt] = useState(false)
   const [globalPromptDraft, setGlobalPromptDraft] = useState(state.defaultPrompt ?? DEFAULT_AGENT_LOOP_PROMPT)
-  const [showErrors, setShowErrors] = useState(false)
-  const [showLessons, setShowLessons] = useState(false)
-  const [showFerretFeedback, setShowFerretFeedback] = useState(false)
   const [customModelRoles, setCustomModelRoles] = useState<Partial<Record<LoopRole | 'fallback', boolean>>>({})
   const [refreshingModels, setRefreshingModels] = useState(false)
   const [steerText, setSteerText] = useState('')
@@ -442,10 +442,41 @@ export function AgentLoop({
     await window.ade.invoke('agentLoop:clearErrors').catch(() => undefined)
   }
 
+  const openPreparedDoc = async (req: LoopDocRequest, fallbackTitle: string) => {
+    const relPath = await window.ade.invoke('agentLoop:prepareDoc', req).catch(() => null)
+    if (!relPath) {
+      toast({ tone: 'warning', message: t('agentLoop.logUnavailable') })
+      return
+    }
+    if (onOpenFile) {
+      onOpenFile(relPath)
+      return
+    }
+    const text = await window.ade.invoke('agentLoop:readReport', relPath).catch(() => null)
+    if (text === null) {
+      toast({ tone: 'warning', message: t('agentLoop.logUnavailable') })
+      return
+    }
+    setLogPreview({ title: fallbackTitle, relPath, text })
+  }
+
   const openStepFile = async (title: string, relPath?: string) => {
     if (!relPath) return
+    if (onOpenFile) {
+      if (/\.(png|jpe?g|webp|gif|svg)$/i.test(relPath)) {
+        onOpenFile(relPath)
+        return
+      }
+      const text = await window.ade.invoke('agentLoop:readReport', relPath).catch(() => null)
+      if (text === null) {
+        toast({ tone: 'warning', message: t('agentLoop.logUnavailable') })
+        return
+      }
+      onOpenFile(relPath)
+      return
+    }
     const text = await window.ade.invoke('agentLoop:readReport', relPath).catch(() => null)
-    if (!text) {
+    if (text === null) {
       toast({ tone: 'warning', message: t('agentLoop.logUnavailable') })
       return
     }
@@ -1178,21 +1209,35 @@ export function AgentLoop({
             </section>
           )}
 
-          {/* ── 収集済みコンテキスト帯 ── */}
+          {/* ── 収集済みコンテキスト帯（すべて .ferret/agent-loop/*.md として実ファイルを開き、Markdown プレビューで閲覧・外部エディタからも参照可能） ── */}
           <div className="aloop__context-bar">
             <button
               type="button"
+              className="aloop__pill-btn"
+              onClick={() => void openPreparedDoc({ kind: 'index' }, t('agentLoop.openDocsIndex'))}
+              data-testid="agent-loop-docs-index"
+            >
+              <FolderOpen size={13} />
+              {t('agentLoop.openDocsIndex')}
+            </button>
+            <button
+              type="button"
               className={`aloop__pill-btn${state.browserErrors.length > 0 ? ' aloop__pill-btn--error' : ''}`}
-              onClick={() => setShowErrors((v) => !v)}
+              onClick={() => void openPreparedDoc({ kind: 'errors' }, t('agentLoop.context.errorsTitle'))}
               data-testid="agent-loop-errors-toggle"
             >
               <AlertTriangle size={13} />
               {t('agentLoop.context.errors', { count: state.browserErrors.length })}
             </button>
+            {state.browserErrors.length > 0 && (
+              <Button variant="ghost" onClick={() => void clearErrors()} data-testid="agent-loop-errors-clear">
+                {t('agentLoop.context.clearErrors')}
+              </Button>
+            )}
             <button
               type="button"
               className="aloop__pill-btn"
-              onClick={() => setShowLessons((v) => !v)}
+              onClick={() => void openPreparedDoc({ kind: 'lessons' }, t('agentLoop.context.lessonsTitle'))}
               data-testid="agent-loop-lessons-toggle"
             >
               <BookOpen size={13} />
@@ -1201,7 +1246,7 @@ export function AgentLoop({
             <button
               type="button"
               className="aloop__pill-btn"
-              onClick={() => setShowFerretFeedback((v) => !v)}
+              onClick={() => void openPreparedDoc({ kind: 'feedback' }, t('agentLoop.context.ferretFeedbackTitle'))}
               data-testid="agent-loop-feedback-toggle"
             >
               <Sparkles size={13} />
@@ -1211,59 +1256,6 @@ export function AgentLoop({
               {t('agentLoop.context.benchmarks', { count: allBenchmarks.length })}
             </span>
           </div>
-
-          {showErrors && (
-            <section className="aloop__drawer" data-testid="agent-loop-errors-drawer">
-              <div className="aloop__card-head">
-                <strong>{t('agentLoop.context.errorsTitle')}</strong>
-                {state.browserErrors.length > 0 && (
-                  <Button variant="ghost" onClick={() => void clearErrors()}>
-                    {t('agentLoop.context.clearErrors')}
-                  </Button>
-                )}
-              </div>
-              {state.browserErrors.length === 0 ? (
-                <span className="aloop__muted">{t('agentLoop.context.noErrors')}</span>
-              ) : (
-                state.browserErrors.slice(0, 30).map((err) => (
-                  <div key={err.id} className="aloop__err-row">
-                    <Badge tone={err.kind === 'console-warn' ? 'warning' : 'danger'}>{err.kind}</Badge>{' '}
-                    <span>{err.message}</span>
-                    {err.url && <span className="aloop__muted"> ({err.url})</span>}
-                  </div>
-                ))
-              )}
-            </section>
-          )}
-
-          {showLessons && (
-            <section className="aloop__drawer" data-testid="agent-loop-lessons-drawer">
-              <div className="aloop__card-head">
-                <strong>{t('agentLoop.context.lessonsTitle')}</strong>
-              </div>
-              {state.lessons.trim() ? (
-                <pre className="aloop__lessons-pre">{state.lessons}</pre>
-              ) : (
-                <span className="aloop__muted">{t('agentLoop.context.noLessons')}</span>
-              )}
-            </section>
-          )}
-
-          {showFerretFeedback && (
-            <section className="aloop__drawer" data-testid="agent-loop-feedback-drawer">
-              <div className="aloop__card-head">
-                <strong>{t('agentLoop.context.ferretFeedbackTitle')}</strong>
-                {state.ferretFeedback?.path && (
-                  <code className="aloop__muted">{state.ferretFeedback.path}</code>
-                )}
-              </div>
-              {state.ferretFeedback?.preview ? (
-                <pre className="aloop__lessons-pre">{state.ferretFeedback.preview}</pre>
-              ) : (
-                <span className="aloop__muted">{t('agentLoop.context.noFerretFeedback')}</span>
-              )}
-            </section>
-          )}
 
           {/* ── 選択中のランの詳細 ── */}
           {selectedRun && (
@@ -1319,9 +1311,9 @@ export function AgentLoop({
                       <Button
                         variant="default"
                         icon={<FileText size={13} />}
-                        onClick={() => void openStepFile(
-                          `${selectedRun.projectName} — ${t('agentLoop.morningSummary')}`,
-                          selectedRun.summaryFile || `${AGENT_LOOP_DIR}/${selectedRun.id}/summary.md`
+                        onClick={() => void openPreparedDoc(
+                          { kind: 'summary', runId: selectedRun.id },
+                          `${selectedRun.projectName} — ${t('agentLoop.morningSummary')}`
                         )}
                         data-testid="agent-loop-morning-summary"
                       >
@@ -1468,7 +1460,11 @@ export function AgentLoop({
                     nextRoundDelta={deltaByRound.get(round.round + 1)}
                     steeringNotes={selectedRun.steeringNotes.filter((n) => n.round === round.round)}
                     agentModels={state.agentModels}
-                    onZoom={setLightbox}
+                    onOpenImage={(relPath, dataUrl) => {
+                      if (onOpenFile) onOpenFile(relPath)
+                      else setLightbox(dataUrl)
+                    }}
+                    onOpenPreparedDoc={(req, title) => void openPreparedDoc(req, title)}
                     onOpenLog={openStepFile}
                   />
                 ))
@@ -1850,7 +1846,8 @@ function RoundCard({
   nextRoundDelta,
   steeringNotes,
   agentModels,
-  onZoom,
+  onOpenImage,
+  onOpenPreparedDoc,
   onOpenLog
 }: {
   runId: string
@@ -1859,7 +1856,8 @@ function RoundCard({
   nextRoundDelta?: LoopRoundDelta
   steeringNotes: readonly LoopSteeringNote[]
   agentModels?: Record<string, LoopModelOption[]>
-  onZoom: (src: string) => void
+  onOpenImage: (relPath: string, dataUrl: string) => void
+  onOpenPreparedDoc: (req: LoopDocRequest, title: string) => void
   onOpenLog: (title: string, relPath?: string) => void
 }) {
   const t = useT()
@@ -1957,6 +1955,17 @@ function RoundCard({
             <Badge tone="danger">{t('agentLoop.context.errors', { count: round.context.errors.length })}</Badge>
           )}
           {round.context.gitBranch && <span>{round.context.gitBranch}</span>}
+          <Button
+            variant="default"
+            icon={<FileText size={12} />}
+            onClick={() => onOpenPreparedDoc(
+              { kind: 'round', runId, round: round.round },
+              `Round ${round.round} README (MD)`
+            )}
+            data-testid={`agent-loop-round-readme-${round.round}`}
+          >
+            {t('agentLoop.viewRoundReadme')}
+          </Button>
         </div>
       </div>
 
@@ -2103,6 +2112,18 @@ function RoundCard({
               </span>
               <div className="aloop__audit-actions">
                 {round.implement?.timedOut && <Badge tone="warning">{t('agentLoop.partialBadge')}</Badge>}
+                {round.implement && (
+                  <Button
+                    variant="default"
+                    icon={<FileText size={11} />}
+                    onClick={() => onOpenPreparedDoc(
+                      { kind: 'implement', runId, round: round.round },
+                      `Round ${round.round} Implement Report (MD)`
+                    )}
+                  >
+                    {t('agentLoop.viewImplementReport')}
+                  </Button>
+                )}
                 {round.implement?.gitDiffSnippet && (
                   <Button variant="ghost" onClick={() => setShowDiff((v) => !v)}>
                     {showDiff ? t('agentLoop.hideDiff') : t('agentLoop.showDiff')}
@@ -2150,7 +2171,7 @@ function RoundCard({
             {allShots.map((s) => (
               <div key={s.image} className="aloop__shot">
                 {shots[s.image] ? (
-                  <img src={shots[s.image]} alt={s.label} onClick={() => onZoom(shots[s.image]!)} />
+                  <img src={shots[s.image]} alt={s.label} onClick={() => onOpenImage(s.image, shots[s.image]!)} />
                 ) : (
                   <div style={{ height: 130, display: 'flex', alignItems: 'center', justifyContent: 'center' }} className="aloop__muted">…</div>
                 )}
@@ -2339,6 +2360,16 @@ function RoundCard({
               </span>
               <div className="aloop__run-meta">
                 <span>{(round.implement.durationMs / 1000).toFixed(1)}s</span>
+                <Button
+                  variant="default"
+                  icon={<FileText size={12} />}
+                  onClick={() => onOpenPreparedDoc(
+                    { kind: 'implement', runId, round: round.round },
+                    `Round ${round.round} Implement Report (MD)`
+                  )}
+                >
+                  {t('agentLoop.viewImplementReport')}
+                </Button>
                 <Button variant="ghost" icon={<FileText size={12} />} onClick={() => onOpenLog(`Round ${round.round} Implementer Prompt`, implPromptPath)}>
                   {t('agentLoop.viewPrompt')}
                 </Button>

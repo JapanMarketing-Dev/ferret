@@ -50,12 +50,18 @@ The loop repeats until **every requirement in the Human System Value Specificati
 
 All files live inside the current project folder under \`${AGENT_LOOP_DIR}/\`:
 
+- \`${AGENT_LOOP_DIR}/README.md\` — Top-level Markdown index of all runs, lessons, errors, and feedback (visible in the file tree and readable in any Markdown editor).
 - \`${AGENT_LOOP_CONFIG_FILE}\` — Project Agent Loop configuration (system values, mandatory value requirements, benchmarks, 3-agent role/model choices, execution options). **Save this file and Ferret's Agent Loop UI updates immediately.**
 - \`${AGENT_LOOP_LESSONS_FILE}\` — Accumulated lessons and human feedback carried into every future loop.
+- \`${AGENT_LOOP_DIR}/errors.md\` — Captured browser runtime errors as readable Markdown.
+- \`${AGENT_LOOP_DIR}/ferret-feedback.md\` — Synced cross-project Ferret feedback as readable Markdown.
 - \`${AGENT_LOOP_RUNS_DIR}/<runId>.json\` — Run history (rounds, verdicts, value verification status, steering notes).
 - \`${AGENT_LOOP_DIR}/<runId>/summary.md\` — Morning outcome summary report (value checklist, score trajectory, checkpoints, round-by-round progress).
+- \`${AGENT_LOOP_DIR}/<runId>/round-<n>/README.md\` — Complete round overview Markdown with embedded screenshots (\`screens/*.jpg\`), verification, triage, delegated tasks, and improvements.
+- \`${AGENT_LOOP_DIR}/<runId>/round-<n>/screens/\` — All screenshots captured during round \`n\`.
 - \`${AGENT_LOOP_DIR}/<runId>/round-<n>/review-report.md\` — Full Chrome inspection Markdown report for round \`n\`.
 - \`${AGENT_LOOP_DIR}/<runId>/round-<n>/triage.md\` — Main Agent triage decision & value check report for round \`n\`.
+- \`${AGENT_LOOP_DIR}/<runId>/round-<n>/implement-report.md\` — Implementation & improvement Markdown report for round \`n\`.
 
 ## 1. Brainstorming & Setting System Values (壁打ち → セット)
 

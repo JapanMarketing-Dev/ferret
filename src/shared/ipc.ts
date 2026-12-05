@@ -89,7 +89,7 @@ import type { PlanListing, RecordingNote, VisualPlanReply, VisualPlanReplyResult
 import type { AttachOutcome } from './visualReviewRecording'
 import type { ValueReply, ValueReplyResult, ValueUseCaseListing } from './valueUseCase'
 import type { DesignSystemStatus } from './designSystem'
-import type { AgentLoopConfig, AgentLoopState, LoopLiveLog, LoopModelOption, LoopRole } from './agentLoop'
+import type { AgentLoopConfig, AgentLoopState, LoopDocRequest, LoopLiveLog, LoopModelOption, LoopRole } from './agentLoop'
 
 /**
  * IPC の全チャネルを1か所で宣言する。
@@ -168,6 +168,7 @@ export interface IpcRequests {
   'agentLoop:openInChrome': (url: string) => { ok: boolean; message?: string }
   'agentLoop:readLog': (relPath: string) => string | null
   'agentLoop:readReport': (relPath: string) => string | null
+  'agentLoop:prepareDoc': (req: LoopDocRequest) => string | null
   'agentLoop:image': (relPath: string) => string | null
   'agentLoop:completeStep': (runId: string, role?: LoopRole) => { ok: boolean; message?: string }
   'agentLoop:resendStepPrompt': (runId: string, role?: LoopRole) => { ok: boolean; message?: string }
@@ -829,7 +830,7 @@ export const IPC_REQUEST_CHANNELS = [
   'app:checkUpdate',
   'app:openUpdate', 'app:openExternal', 'agent:sendText', 'visualReview:list', 'visualReview:image', 'visualReview:respond', 'visualReview:delete', 'visualReview:attachRecording',
   'valueUseCase:list', 'designSystem:status', 'valueUseCase:respond', 'valueUseCase:delete', 'valueUseCase:attachRecording',
-  'agentLoop:state', 'agentLoop:saveConfig', 'agentLoop:start', 'agentLoop:stop', 'agentLoop:continue', 'agentLoop:resume', 'agentLoop:approve', 'agentLoop:steer', 'agentLoop:followUp', 'agentLoop:deleteRun', 'agentLoop:clearErrors', 'agentLoop:captureUrl', 'agentLoop:openInChrome', 'agentLoop:readLog', 'agentLoop:readReport', 'agentLoop:image', 'agentLoop:completeStep', 'agentLoop:resendStepPrompt', 'agentLoop:refreshModels',
+  'agentLoop:state', 'agentLoop:saveConfig', 'agentLoop:start', 'agentLoop:stop', 'agentLoop:continue', 'agentLoop:resume', 'agentLoop:approve', 'agentLoop:steer', 'agentLoop:followUp', 'agentLoop:deleteRun', 'agentLoop:clearErrors', 'agentLoop:captureUrl', 'agentLoop:openInChrome', 'agentLoop:readLog', 'agentLoop:readReport', 'agentLoop:prepareDoc', 'agentLoop:image', 'agentLoop:completeStep', 'agentLoop:resendStepPrompt', 'agentLoop:refreshModels',
   'update:status', 'update:download', 'update:install', 'update:setAutoDownload', 'update:versions', 'update:chooseVersion',
   'resources:snapshot',
   'resources:kill',
