@@ -141,7 +141,7 @@ describe('Agent Loop 受け入れテスト先行モード（純粋ロジック�
   })
 
   it('レビュー側には「テストを先に書く」指示が、実装側には「通すテストと書き換え禁止」が渡る', () => {
-    const context: LoopRoundContext = { collectedAt: NOW, appShots: [], benchmarkShots: [], benchmarkUrls: [], errors: [], previousLessonsCount: 0 }
+    const context: LoopRoundContext = { collectedAt: NOW, appShots: [], benchmarkShots: [], benchmarkUrls: [], errors: [], previousLessonsCount: 0, previousFeedbackSnippet: '', valueUseCaseSummary: '' }
     let state = mergeAuthoredAcceptance(createEmptyAcceptanceState(), authored, { round: 1, now: NOW })
     state = answerAcceptanceQuestion(state, 'Q1', 'Show "Standard"', NOW)
     const base = { projectName: 'Demo', goal: 'g', round: 2, maxRounds: 5, context, steeringNotes: [], lessons: '' }
@@ -179,5 +179,9 @@ describe('Agent Loop 受け入れテスト先行モード（純粋ロジック�
     // 緑の基準を壊した場合は、前進があっても退行
     const green = { command: 'npm test', ok: true, exitCode: 0, durationMs: 1 }
     expect(evaluateRoundQualityGate({ baselineGate: green, postGate: red(1), acceptanceProgress: { before: 0, after: 1, total: 2 } }).regressionDetected).toBe(true)
+    // 通過済みの受け入れテストを壊したら、全体のゲートが緑でも退行（ゲートがそのテストを含まない場合の守り）
+    const broke = evaluateRoundQualityGate({ baselineGate: green, postGate: green, acceptanceProgress: { before: 2, after: 2, total: 3, regressed: ['AT-price'] } })
+    expect(broke).toMatchObject({ regressionDetected: true, passed: false })
+    expect(broke.reason).toContain('AT-price')
   })
 })

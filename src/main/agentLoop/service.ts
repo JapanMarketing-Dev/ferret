@@ -2270,9 +2270,19 @@ export class AgentLoopService {
     let accAfter = accState
     let accResults: AcceptanceRunResult[] = []
     const accPassingBefore = accState ? summarizeAcceptance(accState).passing : 0
-    const accProgress = (): { acceptanceProgress?: { before: number; after: number; total: number } } =>
-      accState && accAfter && accWork.length > 0
-        ? { acceptanceProgress: { before: accPassingBefore, after: summarizeAcceptance(accAfter).passing, total: accAfter.tests.length } }
+    // すでに通っていたテストも毎回流す（全体のゲートがそのテストを含まなくても、壊したらその場で気づけるように）
+    const accGuard = accState ? accState.tests.filter((t) => t.status === 'passing') : []
+    let accRegressed: string[] = []
+    const accProgress = (): { acceptanceProgress?: { before: number; after: number; total: number; regressed?: readonly string[] } } =>
+      accState && accAfter && (accWork.length > 0 || accRegressed.length > 0)
+        ? {
+            acceptanceProgress: {
+              before: accPassingBefore,
+              after: summarizeAcceptance(accAfter).passing,
+              total: accAfter.tests.length,
+              ...(accRegressed.length > 0 ? { regressed: accRegressed } : {})
+            }
+          }
         : {}
     if (accState && accWork.length > 0 && accStepUsable && !signal.aborted) {
       accResults = await this.runAcceptanceTests(root, accWork, signal, gateHealthUrl)
@@ -2282,6 +2292,11 @@ export class AgentLoopService {
         now: this.now().toISOString(),
         objections: accObjections
       })
+    }
+    if (accState && accGuard.length > 0 && accStepUsable && gitChangedFiles.length > 0 && !signal.aborted) {
+      const guardResults = await this.runAcceptanceTests(root, accGuard, signal, gateHealthUrl)
+      if (signal.aborted) throw new Error('Aborted')
+      accRegressed = guardResults.filter((r) => !r.ok).map((r) => r.id)
     }
 
     let postVerifyGate = !quotaExhausted && !networkInterrupted && !signal.aborted && verifyCmd && gitChangedFiles.length > 0
@@ -2301,7 +2316,7 @@ export class AgentLoopService {
     let repairAttempted = false
     if (
       qualityGate.regressionDetected && rollbackEnabled && gitMode !== 'off' && gitChangedFiles.length > 0
-      && postVerifyGate && verifyCmd && !execRes.timedOut && !quotaExhausted && !networkInterrupted && !signal.aborted
+      && (postVerifyGate || accRegressed.length > 0) && !execRes.timedOut && !quotaExhausted && !networkInterrupted && !signal.aborted
     ) {
       repairAttempted = true
       const repairPromptFile = `${roundRel}/implementer-repair-prompt.md`
@@ -2309,12 +2324,19 @@ export class AgentLoopService {
       const repairPrompt = buildImplementerPrompt({
         ...promptInput,
         resultFile: repairResultFile,
-        gateRepair: {
-          command: postVerifyGate.command,
-          exitCode: postVerifyGate.exitCode,
-          ...(postVerifyGate.outputTail ? { outputTail: postVerifyGate.outputTail } : {}),
-          infraHint: detectGateInfraFailure(postVerifyGate)
-        }
+        gateRepair: accRegressed.length > 0 && (!postVerifyGate || postVerifyGate.ok)
+          ? {
+              command: accGuard.filter((t) => accRegressed.includes(t.id)).map((t) => t.command).join(' && ').slice(0, 600),
+              exitCode: 1,
+              outputTail: `Acceptance tests that passed before this round now fail: ${accRegressed.join(', ')}. Restore the behaviour they cover without editing the test files.`,
+              infraHint: null
+            }
+          : {
+              command: postVerifyGate!.command,
+              exitCode: postVerifyGate!.exitCode,
+              ...(postVerifyGate!.outputTail ? { outputTail: postVerifyGate!.outputTail } : {}),
+              infraHint: detectGateInfraFailure(postVerifyGate)
+            }
       })
       await this.writeStepPrompt(root, repairPromptFile, repairPrompt)
       this.startLiveLog(run.id, roundObj.round, 'implementer', roleCfg.agent, roleCfg.model, this.now().toISOString(), {
@@ -2340,6 +2362,11 @@ export class AgentLoopService {
             // 修復は同じ試行の続きなので、試行回数は増やさない
             accAfter = recordAcceptanceResults(accAfter ?? accState, rerun, { countAttempt: false, now: this.now().toISOString(), objections: accObjections })
           }
+          if (accRegressed.length > 0) {
+            const guardRerun = await this.runAcceptanceTests(root, accGuard.filter((t) => accRegressed.includes(t.id)), signal, gateHealthUrl)
+            if (signal.aborted) throw new Error('Aborted')
+            accRegressed = guardRerun.filter((r) => !r.ok).map((r) => r.id)
+          }
         }
         git = await readGitSnapshot(root)
         gitChangedFiles = git.changedFiles ?? []
@@ -2347,8 +2374,10 @@ export class AgentLoopService {
           diffFile = await this.writeStepDiff(root, run.id, roundObj.round, git.diffSnippet)
           inlineDiff = git.diffSnippet.slice(0, AGENT_LOOP_LIMITS.maxInlineDiffChars)
         }
-        if (gitChangedFiles.length > 0) {
+        if (gitChangedFiles.length > 0 && verifyCmd) {
           postVerifyGate = await this.executeDeterministicGate(root, verifyCmd, signal, gateHealthUrl)
+        }
+        if (gitChangedFiles.length > 0 || accState) {
           qualityGate = evaluateRoundQualityGate({
             baselineGate: roundObj.context.deterministicGate,
             postGate: postVerifyGate,
@@ -2416,7 +2445,11 @@ export class AgentLoopService {
       qualityGate.reason = `${qualityGate.reason}（ゲートの実行環境が原因の可能性: ${gateInfraHint}）`
     }
     roundObj.qualityGate = qualityGate
-    if (accState && accAfter && (accWork.length > 0 || accReverted.size > 0)) {
+    if (accState && accAfter && accRegressed.length > 0 && !qualityGate.rolledBack) {
+      // 巻き戻さなかった場合は、壊れたテストを「これから通す」に戻して次のラウンドで直させる
+      accAfter = recordAcceptanceResults(accAfter, accRegressed.map((id) => ({ id, ok: false })), { countAttempt: false, now: this.now().toISOString() })
+    }
+    if (accState && accAfter && (accWork.length > 0 || accReverted.size > 0 || accAfter !== accState)) {
       if (accAfter !== accState) accAfter = await this.writeAcceptanceKeepingAnswers(root, accAfter)
       const finalById = new Map(accAfter.tests.map((t) => [t.id, t.status]))
       const passedIds = accWork.filter((t) => finalById.get(t.id) === 'passing').map((t) => t.id)

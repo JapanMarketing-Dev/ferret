@@ -4068,9 +4068,20 @@ export function evaluateRoundQualityGate(input: {
   implementQuotaExhausted?: boolean
   reviewApprovedNoChanges?: boolean
   /** 受け入れテスト先行モード: 実装の前後で通っている受け入れテストの数 */
-  acceptanceProgress?: { before: number; after: number; total: number }
+  acceptanceProgress?: { before: number; after: number; total: number; regressed?: readonly string[] }
 }): LoopRoundQualityGate {
   const { baselineGate, postGate, postCommandResult, implementTimedOut, implementQuotaExhausted, reviewApprovedNoChanges, acceptanceProgress } = input
+
+  // 受け入れテスト先行: すでに通っていた受け入れテストを壊した変更は、全体のゲートの結果にかかわらず退行
+  // （全体のゲートが対象ファイルを名指ししていて、そのテストを含まない場合でも見逃さない）
+  if (acceptanceProgress?.regressed?.length) {
+    return {
+      passed: false,
+      deterministicGreen: postGate?.ok === true,
+      regressionDetected: true,
+      reason: `通過済みの受け入れテストが退行（${acceptanceProgress.regressed.slice(0, 5).join(', ')}）`
+    }
+  }
   if (reviewApprovedNoChanges) {
     const detGreen = baselineGate ? baselineGate.ok : true
     return {

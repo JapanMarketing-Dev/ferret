@@ -2417,4 +2417,74 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
     const r2Md = await readFile(join(root, ...r2.readmeFile!.split('/')), 'utf8')
     expect(r2Md).toContain('受け入れテスト先行（実装のみ）')
   }, 60_000)
+
+  it('受け入れテスト先行: 通過済みの受け入れテストを壊した実装は、全体のゲートが緑でも修復を1回試してからロールバックする', async () => {
+    const { root, project } = await makeWorkspace()
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: root })
+    await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: root })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: root })
+    await writeFile(join(root, 'app.ts'), 'export const price = 2000\n')
+    await execFileAsync('git', ['add', 'app.ts'], { cwd: root })
+    await execFileAsync('git', ['commit', '-m', 'init'], { cwd: root })
+    await mkdir(join(root, '.ferret', 'agent-loop'), { recursive: true })
+    await writeFile(join(root, '.ferret', 'agent-loop', 'acceptance.json'), JSON.stringify({
+      version: 1,
+      tests: [{ id: 'AT-price', title: 'Price is 2000', file: 'tests/acceptance/price.test.txt', command: 'check price', status: 'passing', addedRound: 1, attempts: 1 }],
+      questions: []
+    }))
+
+    const app = (): Promise<string> => readFile(join(root, 'app.ts'), 'utf8')
+    const ok = (output: string) => ({ output, stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false })
+    let implCalls = 0
+    const implPrompts: string[] = []
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => {},
+      emitLog: () => {},
+      discoverModels: async () => ({}),
+      runDeterministicTools: async () => [],
+      runDeterministicGate: async (_root, command) => {
+        // 全体のゲートは受け入れテストを含まない（対象ファイルを名指ししている想定）ので、いつも緑
+        if (command !== 'check price') return { command, ok: true, exitCode: 0, durationMs: 5, outputTail: 'Tests  3 passed' }
+        const priceOk = (await app()).includes('2000')
+        return { command, ok: priceOk, exitCode: priceOk ? 0 : 1, durationMs: 5, outputTail: priceOk ? 'ok' : 'expected 2000' }
+      },
+      runner: async (opts) => {
+        const landed = (await app()).includes('banner')
+        if (opts.role === 'reviewer') {
+          return landed
+            ? ok('<ferret_verdict>{"verdict":"ok","valueProofScore":95,"summary":"ok","findings":[]}</ferret_verdict>')
+            : ok('<ferret_verdict>{"verdict":"needs_changes","valueProofScore":60,"summary":"Add banner","findings":[{"id":"F1","severity":"high","category":"bug","title":"Add banner","detail":"d"}]}</ferret_verdict>')
+        }
+        if (opts.role === 'main') {
+          return landed
+            ? ok('<ferret_triage>{"verdict":"ok","allHumanValuesSatisfied":true,"summary":"ok","acceptedFindings":[],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>')
+            : ok('<ferret_triage>{"verdict":"needs_changes","allHumanValuesSatisfied":false,"summary":"Fix F1","acceptedFindings":[{"id":"F1","severity":"high","category":"bug","title":"Add banner","detail":"d"}],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>')
+        }
+        implCalls += 1
+        implPrompts.push(opts.prompt)
+        // 1回目と修復（2回目）は、バナーを足す代わりに価格を壊す。やり直し（3回目）で正しく直す
+        await writeFile(join(root, 'app.ts'), implCalls < 3 ? 'export const price = 1000\nexport const banner = true\n' : 'export const price = 2000\nexport const banner = true\n')
+        return ok('<ferret_fix>{"summary":"Added banner","filesChanged":["app.ts"]}</ferret_fix>')
+      }
+    })
+
+    await service.start({
+      goal: 'Acceptance regression guard',
+      verifyCommand: 'npm test',
+      rollbackOnRegression: true,
+      chromeReviewCadence: 'every-round',
+      securityMode: 'off',
+      gitCheckpointMode: 'branch'
+    })
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved', 50_000)
+    const r1 = done.runs[0]!.rounds[0]!
+    expect(r1.qualityGate).toMatchObject({ regressionDetected: true, rolledBack: true, repairAttempted: true })
+    expect(r1.qualityGate?.reason).toContain('AT-price')
+    expect(implPrompts[1]).toContain('Acceptance tests that passed before this round now fail: AT-price')
+    expect(implCalls).toBe(3)
+    expect((await app()).replace(/\r\n/g, '\n')).toBe('export const price = 2000\nexport const banner = true\n')
+    expect(done.acceptance?.tests.map((t) => [t.id, t.status])).toEqual([['AT-price', 'passing']])
+  }, 60_000)
 })
