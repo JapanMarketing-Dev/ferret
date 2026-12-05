@@ -33,6 +33,7 @@ import { normalizeBaseUrl, sanitizeCostLimit, sanitizeEndpointMap } from './pipe
 import { isLlmApiProvider, isOrganizeRunnerId, isSttRemoteProvider } from '@shared/aiProviders'
 import { migrateOnboarding, sanitizeOnboarding } from '@shared/onboarding'
 import { sanitizeDecisionPreferences } from '@shared/decision'
+import { sanitizeE2ETestingPreferences } from '@shared/e2eSettings'
 import { errorKind, reportHandled, timedSync } from '@shared/report'
 import type { SettingsFileError, SettingsFileInfo } from '@shared/types'
 import { SettingsFileStore, configDirOverride, legacyConfigDir, mergeSettings, migrateLegacyConfigDir, plaintextKeyPaths, relocateMisplacedDevConfig, resolveConfigDir, splitSettings } from './settingsFile'
@@ -192,6 +193,7 @@ export function sanitize(raw: unknown): Settings {
     // 空・空白だけは「未設定」（既定文を使う）。長すぎる値は切り詰める
     ...(typeof r.agentPrompt === 'string' && r.agentPrompt.trim() ? { agentPrompt: r.agentPrompt.trim().slice(0, 2000) } : {}),
     ...(typeof r.agentLoopPrompt === 'string' && r.agentLoopPrompt.trim() ? { agentLoopPrompt: r.agentLoopPrompt.trim().slice(0, 4000) } : {}),
+    ...(() => { const e2eTesting = sanitizeE2ETestingPreferences(r.e2eTesting); return e2eTesting ? { e2eTesting } : {} })(),
     ...(() => { const requests = sanitizeAgentRequestPrefs(r.agentRequests); return requests ? { agentRequests: requests } : {} })(),
     ...(() => { const orchestra = sanitizeOrchestraRules(r.orchestra); return orchestra ? { orchestra } : {} })(),
     // 判定モデルの接続先。未設定は書かない（既定は Ollama + clef-flash、無効）。キー本体は入れない

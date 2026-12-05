@@ -7,6 +7,14 @@ import { listAgents } from '../lib/agentListing'
 import { addCustomAgent, isDefaultLaunch, removeCustomAgent, resetLaunchConfig, setAgentEnabled, setLaunchConfig, startableAgents, toggleStartupAgent, updateCustomAgent } from '../lib/agentPrefs'
 import { defaultAgentPrompt, renderAgentPrompt } from '@shared/agentPrompt'
 import { DEFAULT_AGENT_LOOP_PROMPT } from '@shared/agentLoop'
+import {
+  DEFAULT_E2E_TESTING_PREFERENCES,
+  E2E_PROVIDERS,
+  E2E_PROVIDER_IDS,
+  resolveEffectiveE2EPreferences,
+  type E2EProviderId,
+  type E2ETestingPreferences
+} from '@shared/e2eSettings'
 import { type TranslationKey } from '@shared/i18n'
 import { Button, Field, LocaleSelect, ThemeSegmented, useToast } from '../ui'
 import { starFromMenu } from './StarPrompt'
@@ -317,9 +325,123 @@ function AgentSection({ value, onChange, prompt, onPromptChange, loopPrompt, onL
         </div>
       </>
     )}
+    {/* Ferret 全体で共有する E2E・決定論テストの AI / リプレイ設定 */}
+    <E2ETestingGlobalSection />
     {/* 有効でインストール済みの CLI ごとのスキル・コマンド・MCP（読むだけ） */}
     <AgentResourcesSection agents={options.filter((o) => o.installed && enabled(o.id)).map((o) => ({ id: o.id, label: label(o.id) }))} />
   </div>
+}
+
+/** Ferret 全体で共有する E2E（e2e.com）・決定論テストの AI 設定 */
+function E2ETestingGlobalSection() {
+  const t = useT()
+  const toast = useToast()
+  const [prefs, setPrefs] = useState<E2ETestingPreferences>(DEFAULT_E2E_TESTING_PREFERENCES)
+  const [available, setAvailable] = useState<SttAvailability | null>(null)
+  const [keyInput, setKeyInput] = useState('')
+
+  useEffect(() => {
+    void window.ade.invoke('app:settings').then((s) => {
+      if (s.e2eTesting) setPrefs({ ...DEFAULT_E2E_TESTING_PREFERENCES, ...s.e2eTesting })
+    }).catch(() => undefined)
+    void window.ade.invoke('capture:availability').then(setAvailable).catch(() => undefined)
+  }, [])
+
+  const resolved = resolveEffectiveE2EPreferences(prefs)
+  const meta = E2E_PROVIDERS[resolved.provider]
+  const hasSavedKey = !!(meta.vendor && available?.keys?.[meta.vendor])
+
+  const update = (patch: Partial<E2ETestingPreferences>) => {
+    const next: E2ETestingPreferences = { ...prefs, ...patch }
+    setPrefs(next)
+    void window.ade.invoke('settings:e2eTesting', next).catch(() => undefined)
+  }
+
+  const saveVendorKey = () => {
+    const val = keyInput.trim()
+    if (!val || !meta.vendor) return
+    void window.ade.invoke('capture:apiKey', val, meta.vendor)
+      .then(() => {
+        setKeyInput('')
+        return window.ade.invoke('capture:availability').then(setAvailable)
+      })
+      .catch((err: unknown) => toast({ tone: 'danger', message: err instanceof Error ? err.message : String(err) }))
+  }
+
+  return (
+    <div id="settings-e2e-testing" className="st-page__group" data-testid="settings-e2e-testing">
+      <h3 className="st-page__subheading">{t('settings.e2e.title')}</h3>
+      <p className="st-note">{t('settings.e2e.note')}</p>
+
+      <SelectRow label={t('settings.e2e.provider')}>
+        <select
+          className="st-select"
+          aria-label={t('settings.e2e.provider')}
+          value={resolved.provider}
+          onChange={(e) => update({ provider: e.target.value as E2EProviderId })}
+          data-testid="settings-e2e-provider"
+        >
+          {E2E_PROVIDER_IDS.map((id) => (
+            <option key={id} value={id}>{E2E_PROVIDERS[id].label}</option>
+          ))}
+        </select>
+      </SelectRow>
+
+      <label className="st-row">
+        <span className="st-row__label">{t('settings.e2e.model')}</span>
+        <Field
+          mono
+          aria-label={t('settings.e2e.model')}
+          placeholder={meta.defaultModel || 'default'}
+          value={prefs.model ?? ''}
+          onChange={(e) => update({ model: e.target.value || undefined })}
+          data-testid="settings-e2e-model"
+        />
+      </label>
+
+      {resolved.provider === 'openai-compatible' && (
+        <label className="st-row">
+          <span className="st-row__label">{t('settings.e2e.baseUrl')}</span>
+          <Field
+            mono
+            aria-label={t('settings.e2e.baseUrl')}
+            placeholder="http://127.0.0.1:11434/v1"
+            value={prefs.baseUrl ?? ''}
+            onChange={(e) => update({ baseUrl: e.target.value || undefined })}
+            data-testid="settings-e2e-baseurl"
+          />
+        </label>
+      )}
+
+      {meta.vendor && meta.envVar && (
+        <label className="st-row">
+          <span className="st-row__label">{meta.envVar}</span>
+          <Field
+            type="password"
+            autoComplete="off"
+            aria-label={meta.envVar}
+            placeholder={hasSavedKey ? t('settings.e2e.keySaved', { envVar: meta.envVar }) : t('settings.e2e.keyPlaceholder', { envVar: meta.envVar })}
+            value={keyInput}
+            onChange={(e) => setKeyInput(e.target.value)}
+            onBlur={saveVendorKey}
+            onKeyDown={(e) => { if (e.key === 'Enter') saveVendorKey() }}
+            data-testid="settings-e2e-key"
+          />
+        </label>
+      )}
+
+      <Switch
+        label={t('settings.e2e.autoBootstrap')}
+        checked={resolved.autoBootstrap}
+        onChange={(autoBootstrap) => update({ autoBootstrap })}
+      />
+      <Switch
+        label={t('settings.e2e.strictCache')}
+        checked={resolved.strictCacheInGate}
+        onChange={(strictCacheInGate) => update({ strictCacheInGate })}
+      />
+    </div>
+  )
 }
 
 /** 画面の言語（system / English / 日本語 …）。文字起こしの言語とは別の軸 */

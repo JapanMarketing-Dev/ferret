@@ -1845,6 +1845,7 @@ function getAgentLoop(): AgentLoopService {
       },
       getAgentPrefs: () => currentSettings().agents,
       getDefaultLoopPrompt: () => currentSettings().agentLoopPrompt?.trim() || DEFAULT_AGENT_LOOP_PROMPT,
+      getE2EPreferences: () => currentSettings().e2eTesting,
       runner: createTerminalAgentStepRunner(() => terminals),
       getBrowserEnv: async (projectId) => {
         try {
@@ -3131,6 +3132,11 @@ function registerIpc(): void {
     'settings:agentPrompt': (template) => updateSettings({ agentPrompt: typeof template === 'string' ? template : undefined }),
     'settings:agentLoopPrompt': (prompt) => {
       updateSettings({ agentLoopPrompt: typeof prompt === 'string' && prompt.trim() ? prompt.trim().slice(0, 4000) : undefined })
+      void agentLoopService?.publish().catch(() => undefined)
+    },
+    'settings:e2eTesting': async (prefs) => {
+      const { sanitizeE2ETestingPreferences } = await import('@shared/e2eSettings')
+      updateSettings({ e2eTesting: sanitizeE2ETestingPreferences(prefs) })
       void agentLoopService?.publish().catch(() => undefined)
     },
     'settings:agentRequests': async (prefs) => {
@@ -4600,16 +4606,20 @@ async function main(): Promise<void> {
     (id, code) => send('terminal:exit', id, code)
   )
   // 判定モデルを有効にしていれば、タブごとに中継の URL（合言葉付き）・モデル・画像の可否を渡す。キーは渡さない
-  terminals.launchEnv = async (meta) => ({
-    ...(currentSettings().decision?.enabled
-      ? await (await decision()).launchEnv({ ...(workspace.projectId ? { projectId: workspace.projectId } : {}), ...(meta.agent ? { agent: meta.agent } : {}), sessionId: meta.sessionId })
-      : {}),
-    // browser-use で内蔵ブラウザを動かす（BU_CDP_URL。src/main/browserAutomation.ts）
-    // このタブのプロジェクトを開いている間だけ動かせる（プロジェクトをまたいで、見ている別のプロジェクトの内蔵ブラウザを動かさない）
-    ...(await (await browserAutomation()).env(cdpScopeOf(workspace.projectId) ?? undefined).catch((err: unknown) => { reportHandled(err, { area: 'browser', op: 'automation env' }); return {} })),
-    // このタブの印。Agent がビジュアルレビューの計画に書き、承認・フィードバックをこのタブへ送り返す（skill ferret-visual-review）
-    FERRET_TERMINAL_ID: meta.sessionId
-  })
+  terminals.launchEnv = async (meta) => {
+    const { e2eTerminalEnv } = await import('@shared/e2eSettings')
+    return {
+      ...e2eTerminalEnv(currentSettings().e2eTesting),
+      ...(currentSettings().decision?.enabled
+        ? await (await decision()).launchEnv({ ...(workspace.projectId ? { projectId: workspace.projectId } : {}), ...(meta.agent ? { agent: meta.agent } : {}), sessionId: meta.sessionId })
+        : {}),
+      // browser-use で内蔵ブラウザを動かす（BU_CDP_URL。src/main/browserAutomation.ts）
+      // このタブのプロジェクトを開いている間だけ動かせる（プロジェクトをまたいで、見ている別のプロジェクトの内蔵ブラウザを動かさない）
+      ...(await (await browserAutomation()).env(cdpScopeOf(workspace.projectId) ?? undefined).catch((err: unknown) => { reportHandled(err, { area: 'browser', op: 'automation env' }); return {} })),
+      // このタブの印。Agent がビジュアルレビューの計画に書き、承認・フィードバックをこのタブへ送り返す（skill ferret-visual-review）
+      FERRET_TERMINAL_ID: meta.sessionId
+    }
+  }
   // タブが閉じたら、そのタブに渡した中継の合言葉を無効にする（残った子プロセスが使い続けられないように）
   terminals.onSessionClosed = (sessionId) => { decisionService?.revokeSession(sessionId) }
   // ターミナルを速く開く：次の素のシェルを先に起動しておく。タブの環境変数を決めるもの（プロジェクト・判定モデル）が変われば作り直す

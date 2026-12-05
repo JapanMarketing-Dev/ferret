@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { lstat, readdir } from 'node:fs/promises'
+import { lstat, readdir, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -10,10 +10,17 @@ import {
   type FerretFeedbackOverview,
   type LoopBenchmarkSite,
   type LoopCapturedShot,
+  type LoopFinding,
   type LoopGitCheckpointMode,
   type LoopRoundContext,
   type LoopServerHealth
 } from '@shared/agentLoop'
+import {
+  E2E_PROVIDERS,
+  renderE2EConfigTs,
+  resolveEffectiveE2EPreferences,
+  type E2ETestingPreferences
+} from '@shared/e2eSettings'
 import type { BrowserErrorEntry } from '@shared/browserErrors'
 import { AGENT_SKILL_AGENTS, agentConfigDir } from '@shared/agentSkill'
 import { devPlaybookBody, devPlaybookPaths } from '@shared/devPlaybook'
@@ -320,6 +327,44 @@ export async function createGitCheckpointCommit(
     ...(shaRes.ok && shaRes.stdout ? { sha: shaRes.stdout } : {}),
     message
   }
+}
+
+/**
+ * ゼロ退行ロールバックゲート用: 実装後に決定論テストが退行・悪化した場合、
+ * 未コミットの変更を直前の緑コミット（HEAD）へ安全に巻き戻す。
+ * - ループ開始前から存在した未追跡ファイル（excludePaths）と `.ferret/` は絶対に削除しない。
+ */
+export async function rollbackUncommittedChanges(
+  root: string,
+  excludePaths: readonly string[] = []
+): Promise<boolean> {
+  if (!(await hasGitMarker(root))) return false
+  const git = await trustedGit(root).catch(() => null)
+  if (!git) return false
+  try {
+    await execFileAsync(git, [...AUTOMATIC_GIT_CONFIG, 'checkout', '--', '.'], {
+      cwd: root,
+      timeout: 15_000,
+      maxBuffer: 2 * 1024 * 1024,
+      windowsHide: true
+    })
+  } catch {
+    return false
+  }
+  const keepSet = new Set(excludePaths.map((p) => p.replace(/\\/g, '/')))
+  const untracked = await listUntrackedFiles(root).catch(() => [] as string[])
+  for (const rel of untracked) {
+    const norm = rel.replace(/\\/g, '/')
+    if (!norm || norm.startsWith('.ferret/') || norm === '.ferret' || keepSet.has(norm)) continue
+    const abs = join(root, ...norm.split('/'))
+    try {
+      assertContained(root, abs)
+      await rm(abs, { force: true, recursive: true })
+    } catch {
+      // ignore individual cleanup errors
+    }
+  }
+  return true
 }
 
 async function safeReadText(file: string, maxBytes = 64 * 1024): Promise<string> {
@@ -692,7 +737,7 @@ export async function collectLoopRoundContext(input: {
   const errors = includeErrorLogs && deps.getBrowserErrors ? deps.getBrowserErrors(projectId).slice(0, 40) : []
   const orchestraFolder = deps.orchestraFolderOf?.(projectId) ?? null
   const globalOrchestraFolder = deps.globalOrchestraFolder?.() ?? null
-  const [valueUseCaseSummary, feedbackBundle, git] = await Promise.all([
+  const [valueUseCaseSummary, feedbackBundle, git, e2eTestFiles] = await Promise.all([
     readValueUseCaseSummary(root),
     includePreviousFeedback
       ? readPreviousFeedback({
@@ -703,7 +748,8 @@ export async function collectLoopRoundContext(input: {
           projects: deps.getProjects?.()
         })
       : Promise.resolve<{ snippet: string; sources: string[]; feedbackFilePath?: string }>({ snippet: '', sources: [] }),
-    readGitSnapshot(root)
+    readGitSnapshot(root),
+    listE2ETestFiles(root)
   ])
 
   // エラーログをファイルにも残す（Agent が直接読みたいとき用）
@@ -724,7 +770,8 @@ export async function collectLoopRoundContext(input: {
     ...(feedbackBundle.feedbackFilePath ? { feedbackFilePath: feedbackBundle.feedbackFilePath } : {}),
     valueUseCaseSummary,
     ...(git.branch ? { gitBranch: git.branch } : {}),
-    ...(git.diffStat ? { gitDiffStat: git.diffStat } : {})
+    ...(git.diffStat ? { gitDiffStat: git.diffStat } : {}),
+    ...(e2eTestFiles.length ? { e2eTestFiles } : {})
   }
 }
 
@@ -793,7 +840,14 @@ async function hasRegularMarker(root: string, relPath: string): Promise<boolean>
  * 決定論的プレゲート用の安全な既定検証コマンドを自動検出する。
  * （例: `pnpm run typecheck && npx e2e run --strict-cache` / `npx tsc --noEmit`）
  */
-export async function detectDefaultVerifyCommand(root: string): Promise<string> {
+export async function detectDefaultVerifyCommand(
+  root: string,
+  options?: { strictCache?: boolean }
+): Promise<string> {
+  // リポジトリ専用の決定論検証スクリプト（scripts/ferret-verify.sh）があれば最優先で使う
+  if (process.platform !== 'win32' && (await hasRegularMarker(root, 'scripts/ferret-verify.sh'))) {
+    return 'bash scripts/ferret-verify.sh'
+  }
   const pkgPath = join(root, 'package.json')
   try {
     assertContained(root, pkgPath)
@@ -827,10 +881,208 @@ export async function detectDefaultVerifyCommand(root: string): Promise<string> 
     parts.push('npx tsc --noEmit')
   }
 
+  // 単体・結合テストの自動検出（非 watch モードの test:unit / vitest run / jest / node --test を組み込みデグレを遮断）
+  if (typeof scripts['test:unit'] === 'string' && scripts['test:unit'].trim()) {
+    parts.push(`${pm} run test:unit`)
+  } else if (typeof scripts.test === 'string') {
+    const t = scripts.test.trim()
+    if (
+      t
+      && !/\bwatch\b/i.test(t)
+      && (/\bvitest\s+run\b/i.test(t) || /\bjest\b/i.test(t) || /\bnode\s+--test\b/i.test(t))
+    ) {
+      parts.push(`${pm} run test`)
+    }
+  }
+
   // e2e.com (e2e-inc/e2e) の Replay Cache (.e2e/cache) が存在する場合は LLM呼出0・決定論リプレイを自動組み込み
   if (Boolean(allDeps.e2e) && (await hasRegularMarker(root, '.e2e/cache'))) {
-    parts.push('npx e2e run --strict-cache')
+    const strict = options?.strictCache !== false
+    parts.push(strict ? 'npx e2e run --strict-cache' : 'npx e2e run')
   }
 
   return parts.join(' && ')
+}
+
+/** リポジトリ専用の実装後反映スクリプト（scripts/ferret-sync.sh）があれば自動検出する */
+export async function detectDefaultPostImplementCommand(root: string): Promise<string> {
+  if (process.platform !== 'win32' && (await hasRegularMarker(root, 'scripts/ferret-sync.sh'))) {
+    return 'bash scripts/ferret-sync.sh'
+  }
+  return ''
+}
+
+export async function listE2ETestFiles(root: string): Promise<string[]> {
+  const found: string[] = []
+  for (const dirRel of ['tests', 'e2e', 'test']) {
+    const absDir = join(root, dirRel)
+    try {
+      assertContained(root, absDir)
+      const entries = await readdir(absDir, { withFileTypes: true })
+      for (const entry of entries) {
+        if (found.length >= 50) break
+        if (entry.isFile() && /\.(?:e2e|spec)\.[cm]?tsx?$/i.test(entry.name)) {
+          found.push(`${dirRel}/${entry.name}`)
+        } else if (entry.isDirectory()) {
+          const subAbs = join(absDir, entry.name)
+          assertContained(root, subAbs)
+          const subEntries = await readdir(subAbs).catch(() => [] as string[])
+          for (const sub of subEntries) {
+            if (found.length >= 50) break
+            if (/\.(?:e2e|spec)\.[cm]?tsx?$/i.test(sub)) {
+              found.push(`${dirRel}/${entry.name}/${sub}`)
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore missing dir
+    }
+  }
+  return found.sort()
+}
+
+async function hasAnyE2ETestFile(root: string): Promise<boolean> {
+  return (await listE2ETestFiles(root)).length > 0
+}
+
+export interface DeterministicE2EBootstrapResult {
+  scaffoldedConfig: boolean
+  needsBootstrapFinding?: LoopFinding
+}
+
+/**
+ * 新規開始時だけでなく途中再開したリポジトリでも、`e2e`（https://e2e.com/）等の決定論的テスト基盤が
+ * 入っているかを検証し、Ferret 全体の AI 設定に沿った `e2e.config.ts` / `.e2e/cache/` または導入タスクを自動準備する。
+ */
+export async function ensureProjectDeterministicE2E(
+  root: string,
+  options?: {
+    e2ePrefs?: E2ETestingPreferences
+    healthUrl?: string
+    lockValuesWithDeterministicTests?: boolean
+  }
+): Promise<DeterministicE2EBootstrapResult> {
+  if (options?.lockValuesWithDeterministicTests === false) return { scaffoldedConfig: false }
+  const resolved = resolveEffectiveE2EPreferences(options?.e2ePrefs)
+  if (!resolved.autoBootstrap) return { scaffoldedConfig: false }
+
+  const pkgPath = join(root, 'package.json')
+  try {
+    assertContained(root, pkgPath)
+  } catch {
+    return { scaffoldedConfig: false }
+  }
+  const rawPkg = await safeReadText(pkgPath, 256 * 1024)
+  if (!rawPkg) return { scaffoldedConfig: false }
+  let pkg: {
+    scripts?: Record<string, unknown>
+    dependencies?: Record<string, unknown>
+    devDependencies?: Record<string, unknown>
+  }
+  try {
+    pkg = JSON.parse(rawPkg) as typeof pkg
+  } catch {
+    return { scaffoldedConfig: false }
+  }
+  const allDeps: Record<string, unknown> = {
+    ...(pkg.dependencies && typeof pkg.dependencies === 'object' ? pkg.dependencies : {}),
+    ...(pkg.devDependencies && typeof pkg.devDependencies === 'object' ? pkg.devDependencies : {})
+  }
+  // Web アプリ / フロントエンドを持たない純粋ライブラリでは強制しない
+  const isWebRepo = Boolean(
+    allDeps.next || allDeps.react || allDeps.vue || allDeps.svelte || allDeps.astro
+    || allDeps.vite || allDeps.wrangler || options?.healthUrl
+  )
+  if (!isWebRepo) return { scaffoldedConfig: false }
+
+  const hasPlaywright = Boolean(allDeps['@playwright/test']) && (
+    (await hasRegularMarker(root, 'playwright.config.ts'))
+    || (await hasRegularMarker(root, 'playwright.config.mjs'))
+    || (await hasRegularMarker(root, 'playwright.config.js'))
+  )
+  const hasE2EDep = Boolean(allDeps.e2e)
+  const hasE2EInstalled = await hasRegularMarker(root, 'node_modules/e2e')
+  const appUrl = sanitizeLocalHealthUrl(options?.healthUrl ?? '') || 'http://127.0.0.1:3000'
+  const configTs = renderE2EConfigTs(options?.e2ePrefs, appUrl)
+
+  // 常に最新のテンプレートを .ferret/agent-loop/e2e.config.template.ts にも保存（Agent がそのままコピー・参照できる）
+  const templateRel = `${AGENT_LOOP_DIR}/e2e.config.template.ts`
+  const templateDir = join(root, ...AGENT_LOOP_DIR.split('/'))
+  const templateAbs = join(root, ...templateRel.split('/'))
+  try {
+    await ensureGitExclude(root).catch(() => undefined)
+    await mkdirContained(templateDir, { root })
+    assertContained(root, templateAbs)
+    await writeFileNoFollow(templateAbs, configTs)
+  } catch {
+    // non-fatal
+  }
+
+  // e2e が既にインストール済みのリポジトリでは e2e.config.ts / .e2e/cache / 初期 smoke.e2e.ts までその場で自動整備
+  if (hasE2EDep && hasE2EInstalled) {
+    let scaffoldedConfig = false
+    const e2eCfgAbs = join(root, 'e2e.config.ts')
+    if (!(await hasRegularMarker(root, 'e2e.config.ts'))) {
+      try {
+        assertContained(root, e2eCfgAbs)
+        await writeFileNoFollow(e2eCfgAbs, configTs)
+        scaffoldedConfig = true
+      } catch { /* ignore */ }
+    }
+    const cacheDirAbs = join(root, '.e2e', 'cache')
+    try {
+      await mkdirContained(cacheDirAbs, { root })
+    } catch { /* ignore */ }
+
+    if (!(await hasAnyE2ETestFile(root))) {
+      const testsDirAbs = join(root, 'tests')
+      const smokeAbs = join(testsDirAbs, 'smoke.e2e.ts')
+      const smokeContent = [
+        "import { test } from '@e2e-dev/web'",
+        "import { expect } from 'e2e'",
+        '',
+        "test('home page renders deterministically', async ({ app, browser }) => {",
+        "  await app.open('/')",
+        "  await expect(browser.locator('body')).toBeVisible()",
+        '})',
+        ''
+      ].join('\n')
+      try {
+        await mkdirContained(testsDirAbs, { root })
+        assertContained(root, smokeAbs)
+        await writeFileNoFollow(smokeAbs, smokeContent)
+      } catch { /* ignore */ }
+    }
+    return { scaffoldedConfig }
+  }
+
+  if (hasPlaywright) {
+    return { scaffoldedConfig: false }
+  }
+
+  // 途中から開始・再開したリポジトリで e2e も Playwright も未導入の場合、自動的に導入タスクを生成して決定論テストを組み込ませる
+  const hasPnpm = await hasRegularMarker(root, 'pnpm-lock.yaml')
+  const meta = E2E_PROVIDERS[resolved.provider]
+  const extraPkgs = Object.keys(meta.dependencies)
+  const pkgList = ['e2e@latest', '@e2e-dev/core@latest', '@e2e-dev/web@latest', ...extraPkgs].join(' ')
+  const installCmd = hasPnpm ? `pnpm add -D ${pkgList}` : `npm install -D ${pkgList}`
+
+  return {
+    scaffoldedConfig: false,
+    needsBootstrapFinding: {
+      id: 'DET-E2E-BOOTSTRAP',
+      severity: 'high',
+      category: 'value',
+      title: 'Bootstrap deterministic E2E test suite (e2e.com + --strict-cache)',
+      detail: [
+        `This repository does not yet have a deterministic browser E2E suite installed (even when joining mid-project, Ferret requires deterministic E2E coverage to lock in quality).`,
+        `1. Install packages: \`${installCmd}\` (and ensure Playwright Chromium is available via \`npx playwright install chromium\`).`,
+        `2. Copy Ferret's pre-configured \`${templateRel}\` to \`e2e.config.ts\` (configured for provider \`${resolved.provider}\`, app URL \`${appUrl}\`), create \`.e2e/cache/\`, and ignore \`.e2e/results/\`, \`.e2e/sessions/\`, \`.e2e/logs/\`, \`.e2e/videos/\` in \`.gitignore\` while keeping \`.e2e/cache/\` tracked.`,
+        `3. Create deterministic \`tests/*.e2e.ts\` tests covering core user/value flows and verify \`APP_URL=${appUrl} npx e2e run --strict-cache\` exits 0.`
+      ].join(' '),
+      file: 'e2e.config.ts',
+      acceptanceCriteria: '`e2e.config.ts`, `.e2e/cache/`, and `tests/*.e2e.ts` exist and `npx e2e run --strict-cache` exits 0.'
+    }
+  }
 }

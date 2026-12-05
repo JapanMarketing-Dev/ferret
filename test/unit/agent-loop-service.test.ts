@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 const execFileAsync = promisify(execFile)
 import {
   AGENT_LOOP_LESSONS_FILE,
+  DEFAULT_AGENT_LOOP_CONFIG,
   detectNetworkError,
   detectQuotaExhausted,
   findingsFromDeterministicChecks,
@@ -20,6 +21,7 @@ import {
   type LoopLiveLog,
   type LoopRole
 } from '@shared/agentLoop'
+import { e2eTerminalEnv, renderE2EConfigTs, sanitizeE2ETestingPreferences } from '@shared/e2eSettings'
 import { DEFAULT_AGENT_PREFERENCES, type Project } from '@shared/types'
 import { detectDefaultVerifyCommand, summarizeCrossProjectFeedback } from '../../src/main/agentLoop/context'
 import { parseAgyModelsOutput, parseClaudeSettingsModels, parseCodexModelsCache } from '../../src/main/agentLoop/models'
@@ -389,7 +391,7 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
     expect(seen[0]!.useChrome).toBe(true)
     expect(seen[0]!.useGoalCommand).toBe(true)
     expect(seen[0]!.prompt).toContain('余計なデモバナーを消してください')
-    expect(seen[0]!.prompt).toContain('Live Chrome Full-Screen & Full-Feature Verification')
+    expect(seen[0]!.prompt).toContain('Adversarial Human-Proxy Chrome Inspection')
   })
 
   it('モデル一覧パーサ（agy / codex / claude）と横断フィードバック要約が正しく動く', () => {
@@ -1963,5 +1965,221 @@ describe('AgentLoopService（別 Agent によるレビュー → 実装 → 再�
     expect(docRel).toBe(`.ferret/agent-loop/${run.id}/round-1/deterministic-checks.md`)
     const docContent = await readFile(join(root, ...docRel!.split('/')), 'utf8')
     expect(docContent).toContain('gitleaks')
+  })
+
+  it('既定の時間制限は 0（無制限）であり、途中再開した Web リポジトリにも Ferret 全体設定に沿って e2e 決定論テストを自動導入する', async () => {
+    expect(DEFAULT_AGENT_LOOP_CONFIG.maxDurationHours).toBe(0)
+    expect(sanitizeE2ETestingPreferences({ provider: 'codex', model: 'gpt-5-codex', strictCacheInGate: true })).toEqual({
+      provider: 'codex',
+      model: 'gpt-5-codex',
+      strictCacheInGate: true
+    })
+    expect(e2eTerminalEnv({ provider: 'codex', model: 'gpt-5-codex', strictCacheInGate: true })).toEqual({
+      FERRET_E2E_PROVIDER: 'codex',
+      FERRET_E2E_MODEL: 'gpt-5-codex',
+      FERRET_E2E_STRICT_CACHE: '1',
+      E2E_TELEMETRY_DISABLED: '1'
+    })
+    const cfgTs = renderE2EConfigTs({ provider: 'claude-code' }, 'http://127.0.0.1:8797')
+    expect(cfgTs).toContain("from '@e2e-dev/acp'")
+    expect(cfgTs).toContain('http://127.0.0.1:8797')
+
+    const { root, project } = await makeWorkspace()
+    await writeFile(
+      join(root, 'package.json'),
+      JSON.stringify({
+        name: 'midrun-web-app',
+        scripts: { typecheck: 'tsc --noEmit' },
+        dependencies: { next: '^15.0.0', react: '^19.0.0' },
+        devDependencies: { typescript: '^5.8.0' }
+      }),
+      'utf8'
+    )
+
+    const implPrompts: string[] = []
+    const gateCommands: string[] = []
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      getE2EPreferences: () => ({ provider: 'claude-code', autoBootstrap: true, strictCacheInGate: true }),
+      runDeterministicGate: async (_root, command) => {
+        gateCommands.push(command)
+        return { command, ok: true, exitCode: 0, durationMs: 5 }
+      },
+      emitState: () => undefined,
+      emitLog: () => undefined,
+      runner: async (input) => {
+        expect(input.extraEnv?.FERRET_E2E_PROVIDER).toBe('claude-code')
+        if (input.role === 'reviewer') {
+          return {
+            output: '<ferret_verdict>{"verdict":"ok","valueProofScore":95,"summary":"UI ok","findings":[]}</ferret_verdict>',
+            stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+          }
+        }
+        if (input.role === 'main') {
+          return {
+            output: '<ferret_triage>{"verdict":"ok","allHumanValuesSatisfied":true,"summary":"All met","acceptedFindings":[],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>',
+            stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+          }
+        }
+        implPrompts.push(input.prompt)
+        // Implementer が DET-E2E-BOOTSTRAP を受けて e2e を導入したことを模擬
+        await writeFile(
+          join(root, 'package.json'),
+          JSON.stringify({
+            name: 'midrun-web-app',
+            scripts: { typecheck: 'tsc --noEmit' },
+            dependencies: { next: '^15.0.0', react: '^19.0.0' },
+            devDependencies: { typescript: '^5.8.0', e2e: '^0.26.1' }
+          }),
+          'utf8'
+        )
+        await mkdir(join(root, 'node_modules', 'e2e'), { recursive: true })
+        return {
+          output: '<ferret_fix>{"summary":"Installed e2e deterministic suite","filesChanged":["package.json","e2e.config.ts"]}</ferret_fix>',
+          stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+        }
+      }
+    })
+
+    await service.start({ goal: 'Mid-run E2E bootstrap test', securityMode: 'off', useMainAgentTriage: true, gitCheckpointMode: 'off' })
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
+    expect(done.runs[0]!.deadlineAt).toBeUndefined()
+    expect(done.runs[0]!.rounds).toHaveLength(2)
+    // Round 1: e2e 未導入なので DET-E2E-BOOTSTRAP が Implementer に渡る
+    expect(implPrompts[0]).toContain('DET-E2E-BOOTSTRAP')
+    // Round 2: 導入された e2e を自動検出し、e2e.config.ts + .e2e/cache + smoke.e2e.ts を整備してゲートで --strict-cache を実行
+    const scaffoldedCfg = await readFile(join(root, 'e2e.config.ts'), 'utf8')
+    expect(scaffoldedCfg).toContain('defineConfig')
+    expect(gateCommands[1]).toContain('npx e2e run --strict-cache')
+  })
+
+  it('chromeReviewCadence (smart / final-only) は途中バッチの修正判定を E2E で高速に行い、承認直前に1回だけ Chrome で人の違和感チェックを通す', async () => {
+    const { root, project } = await makeWorkspace()
+    let chromeReviewCalls = 0
+    let triageCalls = 0
+    let implCalls = 0
+
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      runDeterministicGate: async (_root, command) => ({ command, ok: true, exitCode: 0, durationMs: 8 }),
+      emitState: () => undefined,
+      emitLog: () => undefined,
+      runner: async (input) => {
+        if (input.role === 'reviewer') {
+          chromeReviewCalls += 1
+          // 最後に1回だけ呼ばれる Chrome 違和感チェック
+          return {
+            output: '<ferret_verdict>{"verdict":"ok","valueProofScore":97,"summary":"No human UX discomfort found","findings":[]}</ferret_verdict>',
+            stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+          }
+        }
+        if (input.role === 'main') {
+          triageCalls += 1
+          if (triageCalls === 1) {
+            return {
+              output: '<ferret_triage>{"verdict":"needs_changes","allHumanValuesSatisfied":false,"summary":"Implement V1 + E2E","acceptedFindings":[{"id":"F1","severity":"high","category":"value","title":"Implement V1 with E2E","detail":"d"}],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>',
+              stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+            }
+          }
+          return {
+            output: '<ferret_triage>{"verdict":"ok","allHumanValuesSatisfied":true,"summary":"E2E green & UX clean","acceptedFindings":[],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>',
+            stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+          }
+        }
+        implCalls += 1
+        return {
+          output: '<ferret_fix>{"summary":"Implemented V1 and added tests/v1.e2e.ts","filesChanged":["src/v1.ts","tests/v1.e2e.ts"]}</ferret_fix>',
+          stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false
+        }
+      }
+    })
+
+    await service.start({
+      goal: 'E2E-first final-only Chrome cadence test',
+      verifyCommand: 'npx e2e run --strict-cache',
+      chromeReviewCadence: 'final-only',
+      securityMode: 'off',
+      useMainAgentTriage: true,
+      gitCheckpointMode: 'off'
+    })
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
+    expect(done.runs[0]!.rounds).toHaveLength(2)
+    // Round 1 は Chrome を呼ばず E2E ベースで即実装、Round 2 の最終承認直前の1回だけ Chrome が呼ばれていること
+    expect(done.runs[0]!.rounds[0]!.e2eSkippedChrome).toBe(true)
+    expect(implCalls).toBe(1)
+    expect(chromeReviewCalls).toBe(1)
+  })
+
+  it('ゼロ退行ロールバックゲート: 実装が緑ベースラインを壊したら failed.patch を保存して自動ロールバックし知識ベースへ記録する', async () => {
+    const { root, project } = await makeWorkspace()
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: root })
+    await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: root })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: root })
+    await writeFile(join(root, 'app.ts'), 'export const price = 1000\n')
+    await execFileAsync('git', ['add', 'app.ts'], { cwd: root })
+    await execFileAsync('git', ['commit', '-m', 'init'], { cwd: root })
+
+    let gateCalls = 0
+    const service = new AgentLoopService({
+      getWorkspace: () => ({ root, project }),
+      getAgentPrefs: () => DEFAULT_AGENT_PREFERENCES,
+      emitState: () => {},
+      emitLog: () => {},
+      discoverModels: async () => ({}),
+      runDeterministicTools: async () => [],
+      runDeterministicGate: async () => {
+        gateCalls += 1
+        // 1回目(R1 pre-gate): 緑 → 2回目(R1 post-implement): 退行(赤) → 3回目(R2 pre-gate): ロールバック済で緑
+        if (gateCalls === 2) {
+          return { command: 'npm test', ok: false, exitCode: 1, durationMs: 20, outputTail: 'Tests  12 failed | 5 passed' }
+        }
+        return { command: 'npm test', ok: true, exitCode: 0, durationMs: 20, outputTail: 'Tests  17 passed' }
+      },
+      runner: async (opts) => {
+        if (opts.role === 'reviewer') {
+          if (gateCalls >= 3) {
+            return { output: '<ferret_verdict>{"verdict":"ok","valueProofScore":95,"summary":"All good","findings":[]}</ferret_verdict>', stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false }
+          }
+          return { output: '<ferret_verdict>{"verdict":"needs_changes","valueProofScore":60,"summary":"Fix price","findings":[{"id":"F1","severity":"high","category":"bug","title":"Fix price","detail":"Update price"}]}</ferret_verdict>', stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false }
+        }
+        if (opts.role === 'main') {
+          if (gateCalls >= 3) {
+            return { output: '<ferret_triage>{"verdict":"ok","allHumanValuesSatisfied":true,"summary":"Verified","acceptedFindings":[],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>', stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false }
+          }
+          return { output: '<ferret_triage>{"verdict":"needs_changes","allHumanValuesSatisfied":false,"summary":"Fix F1","acceptedFindings":[{"id":"F1","severity":"high","category":"bug","title":"Fix price","detail":"Update price"}],"dismissedFindings":[],"valueChecks":[]}</ferret_triage>', stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false }
+        }
+        // Implementer が app.ts を壊す（post-implement 検証で赤になる）
+        await writeFile(join(root, 'app.ts'), 'export const price = BROKEN_REGRESSION\n')
+        return { output: '<ferret_fix>{"summary":"Edited price","filesChanged":["app.ts"]}</ferret_fix>', stderr: '', exitCode: 0, durationMs: 10, aborted: false, timedOut: false }
+      }
+    })
+
+    await service.start({
+      goal: 'Rollback regression guard test',
+      verifyCommand: 'npm test',
+      rollbackOnRegression: true,
+      chromeReviewCadence: 'every-round',
+      securityMode: 'off',
+      gitCheckpointMode: 'branch'
+    })
+    const done = await waitForStatus(service, (s) => s.runs[0]?.status === 'approved')
+    const r1 = done.runs[0]!.rounds[0]!
+    expect(r1.qualityGate?.regressionDetected).toBe(true)
+    expect(r1.qualityGate?.rolledBack).toBe(true)
+    expect(r1.qualityGate?.passed).toBe(false)
+    expect(r1.qualityGate?.failedPatchFile).toContain('failed.patch')
+    // app.ts が直前の緑コミット状態へ巻き戻っていること！
+    const restored = await readFile(join(root, 'app.ts'), 'utf8')
+    expect(restored).toBe('export const price = 1000\n')
+    // 知識ベース（knowledge.json / knowledge.md）へ退行パターンと累計合格率（1/2 = 50%）が蓄積されていること！
+    expect(done.knowledge?.stats.totalRounds).toBe(2)
+    expect(done.knowledge?.stats.passedRounds).toBe(1)
+    expect(done.knowledge?.stats.regressionBlockedRounds).toBe(1)
+    expect(done.knowledge?.stats.qualityPassRate).toBe(50)
+    expect(done.knowledge?.failurePatterns.some((p) => p.domain === 'regression')).toBe(true)
+    const kbMd = await readFile(join(root, '.ferret', 'agent-loop', 'knowledge.md'), 'utf8')
+    expect(kbMd).toContain('50%')
   })
 })

@@ -108,7 +108,7 @@ Full schema of \`${AGENT_LOOP_CONFIG_FILE}\`:
   "useMainAgentTriage": true,
   "executionEngine": "terminal",
   "maxRounds": 30,
-  "maxDurationHours": 10,
+  "maxDurationHours": 0,
   "gitCheckpointMode": "branch",
   "healthCheckUrl": "",
   "devServerCommand": "",

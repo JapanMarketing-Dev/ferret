@@ -29,6 +29,7 @@ const FULL = {
   limitFailover: { enabled: true, thresholdPercent: 90, switchAccounts: true, agentOrder: ['claude', 'codex', 'gemini'], returnToPreferred: false },
   agentPrompt: 'Read {{path}}',
   agentLoopPrompt: 'Run full Chrome review and fix loop',
+  e2eTesting: { provider: 'codex', model: 'gpt-5-codex', strictCacheInGate: true },
   orchestra: { shared: 'Security first', products: { p1: 'AWS tag team=shop' } },
   agentRequests: { items: [{ id: 'security', batch: true }, { id: 'sentry-setup', hidden: true }, { id: 'custom-1', title: 'Lint', text: 'Run the linter', custom: true }] },
   whisperModel: '/models/ggml-small.bin',

@@ -24,6 +24,8 @@ export const AGENT_LOOP_DIR = '.ferret/agent-loop'
 export const AGENT_LOOP_RUNS_DIR = `${AGENT_LOOP_DIR}/runs`
 export const AGENT_LOOP_CONFIG_FILE = `${AGENT_LOOP_DIR}/config.json`
 export const AGENT_LOOP_LESSONS_FILE = `${AGENT_LOOP_DIR}/lessons.md`
+export const AGENT_LOOP_KNOWLEDGE_JSON = `${AGENT_LOOP_DIR}/knowledge.json`
+export const AGENT_LOOP_KNOWLEDGE_MD = `${AGENT_LOOP_DIR}/knowledge.md`
 export const AGENT_LOOP_ERRORS_FILE = `${AGENT_LOOP_DIR}/errors.md`
 export const AGENT_LOOP_FEEDBACK_FILE = `${AGENT_LOOP_DIR}/ferret-feedback.md`
 export const AGENT_LOOP_INDEX_FILE = `${AGENT_LOOP_DIR}/README.md`
@@ -31,6 +33,7 @@ export const AGENT_LOOP_INDEX_FILE = `${AGENT_LOOP_DIR}/README.md`
 export type LoopDocRequest =
   | { kind: 'index' }
   | { kind: 'lessons' }
+  | { kind: 'knowledge' }
   | { kind: 'errors' }
   | { kind: 'feedback' }
   | { kind: 'summary'; runId: string }
@@ -49,6 +52,7 @@ export type LoopExecutionMode = 'auto' | 'supervised'
 export type LoopExecutionEngine = 'terminal' | 'headless'
 export type LoopSecurityMode = 'on-approve' | 'parallel' | 'every-round' | 'off'
 export type LoopGitCheckpointMode = 'off' | 'commit' | 'branch'
+export type LoopChromeReviewCadence = 'smart' | 'final-only' | 'every-round'
 
 export type LoopDeterministicToolId = 'gitleaks' | 'osv' | 'semgrep' | 'trivy' | 'lighthouse' | 'lint'
 export const LOOP_DETERMINISTIC_TOOL_IDS: readonly LoopDeterministicToolId[] = [
@@ -182,7 +186,7 @@ export interface AgentLoopConfig {
   executionEngine: LoopExecutionEngine
   /** 最大ループ回数（1〜100。既定 30） */
   maxRounds: number
-  /** 長時間自律実行の最大時間（時間。0 は時間上限なし、1〜24。既定 10 時間） */
+  /** 長時間自律実行の最大時間（時間。0 は時間上限なし＝既定、1〜24） */
   maxDurationHours: number
   /** ラウンドごとの Git チェックポイント（branch: 専用安全ブランチ＋毎ラウンドコミット / commit: 現ブランチで毎ラウンドコミット / off: なし） */
   gitCheckpointMode: LoopGitCheckpointMode
@@ -200,6 +204,8 @@ export interface AgentLoopConfig {
   requireFindingScreenshots: boolean
   /** 決定論的プレゲート: 各ラウンドの Chrome レビュー前に検証コマンド（型/テスト/e2e --strict-cache）を自動実行し、失敗時はレビューを省いて即修正へ回す（既定 true） */
   enforceDeterministicGate: boolean
+  /** ゼロ退行ロールバックゲート: 実装後に決定論テスト（型チェック/単体テスト/E2E）が退行・悪化した場合、変更パッチを保存して直前の緑コミットへ自動巻き戻しし、失敗パターンを知識ベースへ蓄積する（既定 true） */
+  rollbackOnRegression: boolean
   /** 価値要件の決定論的テスト固定: 達成した価値要件・修正済み導線を e2e.com（npx e2e run --strict-cache）や Playwright / Vitest で固定し二度とデグレさせない（既定 true） */
   lockValuesWithDeterministicTests: boolean
   /** ネイティブ決定論ツール群（セキュリティ・性能・品質: gitleaks / osv-scanner / semgrep / trivy / lighthouse / oxlint・biome） */
@@ -212,8 +218,10 @@ export interface AgentLoopConfig {
   securityMode: LoopSecurityMode
   /** /goal コマンド対応 Agent（Antigravity / Codex）で goal コマンドを有効化して徹底実行する */
   useGoalCommand: boolean
-  /** レビュー時に Chrome（Claude の --chrome 等）を使って localhost とベンチマーク（ログイン後含む）の全画面・全機能を操作する */
+  /** レビュー時に Chrome（Claude の --chrome 等）を使って人の代わりに画面全体の違和感を確認する */
   useChrome: boolean
+  /** Chrome レビューの頻度（smart: 修正確認は E2E で行い残タスク消化中は Chrome を省いて高速化 / final-only: 最後の1回だけ人の違和感チェック / every-round: 毎ラウンド） */
+  chromeReviewCadence: LoopChromeReviewCadence
   /** レビュー指摘が減らない（停滞した）ラウンドで別の実装 Agent へ自動切替する */
   autoFallbackOnStall: boolean
   /** 指摘が減らないときに自動で呼び出す代替 Implementer（既定: Codex / Daybreak Blue） */
@@ -278,6 +286,8 @@ export interface LoopRoundContext {
   deterministicChecks?: LoopDeterministicCheckResult[]
   /** 決定論ツール群レポートの相対パス（.ferret/agent-loop/<runId>/round-<n>/deterministic-checks.md） */
   deterministicChecksFile?: string
+  /** リポジトリ内の決定論的 E2E テストファイル一覧（修正の合格判定と局所最適化防止の基準） */
+  e2eTestFiles?: string[]
 }
 
 export interface LoopDelegatedItem {
@@ -425,6 +435,92 @@ export interface LoopImplementResult {
   escalationReason?: string
 }
 
+/** 1ラウンドの客観的品質合格ゲート結果（品質合格率 KPI と退行ゼロ保証の基盤） */
+export interface LoopRoundQualityGate {
+  /** このラウンドが客観的な品質合格基準を満たしたか */
+  passed: boolean
+  /** 決定論ゲート（型・単体テスト・E2E・ツール群）が緑だったか */
+  deterministicGreen: boolean
+  /** 実装前ベースラインから退行（新規エラー・失敗数増加）を検出したか */
+  regressionDetected: boolean
+  /** 退行や未完破損から緑ベースラインを守るため自動ロールバックしたか */
+  rolledBack?: boolean
+  /** ロールバック時に退避した差分パッチの相対パス */
+  failedPatchFile?: string
+  /** ベースライン時点の失敗件数（出力から抽出できた場合） */
+  baselineFailures?: number
+  /** 実装後の失敗件数（出力から抽出できた場合） */
+  afterFailures?: number
+  /** 1行の判定根拠 */
+  reason: string
+}
+
+/** 1ループ（ラウンド）あたりの品質合格率 KPI */
+export interface LoopQualityPassRate {
+  total: number
+  passed: number
+  failed: number
+  rolledBack: number
+  /** 0-100 (%) */
+  rate: number
+}
+
+/** 創薬AI型 探索知識ベース: 検証済み不変条件（二度と退行させてはならない仕様） */
+export interface LoopKnowledgeInvariant {
+  id: string
+  domain: string
+  statement: string
+  lockedByTest?: string
+  verifiedRound?: number
+  lastCheckedAt: string
+}
+
+/** 創薬AI型 探索知識ベース: 失敗仮説・モグラ叩き・退行パターン */
+export interface LoopKnowledgeFailurePattern {
+  id: string
+  domain: string
+  pattern: string
+  avoidRule: string
+  occurrences: number
+  lastSeenAt: string
+}
+
+/** 創薬AI型 探索知識ベース: 未探索領域・次ラウンド優先フロンティア */
+export interface LoopKnowledgeFrontierItem {
+  id: string
+  domain: string
+  area: string
+  priority: LoopFindingSeverity
+  reason: string
+  addedAt: string
+}
+
+/** 創薬AI型 探索知識ベース: 探索済み画面・ドメイン台帳 */
+export interface LoopExploredArea {
+  area: string
+  status: 'verified' | 'needs_work' | 'regressed'
+  lastRound: number
+  lastRunId: string
+  note?: string
+}
+
+/** 創薬AI型 累積探索知識ベース（.ferret/agent-loop/knowledge.json） */
+export interface LoopExplorationKnowledge {
+  version: 1
+  updatedAt: string
+  stats: {
+    totalRounds: number
+    passedRounds: number
+    regressionBlockedRounds: number
+    /** プロジェクト累計の 1ラウンド品質合格率 (0-100%) */
+    qualityPassRate: number
+  }
+  exploredAreas: LoopExploredArea[]
+  invariants: LoopKnowledgeInvariant[]
+  failurePatterns: LoopKnowledgeFailurePattern[]
+  frontierQueue: LoopKnowledgeFrontierItem[]
+}
+
 export interface LoopRound {
   round: number
   startedAt: string
@@ -435,10 +531,14 @@ export interface LoopRound {
   triage?: LoopTriageResult
   implement?: LoopImplementResult
   security?: LoopStepResult
+  /** このラウンドの客観的品質合格ゲート結果（退行検出・自動ロールバック・KPI集計用） */
+  qualityGate?: LoopRoundQualityGate
   /** このラウンドで回復不能なエラーが発生した場合のメモ（連続失敗上限までは次ラウンドへ継続） */
   error?: string
   /** 決定論的プレゲート失敗により Chrome レビューをスキップして直接 Implementer へ回したか */
   gateSkippedReview?: boolean
+  /** E2E テストで修正確認を行い、残タスク消化のため Chrome 違和感チェックを省略して高速進行したか */
+  e2eSkippedChrome?: boolean
   /** このラウンドの総合まとめ Markdown（画像埋め込み＋検証・理解・依頼・改善: round-N/README.md） */
   readmeFile?: string
 }
@@ -482,6 +582,7 @@ export interface LoopRun {
   postImplementCommand?: string
   requireFindingScreenshots?: boolean
   enforceDeterministicGate?: boolean
+  rollbackOnRegression?: boolean
   lockValuesWithDeterministicTests?: boolean
   deterministicTools?: LoopDeterministicToolsConfig
   efficiencyStrategy?: string
@@ -495,6 +596,7 @@ export interface LoopRun {
   securityMode: LoopSecurityMode
   useGoalCommand?: boolean
   useChrome?: boolean
+  chromeReviewCadence?: LoopChromeReviewCadence
   autoFallbackOnStall?: boolean
   fallbackImplementer?: LoopRoleConfig
   roles: Record<LoopRole, LoopRoleConfig>
@@ -562,6 +664,8 @@ export interface AgentLoopState {
   runningProjectRoots?: string[]
   /** ローカルマシンで検出された決定論ツールの利用可否（gitleaks / osv-scanner / semgrep / trivy / lighthouse / oxlint・biome） */
   availableDeterministicTools?: Partial<Record<LoopDeterministicToolId, boolean>>
+  /** 創薬AI型 累積探索知識ベース（不変条件・失敗パターン・未探索フロンティア・累計品質合格率） */
+  knowledge?: LoopExplorationKnowledge
 }
 
 export const AGENT_LOOP_LIMITS = {
@@ -571,14 +675,14 @@ export const AGENT_LOOP_LIMITS = {
   maxDurationHours: 24,
   minFindingsPerRound: 1,
   maxFindingsPerRound: 30,
-  defaultFindingsPerRound: 6,
+  defaultFindingsPerRound: 4,
   maxBenchmarks: 12,
   maxGoalChars: 4000,
   maxSystemValueChars: 12_000,
   maxValueRequirements: 40,
-  maxValueReqChars: 400,
+  maxValueReqChars: 2000,
   maxSteeringChars: 2000,
-  maxDevCommandChars: 300,
+  maxDevCommandChars: 1000,
   maxEfficiencyStrategyChars: 4000,
   maxRunsStored: 30,
   maxRunBytes: 16 * 1024 * 1024,
@@ -604,11 +708,11 @@ export const DEFAULT_FALLBACK_IMPLEMENTER: LoopRoleConfig = {
 
 /** 速く・的確に価値を上げるための推奨実行方針プリセット（保存して毎ラウンド全 Agent へ注入） */
 export const RECOMMENDED_EFFICIENCY_STRATEGY = [
-  '1. 【決定論的ゲート＋ツール群最優先】型エラー・単体テスト・E2E（`npx e2e run --strict-cache` / Playwright）・決定論セキュリティ/性能/品質チェック（gitleaks / osv-scanner / semgrep / trivy / Lighthouse / oxlint）・ビルド・localhost実機反映が壊れている間は、新UIより先にそれらを100%緑へ戻す。',
-  '2. 【達成した価値を決定論的テストで固定】価値要件（V1〜V12）や重要バグを直すたびに、Playwright または e2e（https://e2e.com/ の Replay Cache `.e2e/cache/` + `npx e2e run --strict-cache`、LLM呼出0で毎回決定論再現）で回帰テストを追加・更新し、二度とデグレさせない。',
-  '3. 【小さく完全に仕上げる】1ラウンドで手を広げすぎず、重大度上位のまとまりだけを「型チェック緑 → テスト緑 → ビルド緑 → 実機反映」まで100%完了させてから次ラウンドへ渡す。',
-  '4. 【スクショ×指摘を1対1セット】ブラウザ確認した全画面・全指摘についてスクリーンショットを `screens/` に保存し、各指摘に `screenshot` と `screenUrl` を紐づける。',
-  '5. 【空費ゼロ】実機サーバーが古い・ビルドが壊れているときに `/tmp` へコピーして型チェックを外す回避策は禁止。即座に Critical 指摘として報告し、修正側へ返す。'
+  '1. 【ゼロ退行・1ループ品質合格率を最優先KPIにする】実装後に型チェック・全単体テスト・E2E（`npx e2e run --strict-cache`）が1件でも悪化・退行したらその変更は不合格（自動ロールバック＆失敗パターンとして知識ベースへ記録）。緑のベースラインを絶対に壊さない。',
+  '2. 【1ラウンド最大4件・単一ドメイン垂直完結（詰め込み・生煮え禁止）】1ラウンドで実装へ渡す指摘は最大4件・変更対象は原則15ファイル以内・1テーマ集中とし、残りは知識ベースの未探索フロンティアへ積む。',
+  '3. 【完全独立・敵対的レビュー×局所最適化の防止】批判的レビュー Agent は実装側の言い訳を見ず、コンセプト・価値要件・探索知識ベースの「検証済み不変条件」に照らして容赦なく粗・矛盾・別画面への波及デグレを突く。',
+  '4. 【修正確認は E2E・決定論テスト、Claude Chrome は人の違和感チェックに専念】機能や不変条件の成否は `tests/*.e2e.ts`（認証後画面・課金・権限・承認フロー含む）と単体テストで固定し、Chrome は人間の目線での違和感・体験差だけを見る。',
+  '5. 【スクショ×指摘を1対1セット＆探索知識の累積】違和感箇所は `screens/` にスクショを1対1添付し、発見した不変条件・失敗パターン・未探索領域を毎ラウンド知識ベース（`knowledge.md`）へ積み上げる。'
 ].join('\n')
 
 export const DEFAULT_DETERMINISTIC_TOOLS: LoopDeterministicToolsConfig = {
@@ -630,15 +734,16 @@ export const DEFAULT_AGENT_LOOP_CONFIG: AgentLoopConfig = {
   useMainAgentTriage: true,
   executionEngine: 'terminal',
   maxRounds: 30,
-  maxDurationHours: 10,
+  maxDurationHours: 0,
   gitCheckpointMode: 'branch',
   healthCheckUrl: '',
   devServerCommand: '',
-  maxFindingsPerRound: 6,
+  maxFindingsPerRound: 4,
   verifyCommand: '',
   postImplementCommand: '',
   requireFindingScreenshots: true,
   enforceDeterministicGate: true,
+  rollbackOnRegression: true,
   lockValuesWithDeterministicTests: true,
   deterministicTools: { ...DEFAULT_DETERMINISTIC_TOOLS },
   efficiencyStrategy: '',
@@ -646,6 +751,7 @@ export const DEFAULT_AGENT_LOOP_CONFIG: AgentLoopConfig = {
   securityMode: 'off',
   useGoalCommand: true,
   useChrome: true,
+  chromeReviewCadence: 'smart',
   autoFallbackOnStall: true,
   fallbackImplementer: { ...DEFAULT_FALLBACK_IMPLEMENTER },
   autoCaptureBenchmarks: false,
@@ -1003,6 +1109,9 @@ export function sanitizeAgentLoopConfig(raw: unknown): AgentLoopConfig {
   const enforceDeterministicGate = typeof r.enforceDeterministicGate === 'boolean'
     ? r.enforceDeterministicGate
     : DEFAULT_AGENT_LOOP_CONFIG.enforceDeterministicGate
+  const rollbackOnRegression = typeof r.rollbackOnRegression === 'boolean'
+    ? r.rollbackOnRegression
+    : DEFAULT_AGENT_LOOP_CONFIG.rollbackOnRegression
   const lockValuesWithDeterministicTests = typeof r.lockValuesWithDeterministicTests === 'boolean'
     ? r.lockValuesWithDeterministicTests
     : DEFAULT_AGENT_LOOP_CONFIG.lockValuesWithDeterministicTests
@@ -1017,6 +1126,10 @@ export function sanitizeAgentLoopConfig(raw: unknown): AgentLoopConfig {
       : 'off'
   const useGoalCommand = typeof r.useGoalCommand === 'boolean' ? r.useGoalCommand : DEFAULT_AGENT_LOOP_CONFIG.useGoalCommand
   const useChrome = typeof r.useChrome === 'boolean' ? r.useChrome : DEFAULT_AGENT_LOOP_CONFIG.useChrome
+  const chromeReviewCadence: LoopChromeReviewCadence =
+    r.chromeReviewCadence === 'final-only' || r.chromeReviewCadence === 'every-round' || r.chromeReviewCadence === 'smart'
+      ? r.chromeReviewCadence
+      : DEFAULT_AGENT_LOOP_CONFIG.chromeReviewCadence
   const autoFallbackOnStall = typeof r.autoFallbackOnStall === 'boolean' ? r.autoFallbackOnStall : DEFAULT_AGENT_LOOP_CONFIG.autoFallbackOnStall
   const fallbackImplementer = sanitizeRoleConfig(r.fallbackImplementer, DEFAULT_FALLBACK_IMPLEMENTER)
   const autoCaptureBenchmarks = typeof r.autoCaptureBenchmarks === 'boolean' ? r.autoCaptureBenchmarks : DEFAULT_AGENT_LOOP_CONFIG.autoCaptureBenchmarks
@@ -1041,6 +1154,7 @@ export function sanitizeAgentLoopConfig(raw: unknown): AgentLoopConfig {
     postImplementCommand,
     requireFindingScreenshots,
     enforceDeterministicGate,
+    rollbackOnRegression,
     lockValuesWithDeterministicTests,
     deterministicTools,
     efficiencyStrategy,
@@ -1048,6 +1162,7 @@ export function sanitizeAgentLoopConfig(raw: unknown): AgentLoopConfig {
     securityMode,
     useGoalCommand,
     useChrome,
+    chromeReviewCadence,
     autoFallbackOnStall,
     fallbackImplementer,
     autoCaptureBenchmarks,
@@ -2147,10 +2262,15 @@ function formatEfficiencyStrategyBlock(efficiencyStrategy?: string): string[] {
   ]
 }
 
-function formatPreviousRoundsBlock(rounds: readonly LoopRound[]): string {
+function formatPreviousRoundsBlock(rounds: readonly LoopRound[], opts?: { hideImplementerClaims?: boolean }): string {
   if (!rounds.length) return '- First round of this loop.'
+  const hideImpl = !!opts?.hideImplementerClaims
   return rounds.slice(-3).map((r) => {
     const parts: string[] = [`### Round ${r.round}`]
+    if (r.qualityGate) {
+      const qg = r.qualityGate
+      parts.push(`- Quality Gate: **${qg.passed ? 'PASS' : qg.rolledBack ? 'ROLLED BACK (REGRESSION)' : 'FAIL'}** — ${qg.reason}`)
+    }
     if (r.review) {
       parts.push(`- Review (${r.review.verdict}${r.review.valueProofScore !== undefined ? `, valueScore=${r.review.valueProofScore}/100` : ''}): ${r.review.summary}`)
       if (r.review.reportFile) parts.push(`  Report file: \`${r.review.reportFile}\``)
@@ -2163,7 +2283,12 @@ function formatPreviousRoundsBlock(rounds: readonly LoopRound[]): string {
       }
     }
     if (r.implement) {
-      parts.push(`- Fix: ${r.implement.summary}${r.implement.filesChanged.length ? ` (files: ${r.implement.filesChanged.join(', ')})` : ''}`)
+      if (hideImpl) {
+        const filesCount = new Set([...r.implement.filesChanged, ...(r.implement.gitChangedFiles ?? [])]).size
+        parts.push(`- Code Update (independent verification required): ${filesCount} file(s) touched${r.implement.commitSha ? ` at commit \`${r.implement.commitSha}\`` : ''}. Do NOT assume prior findings are fixed — verify live in the running system!`)
+      } else {
+        parts.push(`- Fix: ${r.implement.summary}${r.implement.filesChanged.length ? ` (files: ${r.implement.filesChanged.join(', ')})` : ''}`)
+      }
     }
     if (r.security) {
       parts.push(`- Security (${r.security.verdict}): ${r.security.summary}`)
@@ -2171,6 +2296,62 @@ function formatPreviousRoundsBlock(rounds: readonly LoopRound[]): string {
     }
     return parts.join('\n')
   }).join('\n\n')
+}
+
+function formatKnowledgePromptBlock(
+  knowledge: LoopExplorationKnowledge | undefined,
+  perspective: 'critic' | 'triage' | 'implementer'
+): string[] {
+  if (!knowledge) return []
+  const hasContent =
+    knowledge.invariants.length > 0
+    || knowledge.failurePatterns.length > 0
+    || knowledge.frontierQueue.length > 0
+    || knowledge.exploredAreas.length > 0
+    || knowledge.stats.totalRounds > 0
+  if (!hasContent) return []
+
+  const header =
+    perspective === 'critic'
+      ? '## Cumulative Exploration Knowledge Base (Drug-Discovery Memory — Probe Regressions & Unexplored Frontier)'
+      : perspective === 'triage'
+        ? '## Cumulative Exploration Knowledge Base (Drug-Discovery Memory — Prioritize Frontier & Protect Invariants)'
+        : '## Cumulative Exploration Knowledge Base (Drug-Discovery Memory — NEVER Break Verified Invariants or Repeat Failed Patterns)'
+
+  const lines: string[] = [
+    header,
+    `- **Cumulative Round Quality Pass Rate KPI**: **${knowledge.stats.qualityPassRate}%** (${knowledge.stats.passedRounds}/${knowledge.stats.totalRounds} rounds passed${knowledge.stats.regressionBlockedRounds > 0 ? `, ${knowledge.stats.regressionBlockedRounds} regression rollback(s)` : ''})`,
+    `- Full file: \`${AGENT_LOOP_KNOWLEDGE_MD}\``
+  ]
+  if (knowledge.invariants.length > 0) {
+    lines.push('### Verified Invariants (MUST NEVER REGRESS — Anti-Local-Optimization)')
+    for (const inv of knowledge.invariants.slice(0, 15)) {
+      lines.push(`- [${inv.id}][${inv.domain}] ${inv.statement}${inv.lockedByTest ? ` (locked by \`${inv.lockedByTest}\`)` : ''}`)
+    }
+  }
+  if (knowledge.failurePatterns.length > 0) {
+    lines.push('### Known Failure / Regression Patterns (DO NOT REPEAT)')
+    for (const fp of knowledge.failurePatterns.slice(0, 12)) {
+      lines.push(`- [${fp.domain} ×${fp.occurrences}] **${fp.pattern}** → Avoid: ${fp.avoidRule}`)
+    }
+  }
+  if (knowledge.frontierQueue.length > 0) {
+    lines.push('### Unexplored / Deferred Frontier Queue (Next Areas to Expand Coverage)')
+    for (const item of knowledge.frontierQueue.slice(0, 12)) {
+      lines.push(`- [${item.priority}/${item.domain}] **${item.area}**: ${item.reason}`)
+    }
+  }
+  if (knowledge.exploredAreas.length > 0) {
+    const regressed = knowledge.exploredAreas.filter((a) => a.status === 'regressed')
+    const needsWork = knowledge.exploredAreas.filter((a) => a.status === 'needs_work')
+    const verified = knowledge.exploredAreas.filter((a) => a.status === 'verified')
+    lines.push(
+      `### Exploration Coverage: ${verified.length} verified · ${needsWork.length} needs_work · ${regressed.length} regressed`,
+      ...(regressed.length ? [`- Regressed areas (audit immediately!): ${regressed.slice(0, 8).map((a) => a.area).join(', ')}`] : [])
+    )
+  }
+  lines.push('')
+  return lines
 }
 
 function formatSteeringBlock(notes: readonly LoopSteeringNote[]): string {
@@ -2238,6 +2419,7 @@ export function buildReviewerPrompt(input: {
   previousRounds: readonly LoopRound[]
   steeringNotes: readonly LoopSteeringNote[]
   lessons: string
+  knowledge?: LoopExplorationKnowledge
   useChrome?: boolean
   systemValueStatement?: string
   valueRequirements?: readonly LoopValueRequirement[]
@@ -2245,6 +2427,7 @@ export function buildReviewerPrompt(input: {
   screensDir?: string
   requireFindingScreenshots?: boolean
   enforceDeterministicGate?: boolean
+  rollbackOnRegression?: boolean
   lockValuesWithDeterministicTests?: boolean
   deterministicTools?: LoopDeterministicToolsConfig
   efficiencyStrategy?: string
@@ -2261,6 +2444,7 @@ export function buildReviewerPrompt(input: {
     previousRounds,
     steeringNotes,
     lessons,
+    knowledge,
     useChrome,
     systemValueStatement,
     valueRequirements,
@@ -2280,21 +2464,22 @@ export function buildReviewerPrompt(input: {
     : '## Ferret Feedback & Past Human Preferences'
 
   return [
-    `You are the **Review Subagent (Chrome Live Inspector & Report Author)** for project "${projectName}" (Round ${round}/${maxRounds}).`,
-    'Do NOT edit product code in this step. Your job is to thoroughly operate EVERY screen and EVERY feature of the running app on localhost (and all benchmark sites via Chrome), identify every bug, value-eroding flaw, awkward UX/discomfort, and gap against the human\'s system value specification, and write a comprehensive Markdown report.',
+    `You are the **Independent Adversarial Concept Critic & Review Subagent** for project "${projectName}" (Round ${round}/${maxRounds}).`,
+    'You are STRICTLY SEPARATED from the Implementer. Do NOT trust implementer self-claims or optimistic assumptions, and do NOT edit product code. Your mission is to ruthlessly red-team the running app against the **Human System Value Concept**, expose concept contradictions, dead-end UIs, old/new model mismatches, and cross-screen regressions (anti-local-optimization!), and write an evidence-backed Markdown report.',
     '- Subscription-only rule: Operate strictly within this subscribed CLI session. Never invoke paid pay-per-token API keys.',
     '',
     '## Recurring Mission / Prompt',
     goal || DEFAULT_AGENT_LOOP_PROMPT,
     '',
     ...formatHumanValuesBlock(systemValueStatement, valueRequirements),
+    ...formatKnowledgePromptBlock(knowledge, 'critic'),
     ...formatEfficiencyStrategyBlock(efficiencyStrategy),
     ...(useChrome
       ? [
-          '## Live Chrome Full-Screen & Full-Feature Verification (REQUIRED)',
-          '- Open the running localhost app in Chrome (`--chrome` / Claude in Chrome) and thoroughly click through EVERY screen, route, tab, modal, drawer, form, button, empty state, and error state. Verify real interactions, visual layout, responsiveness, and console/network errors.',
-          '- **Benchmark Sites (CRITICAL — DO NOT STOP AT THE TOP/LANDING PAGE)**: For every benchmark URL listed below, open it in Chrome using the logged-in browser session and inspect ALL authenticated screens and features (dashboards, lists, detail pages, settings, workflows, creation flows, edge states) — NOT just the public top page. Compare real logged-in UX, polish, speed, and value delivery against our app.',
-          '- If a benchmark site requires login and is not yet logged in, note it clearly in the report and inspect every accessible page thoroughly.',
+          '## Adversarial Human-Proxy Chrome Inspection (CONCEPT CRITIC — ANTI-LOCAL-OPTIMIZATION)',
+          '- **Functional & unit/E2E verification is handled by the deterministic test suite (`npx e2e run --strict-cache` / unit tests)**, NOT by slow manual clicking of trivial cases.',
+          '- Your role in **Live Chrome (`--chrome`)** is to act as a **ruthless, independent human buyer & concept critic** hunting for: (1) concept/promise contradictions across screens (e.g. old vs new pricing/copy mismatch), (2) UX discomfort (違和感), dead-end UIs, confusing hierarchy, (3) **regressions of Verified Invariants** in the Exploration Knowledge Base (fixing Screen A must NEVER break Screen B!), and (4) **Unexplored Frontier** screens/flows not yet inspected.',
+          '- **DO NOT STOP AT THE TOP/LANDING PAGE**: explore logged-in/post-action flows and compare logged-in benchmark screens concisely and decisively.',
           ''
         ]
       : []),
@@ -2351,12 +2536,19 @@ export function buildReviewerPrompt(input: {
             : '- Deterministic checks FAILED. Prioritize confirming any runtime impact quickly.'
         ]
       : []),
+    ...(context.e2eTestFiles?.length
+      ? [
+          '',
+          `## Deterministic E2E Test Suite (${context.e2eTestFiles.length} file(s) — Source of Truth for Functional Regression)`,
+          ...context.e2eTestFiles.slice(0, 25).map((f) => `- \`${f}\``)
+        ]
+      : []),
     ...formatDeterministicChecksPromptBlock(context.deterministicChecks, context.deterministicChecksFile),
     '',
     ...(context.valueUseCaseSummary ? ['## Value Use Cases (.ferret/value-usecases/)', context.valueUseCaseSummary, ''] : []),
     ...(context.gitDiffStat ? ['## Recent Git Changes', '```', context.gitDiffStat, '```', ''] : []),
-    '## Previous Rounds in This Loop (verify prior findings are actually fixed and did not regress)',
-    formatPreviousRoundsBlock(previousRounds),
+    '## Previous Rounds in This Loop (verify prior findings independently — implementer self-claims are hidden)',
+    formatPreviousRoundsBlock(previousRounds, { hideImplementerClaims: true }),
     '',
     ...(lessons.trim() ? ['## Lessons from Previous Loops (.ferret/agent-loop/lessons.md)', lessons.trim().slice(0, 4000), ''] : []),
     ...(context.previousFeedbackSnippet || context.feedbackFilePath
@@ -2439,6 +2631,7 @@ export function buildMainTriagePrompt(input: {
   previousRounds: readonly LoopRound[]
   steeringNotes: readonly LoopSteeringNote[]
   lessons: string
+  knowledge?: LoopExplorationKnowledge
   systemValueStatement?: string
   valueRequirements?: readonly LoopValueRequirement[]
   maxFindingsPerRound?: number
@@ -2458,6 +2651,7 @@ export function buildMainTriagePrompt(input: {
     previousRounds,
     steeringNotes,
     lessons,
+    knowledge,
     systemValueStatement,
     valueRequirements,
     maxFindingsPerRound = AGENT_LOOP_LIMITS.defaultFindingsPerRound,
@@ -2471,10 +2665,10 @@ export function buildMainTriagePrompt(input: {
     '1. Read the Review Subagent\'s report and verify EVERY finding against the actual codebase and product goals.',
     '2. **Filter & Handle Subtle / Questionable Findings**: If any finding is subtle, a false positive, based on a misunderstanding, overly pedantic, or would actually harm user value, DO NOT blindly forward it to the Implementer. Either dismiss it with a clear reason, refine its direction/acceptanceCriteria so the fix improves real value, or directly handle/verify it yourself if it is a small clarification/check.',
     '3. **Verify Every Human System Value Requirement**: Independently check the Human System Value Specification below. Mark each requirement as `"verified"`, `"failed"`, or `"pending"` with concrete evidence. Set `"allHumanValuesSatisfied": true` ONLY when EVERY human value requirement is genuinely achieved in the live system.',
-    `4. **Keep Each Round Focused (Max ~${maxFindingsPerRound} Findings per Round — Anti-Thrash Rule)**: Do NOT overload a single Implementer run with 20–30 unrelated items—overloading causes half-finished edits, broken builds, and multi-round rework. Prioritize and cap \`acceptedFindings\` to the **top ${maxFindingsPerRound} highest-impact, cohesive findings** in strict order: (a) build/typecheck/test/live-server-sync blockers first, (b) critical/high value, billing, security, or crash defects next, (c) UI/copy polish after the build and live server are green. Lower-priority items will naturally be tackled in the next round once this batch is 100% green and synced.`,
+    `4. **HARD SCOPE CAP — Single-Domain Vertical Slice (Max ${maxFindingsPerRound} Findings, <= 15 Files)**: Overloading one round with 15-30 unrelated items causes timeouts, half-wired code, and test regressions! Select AT MOST **${maxFindingsPerRound} cohesive findings from ONE domain/theme** (priority: (a) deterministic build/typecheck/unit-test/E2E/sync blockers first, (b) critical/high value, billing, security, or invariant regressions next, (c) UX/copy polish). Ferret will hard-cap and automatically queue any overflow into the Exploration Knowledge Base Frontier for the next round.`,
     ...(lockValuesWithDeterministicTests
       ? [
-          '5. **Lock Achieved Values with Deterministic Tests (`e2e.com` / Playwright / Unit)**: When marking critical value flows (`V1..V12`) as `"verified"`, check whether a deterministic automated test covers them so future rounds cannot silently regress them. If a critical value flow (billing, auth, core workflow, approval gate) has no deterministic test yet, include a concrete finding asking the Implementer to lock it with a deterministic test (preferring `e2e` from https://e2e.com/ using Replay Cache `.e2e/cache/` + `npx e2e run --strict-cache`, or the project\'s existing Playwright / Vitest suite).'
+          '5. **Verify Fixes via Deterministic E2E Suite & Prevent Local Optimization (`e2e.com` / Playwright)**: Functional fixes MUST be proven by deterministic E2E tests (`tests/*.e2e.ts` with `npx e2e run --strict-cache`), NOT just manual claims. Chrome review is only a human proxy for UX discomfort. Before marking any value requirement (`V1..V12`) as `"verified"`, confirm it is backed by passing deterministic E2E/automated tests and did not regress adjacent workflows (no local optimization!). If a critical flow lacks an E2E test, add an `acceptedFindings` item requiring the Implementer to add/update `tests/*.e2e.ts`.'
         ]
       : []),
     '- Subscription-only rule: Operate strictly within this subscribed CLI session. Never invoke paid pay-per-token API keys.',
@@ -2483,6 +2677,7 @@ export function buildMainTriagePrompt(input: {
     goal || DEFAULT_AGENT_LOOP_PROMPT,
     '',
     ...formatHumanValuesBlock(systemValueStatement, valueRequirements),
+    ...formatKnowledgePromptBlock(knowledge, 'triage'),
     ...formatEfficiencyStrategyBlock(efficiencyStrategy),
     ...(steeringNotes.length ? [formatSteeringBlock(steeringNotes), ''] : []),
     '## Review Subagent Report to Triage',
@@ -2496,6 +2691,13 @@ export function buildMainTriagePrompt(input: {
     '',
     '## Runtime Error Logs',
     formatErrorsBlock(context.errors),
+    ...(context.e2eTestFiles?.length
+      ? [
+          '',
+          `## Deterministic E2E Test Suite (${context.e2eTestFiles.length} file(s) — Source of Truth for Functional Regression)`,
+          ...context.e2eTestFiles.slice(0, 25).map((f) => `- \`${f}\``)
+        ]
+      : []),
     ...formatDeterministicChecksPromptBlock(context.deterministicChecks, context.deterministicChecksFile),
     '',
     ...(context.gitDiffStat ? ['## Current Git Status / Diff Stat', '```', context.gitDiffStat, '```', ''] : []),
@@ -2650,6 +2852,7 @@ export function buildImplementerPrompt(input: {
   context: LoopRoundContext
   steeringNotes: readonly LoopSteeringNote[]
   lessons: string
+  knowledge?: LoopExplorationKnowledge
   systemValueStatement?: string
   valueRequirements?: readonly LoopValueRequirement[]
   reviewReportFile?: string
@@ -2678,6 +2881,7 @@ export function buildImplementerPrompt(input: {
     context,
     steeringNotes,
     lessons,
+    knowledge,
     systemValueStatement,
     valueRequirements,
     reviewReportFile,
@@ -2725,6 +2929,7 @@ export function buildImplementerPrompt(input: {
     goal || DEFAULT_AGENT_LOOP_PROMPT,
     '',
     ...formatHumanValuesBlock(systemValueStatement, valueRequirements),
+    ...formatKnowledgePromptBlock(knowledge, 'implementer'),
     ...formatEfficiencyStrategyBlock(efficiencyStrategy),
     ...(steeringNotes.length ? [formatSteeringBlock(steeringNotes), ''] : []),
     `## ${sourceHeading}`,
@@ -2752,6 +2957,13 @@ export function buildImplementerPrompt(input: {
     '',
     '## Runtime Error Logs to Resolve',
     formatErrorsBlock(context.errors),
+    ...(context.e2eTestFiles?.length
+      ? [
+          '',
+          `## Deterministic E2E Test Suite (${context.e2eTestFiles.length} file(s) — Source of Truth for Functional Regression)`,
+          ...context.e2eTestFiles.slice(0, 25).map((f) => `- \`${f}\``)
+        ]
+      : []),
     ...formatDeterministicChecksPromptBlock(context.deterministicChecks, context.deterministicChecksFile),
     ...(context.serverHealth && !context.serverHealth.ok
       ? [
@@ -2776,10 +2988,12 @@ export function buildImplementerPrompt(input: {
       ? [`   - Note: ${deferredFindingsCount} lower-priority finding(s) were intentionally deferred to subsequent rounds so you can finish this focused batch **100% cleanly** without timing out or leaving half-finished edits.`]
       : []),
     '2. NEVER stop to ask the human questions or propose plans before editing — execute autonomously at full capability and verify everything.',
-    '3. **Zero Half-Wired Code (Anti-Rework Rule)**: Before finishing, verify EVERY newly referenced function, component, import, API route, and type actually exists and compiles cleanly. Never leave broken imports, non-existent helper calls, or un-updated test assertions for specs you intentionally changed.',
+    '3. **ZERO-REGRESSION PROMOTION GATE (CRITICAL)**: Ferret runs the full deterministic verification gate (`typecheck`, unit tests, and E2E) right after you finish. If ANY previously passing check regresses or failure counts increase, Ferret will **automatically reject & roll back your diff** (saving it to `failed.patch`) and log the failure pattern to the Exploration Knowledge Base! Keep edits tightly scoped (ideally <= 15 files, single cohesive theme), verify every new import/call/test compiles and passes, and NEVER leave broken tests behind.',
     ...(lockValuesWithDeterministicTests
       ? [
-          '3.5. **Deterministic Value-Locking Rule (`e2e.com` / Playwright / Unit)**: For every bug fix or Human Value Requirement (`V1..V12`) you complete, add or update a deterministic test so it NEVER regresses in future rounds. For browser end-to-end flows, prefer deterministic Playwright assertions (`screen.getByRole` / `expect`) or `e2e` (https://e2e.com/, `e2e-inc/e2e`, Apache-2.0: author with `screen`/`expect` + `agent.act` once, commit `.e2e/cache/`, and replay deterministically via `npx e2e run --strict-cache` with 0 LLM calls). Ferret automatically runs the deterministic pre-gate before the next Chrome review—keeping it 100% green saves an entire review cycle!'
+          '3.5. **E2E-First Verification & Deep Invariant Locking (MANDATORY — NO SHALLOW SMOKE TESTS)**: Whether your fix actually succeeded—and whether it broke any other screen—is judged by the **full deterministic test + E2E suite**, NOT by waiting for Claude Chrome! For EVERY bug fix, invariant, or Human Value Requirement (`V1..V12`) you implement in this round:',
+          '   - Add or update **meaningful** deterministic assertions in `tests/*.e2e.ts` (`@e2e-dev/web` + `e2e`, replayed via `npx e2e run --strict-cache`) covering actual post-login workflows, billing/RBAC/approval invariants, and cross-screen consistency (NOT just checking that `<h1>` exists on `/`).',
+          '   - Run the **ENTIRE deterministic suite (typecheck + unit tests + E2E)** before finishing so fixing one screen NEVER causes local-optimization regressions on another screen!'
         ]
       : []),
     '4. **Mandatory Verification Order Before Finishing**:',
@@ -2848,6 +3062,13 @@ export function buildSecurityPrompt(input: {
     ...(gitDiffSnippet ? ['## Git Diff Excerpt', '```diff', gitDiffSnippet.slice(0, AGENT_LOOP_LIMITS.maxDiffChars), '```', ''] : []),
     '## Runtime Error Logs',
     formatErrorsBlock(context.errors),
+    ...(context.e2eTestFiles?.length
+      ? [
+          '',
+          `## Deterministic E2E Test Suite (${context.e2eTestFiles.length} file(s) — Source of Truth for Functional Regression)`,
+          ...context.e2eTestFiles.slice(0, 25).map((f) => `- \`${f}\``)
+        ]
+      : []),
     ...formatDeterministicChecksPromptBlock(context.deterministicChecks, context.deterministicChecksFile),
     '',
     ...(previousRounds.length ? ['## Previous Rounds', formatPreviousRoundsBlock(previousRounds), ''] : []),
@@ -3001,9 +3222,34 @@ export function summarizeRunProgress(run: Pick<LoopRun, 'rounds' | 'valueRequire
 }
 
 /**
- * 長時間・夜間自律ループの結果を朝に1枚で把握できる成果レポート（summary.md）を生成する。
+ * ライブ出力末尾から「今 Agent が何をしているか」を1行（最大 120 文字）で端的に抜き出す純粋関数。
+ * 罫線・スピナー・JSON 断片・プロンプト記号を除き、直近の意味ある行動行を返す。
+ */
+export function summarizeLiveAgentActivity(tail: string | undefined | null): string {
+  if (!tail) return ''
+  // eslint-disable-next-line no-control-regex
+  const clean = tail.replace(/\u001b\[[0-9;?]*[a-zA-Z]/g, '').replace(/\r/g, '\n')
+  const lines = clean.split('\n')
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const raw = lines[i]!
+      .replace(/^[│┃╭╮╯╰─━┌┐└┘├┤┬┴┼▸▹●○•⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏\s>$]+/, '')
+      .replace(/[│┃]+$/g, '')
+      .trim()
+    if (raw.length < 4) continue
+    if (/^[{}[\]",:]+$/.test(raw)) continue
+    if (/^"[A-Za-z0-9_]+"\s*:/.test(raw)) continue
+    if (/^<\/?ferret_(?:verdict|triage|fix)>$/i.test(raw)) continue
+    if (/^(?:ctrl\+[a-z]|press enter|shift\+tab)/i.test(raw)) continue
+    return raw.length > 120 ? `${raw.slice(0, 119)}…` : raw
+  }
+  return ''
+}
+
+/**
+ * 結局「どれぐらい良くなったか」「どこを改善したか」を1枚で端的に把握できる成果レポート（summary.md）を生成する。
  */
 export function formatMorningSummaryMarkdown(run: LoopRun): string {
+  const esc = (s: string) => s.replaceAll('|', '&#124;').replace(/\r?\n/g, ' ').trim()
   const progress = summarizeRunProgress(run)
   const startMs = Date.parse(run.createdAt)
   const endMs = Date.parse(run.finishedAt || run.updatedAt)
@@ -3014,99 +3260,141 @@ export function formatMorningSummaryMarkdown(run: LoopRun): string {
     ? `${Math.floor(elapsedMin / 60)}h ${elapsedMin % 60}m`
     : `${elapsedMin}m`
 
+  const scoreSummary = progress.latestScore !== undefined
+    ? (progress.firstScore !== undefined && run.rounds.length > 1
+        ? `**${progress.firstScore} → ${progress.latestScore}** / 100${progress.scoreDelta ? ` (${progress.scoreDelta > 0 ? '+' : ''}${progress.scoreDelta})` : ''}`
+        : `**${progress.latestScore}** / 100`)
+    : '—'
+  const findingsSummary = progress.latestFindings !== undefined
+    ? (progress.firstFindings !== undefined && run.rounds.length > 1
+        ? `**${progress.firstFindings} 件 → ${progress.latestFindings} 件**（累計 **${progress.resolvedTotal} 件**解消）`
+        : `残 **${progress.latestFindings} 件**（累計 **${progress.resolvedTotal} 件**解消）`)
+    : `累計 **${progress.resolvedTotal} 件**解消`
+  const valuesSummary = progress.totalValues > 0
+    ? `**${progress.verifiedValues} / ${progress.totalValues}** 達成`
+    : '—'
+
+  const latestRound = run.rounds[run.rounds.length - 1]
+  const latestDet = latestRound?.context.deterministicChecks?.filter((c) => c.status !== 'skipped') ?? []
+  const detSummary = latestDet.length > 0
+    ? `**${latestDet.filter((c) => c.status === 'passed').length} / ${latestDet.length}** 合格`
+    : null
+  const passRate = computeRunQualityPassRate(run.rounds)
+  const passRateSummary = passRate.total > 0
+    ? `**${passRate.rate}%** (${passRate.passed}/${passRate.total} R 合格${passRate.rolledBack > 0 ? ` · 退行ロールバック ${passRate.rolledBack} 回` : ''})`
+    : '—'
+
   const lines: string[] = [
     `# Agent Loop 成果レポート — ${run.projectName}`,
     '',
-    `- **Run ID**: \`${run.id}\``,
-    `- **ステータス**: \`${run.status}\``,
-    `- **実行時間**: ${elapsedText}（開始: ${run.createdAt}${run.finishedAt ? ` / 終了: ${run.finishedAt}` : ''}）`,
-    `- **ラウンド数**: ${run.rounds.length} / ${run.maxRounds}${run.maxDurationHours ? `（時間予算: ${run.maxDurationHours}時間）` : ''}`,
-    ...(run.workingBranch ? [`- **作業ブランチ**: \`${run.workingBranch}\`${run.startBranch ? `（元ブランチ: \`${run.startBranch}\`${run.startCommit ? ` @ \`${run.startCommit.slice(0, 7)}\`` : ''}）` : ''}`] : []),
-    ...(progress.latestScore !== undefined
-      ? [`- **価値スコア推移**: ${progress.firstScore !== undefined && run.rounds.length > 1 ? `${progress.firstScore} → ${progress.latestScore}${progress.scoreDelta ? ` (${progress.scoreDelta > 0 ? '+' : ''}${progress.scoreDelta})` : ''}` : `${progress.latestScore}/100`}`]
-      : []),
-    ...(progress.latestFindings !== undefined
-      ? [`- **指摘件数推移**: ${progress.firstFindings !== undefined && run.rounds.length > 1 ? `${progress.firstFindings} → ${progress.latestFindings}` : `${progress.latestFindings}`}（累計解消: ${progress.resolvedTotal} 件）`]
-      : []),
-    `- **累計変更ファイル**: ${progress.totalFilesTouched.length} ファイル`,
-    ...(run.finalSummary ? [`- **総括**: ${run.finalSummary}`] : []),
-    ...(run.error ? [`- **エラー**: ${run.error}`] : []),
-    ''
+    '## 1. どれぐらい良くなったか（結果サマリー）',
+    '',
+    '| 指標 | 結果 |',
+    '| --- | --- |',
+    `| 1ラウンド品質合格率 (KPI) | ${passRateSummary} |`,
+    `| 価値スコア | ${scoreSummary} |`,
+    ...(progress.totalValues > 0 ? [`| 必須価値要件 | ${valuesSummary} |`] : []),
+    `| 指摘・不具合 | ${findingsSummary} |`,
+    ...(detSummary ? [`| 決定論チェック | ${detSummary} |`] : []),
+    `| 改善ファイル数 | 計 **${progress.totalFilesTouched.length}** ファイル |`,
+    `| 累積探索知識ベース | [knowledge.md](../knowledge.md) |`,
+    `| 実行状況 | \`${run.status}\`（${elapsedText} · ${run.rounds.length}/${run.maxRounds} ラウンド${run.workingBranch ? ` · \`${run.workingBranch}\`` : ''}） |`,
+    '',
+    ...(run.finalSummary ? [`> **総括**: ${run.finalSummary}`, ''] : []),
+    ...(run.error ? [`> **停止理由 / エラー**: ${run.error}`, ''] : [])
   ]
 
+  // 全ラウンドで実際に完了した改善項目と解消指摘を重複なく集約
+  const improvements: string[] = []
+  const seenImp = new Set<string>()
+  const pushImp = (roundNum: number, text: string) => {
+    const clean = text.replace(/\s+/g, ' ').trim()
+    if (!clean) return
+    const key = clean.toLowerCase()
+    if (seenImp.has(key)) return
+    seenImp.add(key)
+    improvements.push(`- **[R${roundNum}]** ${clean}`)
+  }
+  for (let i = 0; i < run.rounds.length; i++) {
+    const r = run.rounds[i]!
+    const nextDelta = progress.roundDeltas[i + 1]
+    if (r.implement?.completedItems?.length) {
+      for (const item of r.implement.completedItems) pushImp(r.round, item)
+    } else if (r.implement?.summary) {
+      pushImp(r.round, r.implement.summary)
+    }
+    if (nextDelta?.resolvedFromPrevious.length) {
+      for (const res of nextDelta.resolvedFromPrevious) pushImp(r.round, `解消確認: ${res}`)
+    }
+  }
+
+  lines.push('## 2. どこを改善したか', '')
+  if (improvements.length > 0) {
+    lines.push(...improvements, '')
+  } else {
+    lines.push('- まだ確定したコード変更はありません。', '')
+  }
+
+  if (progress.totalFilesTouched.length > 0) {
+    const shown = progress.totalFilesTouched.slice(0, 25).map((f) => `\`${f}\``).join(', ')
+    const extra = progress.totalFilesTouched.length > 25 ? ` ほか ${progress.totalFilesTouched.length - 25} 件` : ''
+    lines.push(`**変更ファイル (${progress.totalFilesTouched.length})**: ${shown}${extra}`, '')
+  }
+
   if (run.valueRequirements && run.valueRequirements.length > 0) {
-    lines.push(`## 人間が求める価値要件の達成状況 (${progress.verifiedValues}/${progress.totalValues})`, '')
+    lines.push(`## 3. 価値要件の達成状況 (${progress.verifiedValues}/${progress.totalValues})`, '')
     for (const req of run.valueRequirements) {
       const mark = req.status === 'verified' ? '✅' : req.status === 'failed' ? '❌' : '⬜'
-      const roundTag = req.verifiedRound ? ` (Round ${req.verifiedRound} 達成)` : ''
+      const roundTag = req.verifiedRound ? ` (R${req.verifiedRound})` : ''
       const note = req.lastNote ? ` — ${req.lastNote}` : ''
-      lines.push(`- ${mark} **${req.id}** [${req.status}]${roundTag}: ${req.text}${note}`)
+      lines.push(`- ${mark} **${req.id}**${roundTag}: ${req.text}${note}`)
     }
     lines.push('')
   }
 
-  lines.push('## ラウンド別の検証・理解・依頼・改善ログ', '')
-  for (let i = 0; i < run.rounds.length; i++) {
-    const r = run.rounds[i]!
-    const delta = progress.roundDeltas[i]
-    const nextDelta = progress.roundDeltas[i + 1]
-    lines.push(`### [Round ${r.round}](round-${r.round}/README.md)`)
-    const roundLinks: string[] = [
-      `[まとめ](round-${r.round}/README.md)`,
-      ...(r.context.deterministicChecksFile ? [`[決定論ツール MD](round-${r.round}/deterministic-checks.md)`] : []),
-      ...(r.review?.reportFile ? [`[レビュー MD](round-${r.round}/review-report.md)`] : []),
-      ...(r.triage?.triageReportFile ? [`[精査 MD](round-${r.round}/triage.md)`] : []),
-      ...(r.implement?.reportFile ? [`[実装レポート MD](round-${r.round}/implement-report.md)`] : []),
-      ...(r.implement?.diffFile ? [`[差分 (.diff)](round-${r.round}/changes.diff)`] : [])
-    ]
-    lines.push(`- **関連ドキュメント**: ${roundLinks.join(' / ')}`)
-    if (r.context.serverHealth) {
-      lines.push(`- **localhost 監視**: ${r.context.serverHealth.url} — ${r.context.serverHealth.ok ? 'OK' : `NG (${r.context.serverHealth.error || 'unreachable'})`}${r.context.serverHealth.restarted ? '（自動再起動済）' : ''}`)
+  // 最終ラウンド時点の残課題があれば簡潔に列挙
+  const lastImplRemaining = latestRound?.implement?.remainingItems ?? []
+  if (lastImplRemaining.length > 0) {
+    lines.push('## 残課題（次ラウンド候補）', '')
+    for (const rem of lastImplRemaining.slice(0, 10)) {
+      lines.push(`- ⬜ ${rem}`)
     }
-    if (r.context.deterministicGate) {
-      const g = r.context.deterministicGate
-      lines.push(`- **決定論的プレゲート**: \`${g.command}\` → **${g.ok ? '合格' : `失敗 (exit ${g.exitCode ?? '?'})`}**${r.gateSkippedReview ? '（Chrome レビューをスキップして即修正へ直行）' : ''}`)
-    }
-    if (r.context.deterministicChecks?.length) {
-      const executed = r.context.deterministicChecks.filter((c) => c.status !== 'skipped')
-      const passed = executed.filter((c) => c.status === 'passed').length
-      const failed = executed.filter((c) => c.status === 'failed')
-      if (executed.length > 0) {
-        lines.push(`- **決定論ツール群**: ${passed}/${executed.length} 合格${failed.length ? `（失敗: ${failed.map((f) => `${f.label}: ${f.summary}`).join(' / ')}）` : ''}`)
-      }
-    }
-    if (r.review) {
-      lines.push(`- **① 検証 (${r.review.agent})**: ${r.review.summary}${r.review.valueProofScore !== undefined ? ` [Score ${r.review.valueProofScore}/100]` : ''}`)
-      if (r.review.checkedItems?.length) lines.push(`  - 検証対象: ${r.review.checkedItems.join(', ')}`)
-    }
-    if (r.triage) {
-      lines.push(`- **② 理解・判断 (${r.triage.agent})**: ${r.triage.summary}（採用 ${r.triage.acceptedFindings.length} 件 / 却下 ${r.triage.dismissedFindings.length} 件）`)
-      if (r.triage.understandings?.length) {
-        for (const u of r.triage.understandings.slice(0, 5)) lines.push(`  - 理解: ${u}`)
-      }
-    }
-    if (r.implement) {
-      const commitInfo = r.implement.commitSha ? ` [commit \`${r.implement.commitSha.slice(0, 7)}\`]` : ''
-      const partialInfo = r.implement.timedOut ? ' [時間区切り・途中保存]' : ''
-      lines.push(`- **③ 依頼 → ④ 改善 (${r.implement.agent})**${commitInfo}${partialInfo}: ${r.implement.summary}`)
-      if (r.implement.completedItems?.length) {
-        for (const c of r.implement.completedItems.slice(0, 8)) lines.push(`  - ✓ ${c}`)
-      }
-      if (r.implement.remainingItems?.length) {
-        lines.push(`  - 持ち越し: ${r.implement.remainingItems.slice(0, 5).join(' / ')}`)
-      }
-      const filesCount = new Set([...r.implement.filesChanged, ...(r.implement.gitChangedFiles ?? [])]).size
-      if (filesCount > 0) lines.push(`  - 変更ファイル数: ${filesCount}`)
-      if (r.implement.testsRun) lines.push(`  - テスト確認: ${r.implement.testsRun}`)
-    }
-    if (nextDelta?.resolvedFromPrevious.length) {
-      lines.push(`- **次ラウンドで解消確認**: ${nextDelta.resolvedFromPrevious.join(', ')}`)
-    }
-    if (delta?.resolvedFromPrevious.length && i > 0) {
-      lines.push(`- **前ラウンドから解消**: ${delta.resolvedFromPrevious.length} 件`)
-    }
-    if (r.error) {
-      lines.push(`- **ラウンドエラー**: ${r.error}`)
+    lines.push('')
+  }
+
+  if (run.rounds.length > 0) {
+    lines.push('## ラウンド推移と詳細リンク', '')
+    lines.push('| Round | 品質KPI | スコア | 変更 | 主な改善・判定 | 詳細 |')
+    lines.push('| --- | --- | --- | --- | --- | --- |')
+    for (let i = 0; i < run.rounds.length; i++) {
+      const r = run.rounds[i]!
+      const delta = progress.roundDeltas[i]
+      const kpiCell = r.qualityGate
+        ? (r.qualityGate.passed ? '✅ 合格' : r.qualityGate.rolledBack ? '↩ 退行ロールバック' : '❌ 不合格')
+        : (r.error ? '❌ 異常' : '—')
+      const scoreCell = r.review?.valueProofScore !== undefined
+        ? `${r.review.valueProofScore}${delta?.scoreDelta ? ` (${delta.scoreDelta > 0 ? '+' : ''}${delta.scoreDelta})` : ''}`
+        : '—'
+      const filesCount = new Set([...(r.implement?.filesChanged ?? []), ...(r.implement?.gitChangedFiles ?? [])]).size
+      const filesCell = filesCount > 0 ? `${filesCount} files` : '—'
+      const headline = esc(
+        r.qualityGate?.rolledBack
+          ? `退行防止ロールバック: ${r.qualityGate.reason}`
+          : (r.implement?.summary
+            || r.triage?.summary
+            || r.review?.summary
+            || r.error
+            || '実行中')
+      ).slice(0, 110)
+      const roundLinks: string[] = [
+        `[まとめ](round-${r.round}/README.md)`,
+        ...(r.context.deterministicChecksFile ? [`[決定論](round-${r.round}/deterministic-checks.md)`] : []),
+        ...(r.review?.reportFile ? [`[レビュー](round-${r.round}/review-report.md)`] : []),
+        ...(r.implement?.reportFile ? [`[実装](round-${r.round}/implement-report.md)`] : []),
+        ...(r.implement?.diffFile ? [`[差分](round-${r.round}/changes.diff)`] : []),
+        ...(r.qualityGate?.failedPatchFile ? [`[退避パッチ](round-${r.round}/failed.patch)`] : [])
+      ]
+      lines.push(`| R${r.round} | ${kpiCell} | ${scoreCell} | ${filesCell} | ${headline} | ${roundLinks.join(' · ')} |`)
     }
     lines.push('')
   }
@@ -3376,6 +3664,7 @@ export function formatAgentLoopIndexMarkdown(
     '',
     '## 共通ドキュメント',
     '',
+    `- [累積探索知識ベース (knowledge.md)](knowledge.md)（不変条件・失敗パターン・未探索フロンティア・品質合格率 KPI）`,
     `- [前回の指摘・教訓 (lessons.md)](lessons.md)（${lessonsCount} 件）`,
     `- [ブラウザのエラーログ (errors.md)](errors.md)（${errorsCount} 件）`,
     `- [Ferret 横断フィードバック (ferret-feedback.md)](ferret-feedback.md)（${feedbackThemesCount} テーマ）`,
@@ -3402,9 +3691,553 @@ export function formatAgentLoopIndexMarkdown(
   return `${lines.join('\n').trimEnd()}\n`
 }
 
+// ───────────────────────── 品質合格率 KPI・ゼロ退行判定・創薬AI型 探索知識ベース ─────────────────────────
+
+/** 文や単語の途中でブツ切りにならない安全なトリミング */
+export function trimSentenceSafe(raw: string, maxChars: number): string {
+  const clean = raw.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim()
+  if (clean.length <= maxChars) return clean
+  const window = clean.slice(0, maxChars)
+  const boundary = Math.max(
+    window.lastIndexOf('。'),
+    window.lastIndexOf('. '),
+    window.lastIndexOf('、'),
+    window.lastIndexOf('; '),
+    window.lastIndexOf(' / '),
+    window.lastIndexOf(' ')
+  )
+  if (boundary >= Math.floor(maxChars * 0.4)) {
+    const head = window.slice(0, boundary + (window[boundary] === '。' ? 1 : 0)).trim()
+    return head.endsWith('。') ? head : `${head}…`
+  }
+  return `${window.slice(0, Math.max(1, maxChars - 1)).trim()}…`
+}
+
+/** テスト/型チェック出力から失敗件数を客観的に抽出する（退行・改善の比較用） */
+export function parseDeterministicFailureCount(output: string | undefined | null): number | undefined {
+  if (!output) return undefined
+  // eslint-disable-next-line no-control-regex
+  const clean = output.replace(/\u001b\[[0-9;?]*[a-zA-Z]/g, '')
+  let total = 0
+  let matched = false
+
+  // Vitest / Jest / e2e.com: "Tests  53 failed | 10 passed" or "2 failed"
+  const testsFailedMatches = clean.matchAll(/\bTests\s+(\d+)\s+failed\b/gi)
+  for (const m of testsFailedMatches) {
+    total += Number(m[1])
+    matched = true
+  }
+  // Playwright: "3 failed"
+  if (!matched) {
+    const genericFailed = clean.matchAll(/(?:^|\s)(\d+)\s+failed\b/gi)
+    for (const m of genericFailed) {
+      total += Number(m[1])
+      matched = true
+    }
+  }
+  // TypeScript: "Found 21 errors" or error TSxxxx count
+  const tsFound = clean.match(/\bFound\s+(\d+)\s+errors?\b/i)
+  if (tsFound) {
+    total += Number(tsFound[1])
+    matched = true
+  } else {
+    const tsLines = clean.match(/error TS\d+:/g)
+    if (tsLines?.length) {
+      total += tsLines.length
+      matched = true
+    }
+  }
+  return matched ? total : undefined
+}
+
+const SEVERITY_RANK: Record<LoopFindingSeverity, number> = {
+  critical: 0,
+  high: 1,
+  medium: 2,
+  low: 3
+}
+
+/**
+ * 1ラウンドで Implementer に渡す指摘を重大度順に厳格キャップし、
+ * あふれた指摘は次ラウンドの探索フロンティア（deferred）として返す。
+ */
+export function selectFocusedFindingsBatch(
+  findings: readonly LoopFinding[],
+  maxPerRound: number = AGENT_LOOP_LIMITS.defaultFindingsPerRound
+): { batch: LoopFinding[]; deferred: LoopFinding[] } {
+  const cap = Math.max(AGENT_LOOP_LIMITS.minFindingsPerRound, Math.min(AGENT_LOOP_LIMITS.maxFindingsPerRound, Math.round(maxPerRound)))
+  const sorted = [...findings].sort((a, b) => (SEVERITY_RANK[a.severity] ?? 9) - (SEVERITY_RANK[b.severity] ?? 9))
+  return {
+    batch: sorted.slice(0, cap),
+    deferred: sorted.slice(cap)
+  }
+}
+
+/** 実装前後の決定論ゲート結果を比較し、退行の有無と品質合格（Pass/Fail）を客観判定する */
+export function evaluateRoundQualityGate(input: {
+  baselineGate?: LoopPostCommandResult
+  postGate?: LoopPostCommandResult
+  postCommandResult?: LoopPostCommandResult
+  implementTimedOut?: boolean
+  implementQuotaExhausted?: boolean
+  reviewApprovedNoChanges?: boolean
+}): LoopRoundQualityGate {
+  const { baselineGate, postGate, postCommandResult, implementTimedOut, implementQuotaExhausted, reviewApprovedNoChanges } = input
+  if (reviewApprovedNoChanges) {
+    const detGreen = baselineGate ? baselineGate.ok : true
+    return {
+      passed: detGreen,
+      deterministicGreen: detGreen,
+      regressionDetected: !detGreen,
+      reason: detGreen ? '全決定論ゲート緑・レビュー合格' : '決定論ゲート不合格のため未承認'
+    }
+  }
+
+  const baselineFailures = baselineGate && !baselineGate.ok ? parseDeterministicFailureCount(baselineGate.outputTail) : (baselineGate?.ok ? 0 : undefined)
+  const afterFailures = postGate && !postGate.ok ? parseDeterministicFailureCount(postGate.outputTail) : (postGate?.ok ? 0 : undefined)
+
+  if (postGate) {
+    if (postGate.ok) {
+      if (postCommandResult && !postCommandResult.ok) {
+        return {
+          passed: false,
+          deterministicGreen: true,
+          regressionDetected: true,
+          baselineFailures,
+          afterFailures: 0,
+          reason: `実装後ビルド/反映コマンド失敗 (exit ${postCommandResult.exitCode ?? '?'})`
+        }
+      }
+      return {
+        passed: !implementTimedOut && !implementQuotaExhausted,
+        deterministicGreen: true,
+        regressionDetected: false,
+        baselineFailures,
+        afterFailures: 0,
+        reason: implementTimedOut
+          ? '時間上限到達だが決定論ゲートは緑'
+          : implementQuotaExhausted
+            ? 'クォータ上限到達だが決定論ゲートは緑'
+            : '決定論ゲート全通過・退行なし'
+      }
+    }
+
+    // postGate FAILED
+    const wasGreen = baselineGate?.ok === true
+    if (wasGreen) {
+      return {
+        passed: false,
+        deterministicGreen: false,
+        regressionDetected: true,
+        baselineFailures: 0,
+        afterFailures,
+        reason: `緑ベースラインから退行（失敗${afterFailures !== undefined ? ` ${afterFailures} 件` : ''} / exit ${postGate.exitCode ?? '?'}）`
+      }
+    }
+    // Baseline was already red: allow progress ONLY if failure count strictly decreased
+    if (baselineFailures !== undefined && afterFailures !== undefined && afterFailures < baselineFailures) {
+      return {
+        passed: false,
+        deterministicGreen: false,
+        regressionDetected: false,
+        baselineFailures,
+        afterFailures,
+        reason: `既存赤ベースラインから改善（失敗 ${baselineFailures} → ${afterFailures} 件、まだ赤）`
+      }
+    }
+    return {
+      passed: false,
+      deterministicGreen: false,
+      regressionDetected: true,
+      baselineFailures,
+      afterFailures,
+      reason: baselineFailures !== undefined && afterFailures !== undefined
+        ? `決定論テスト改善なし/悪化（失敗 ${baselineFailures} → ${afterFailures} 件）`
+        : `決定論ゲート失敗 (exit ${postGate.exitCode ?? '?'})`
+    }
+  }
+
+  // No verifyCommand configured — fall back to postCommandResult / timeout signal
+  if (postCommandResult && !postCommandResult.ok) {
+    return {
+      passed: false,
+      deterministicGreen: false,
+      regressionDetected: true,
+      reason: `ビルド/反映コマンド失敗 (exit ${postCommandResult.exitCode ?? '?'})`
+    }
+  }
+  if (implementTimedOut || implementQuotaExhausted) {
+    return {
+      passed: false,
+      deterministicGreen: false,
+      regressionDetected: false,
+      reason: implementQuotaExhausted ? 'クォータ上限で途中終了' : '時間上限で途中終了'
+    }
+  }
+  return {
+    passed: true,
+    deterministicGreen: true,
+    regressionDetected: false,
+    reason: '実装完了（決定論コマンド未設定）'
+  }
+}
+
+/** 1ループ（ラウンド）あたりの品質合格率 KPI を算出する */
+export function computeRunQualityPassRate(rounds: readonly LoopRound[]): LoopQualityPassRate {
+  let total = 0
+  let passed = 0
+  let rolledBack = 0
+  for (const r of rounds) {
+    if (r.qualityGate) {
+      total++
+      if (r.qualityGate.passed) passed++
+      if (r.qualityGate.rolledBack) rolledBack++
+    } else if (r.finishedAt) {
+      total++
+      const ok = !r.error && !r.implement?.timedOut && !r.implement?.quotaExhausted && (r.context.deterministicGate?.ok ?? true)
+      if (ok) passed++
+    }
+  }
+  const failed = Math.max(0, total - passed)
+  const rate = total > 0 ? Math.round((passed / total) * 100) : 0
+  return { total, passed, failed, rolledBack, rate }
+}
+
+/** 空の創薬AI型 累積探索知識ベースを生成する */
+export function createEmptyExplorationKnowledge(): LoopExplorationKnowledge {
+  return {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    stats: {
+      totalRounds: 0,
+      passedRounds: 0,
+      regressionBlockedRounds: 0,
+      qualityPassRate: 0
+    },
+    exploredAreas: [],
+    invariants: [],
+    failurePatterns: [],
+    frontierQueue: []
+  }
+}
+
+/** ディスクから読み込んだ knowledge.json を安全にサニタイズする */
+export function sanitizeExplorationKnowledge(raw: unknown): LoopExplorationKnowledge {
+  const empty = createEmptyExplorationKnowledge()
+  if (!raw || typeof raw !== 'object') return empty
+  const r = raw as Partial<LoopExplorationKnowledge>
+  const statsRaw = r.stats && typeof r.stats === 'object' ? r.stats : empty.stats
+  const totalRounds = typeof statsRaw.totalRounds === 'number' && Number.isFinite(statsRaw.totalRounds) ? Math.max(0, Math.round(statsRaw.totalRounds)) : 0
+  const passedRounds = typeof statsRaw.passedRounds === 'number' && Number.isFinite(statsRaw.passedRounds) ? Math.max(0, Math.min(totalRounds, Math.round(statsRaw.passedRounds))) : 0
+  const regressionBlockedRounds = typeof statsRaw.regressionBlockedRounds === 'number' && Number.isFinite(statsRaw.regressionBlockedRounds) ? Math.max(0, Math.round(statsRaw.regressionBlockedRounds)) : 0
+  const qualityPassRate = totalRounds > 0 ? Math.round((passedRounds / totalRounds) * 100) : 0
+
+  const exploredAreas: LoopExploredArea[] = Array.isArray(r.exploredAreas)
+    ? r.exploredAreas
+        .filter((a): a is LoopExploredArea => !!a && typeof a === 'object' && typeof a.area === 'string' && a.area.trim().length > 0)
+        .slice(0, 80)
+        .map((a) => ({
+          area: trimSentenceSafe(a.area, 160),
+          status: a.status === 'verified' || a.status === 'regressed' ? a.status : 'needs_work',
+          lastRound: typeof a.lastRound === 'number' ? a.lastRound : 1,
+          lastRunId: typeof a.lastRunId === 'string' ? a.lastRunId : '',
+          ...(typeof a.note === 'string' && a.note.trim() ? { note: trimSentenceSafe(a.note, 220) } : {})
+        }))
+    : []
+
+  const invariants: LoopKnowledgeInvariant[] = Array.isArray(r.invariants)
+    ? r.invariants
+        .filter((i): i is LoopKnowledgeInvariant => !!i && typeof i === 'object' && typeof i.statement === 'string' && i.statement.trim().length > 0)
+        .slice(0, 60)
+        .map((i, idx) => ({
+          id: typeof i.id === 'string' && i.id.trim() ? i.id.trim().slice(0, 40) : `INV-${idx + 1}`,
+          domain: typeof i.domain === 'string' && i.domain.trim() ? i.domain.trim().slice(0, 40) : 'core',
+          statement: trimSentenceSafe(i.statement, 280),
+          ...(typeof i.lockedByTest === 'string' && i.lockedByTest.trim() ? { lockedByTest: i.lockedByTest.trim().slice(0, 160) } : {}),
+          ...(typeof i.verifiedRound === 'number' ? { verifiedRound: i.verifiedRound } : {}),
+          lastCheckedAt: typeof i.lastCheckedAt === 'string' ? i.lastCheckedAt : empty.updatedAt
+        }))
+    : []
+
+  const failurePatterns: LoopKnowledgeFailurePattern[] = Array.isArray(r.failurePatterns)
+    ? r.failurePatterns
+        .filter((f): f is LoopKnowledgeFailurePattern => !!f && typeof f === 'object' && typeof f.pattern === 'string' && f.pattern.trim().length > 0)
+        .slice(0, 50)
+        .map((f, idx) => ({
+          id: typeof f.id === 'string' && f.id.trim() ? f.id.trim().slice(0, 40) : `FP-${idx + 1}`,
+          domain: typeof f.domain === 'string' && f.domain.trim() ? f.domain.trim().slice(0, 40) : 'general',
+          pattern: trimSentenceSafe(f.pattern, 220),
+          avoidRule: trimSentenceSafe(typeof f.avoidRule === 'string' && f.avoidRule.trim() ? f.avoidRule : f.pattern, 240),
+          occurrences: typeof f.occurrences === 'number' && Number.isFinite(f.occurrences) ? Math.max(1, Math.round(f.occurrences)) : 1,
+          lastSeenAt: typeof f.lastSeenAt === 'string' ? f.lastSeenAt : empty.updatedAt
+        }))
+    : []
+
+  const frontierQueue: LoopKnowledgeFrontierItem[] = Array.isArray(r.frontierQueue)
+    ? r.frontierQueue
+        .filter((q): q is LoopKnowledgeFrontierItem => !!q && typeof q === 'object' && typeof q.area === 'string' && q.area.trim().length > 0)
+        .slice(0, 50)
+        .map((q, idx) => ({
+          id: typeof q.id === 'string' && q.id.trim() ? q.id.trim().slice(0, 40) : `FR-${idx + 1}`,
+          domain: typeof q.domain === 'string' && q.domain.trim() ? q.domain.trim().slice(0, 40) : 'general',
+          area: trimSentenceSafe(q.area, 180),
+          priority: q.priority === 'critical' || q.priority === 'high' || q.priority === 'low' ? q.priority : 'medium',
+          reason: trimSentenceSafe(typeof q.reason === 'string' ? q.reason : '', 240),
+          addedAt: typeof q.addedAt === 'string' ? q.addedAt : empty.updatedAt
+        }))
+    : []
+
+  return {
+    version: 1,
+    updatedAt: typeof r.updatedAt === 'string' ? r.updatedAt : empty.updatedAt,
+    stats: { totalRounds, passedRounds, regressionBlockedRounds, qualityPassRate },
+    exploredAreas,
+    invariants,
+    failurePatterns,
+    frontierQueue
+  }
+}
+
+/**
+ * 1ラウンドの完了結果をもとに、創薬AI型の累積探索知識ベースを更新する。
+ * - 検証済みの価値要件・E2E固定項目 → invariants / exploredAreas (verified)
+ * - 退行ロールバックや繰り返し不具合 → failurePatterns（occurrences++）
+ * - バッチ上限で見送った指摘・未達価値要件 → frontierQueue
+ * - ラウンド合格/不合格 → 累計品質合格率 KPI
+ */
+export function updateExplorationKnowledge(
+  existing: LoopExplorationKnowledge | undefined,
+  run: Pick<LoopRun, 'id' | 'valueRequirements'>,
+  round: LoopRound,
+  opts?: { deferredFindings?: readonly LoopFinding[]; e2eTestFiles?: readonly string[] }
+): LoopExplorationKnowledge {
+  const now = new Date().toISOString()
+  const base = sanitizeExplorationKnowledge(existing)
+  const next: LoopExplorationKnowledge = {
+    version: 1,
+    updatedAt: now,
+    stats: { ...base.stats },
+    exploredAreas: base.exploredAreas.map((a) => ({ ...a })),
+    invariants: base.invariants.map((i) => ({ ...i })),
+    failurePatterns: base.failurePatterns.map((f) => ({ ...f })),
+    frontierQueue: base.frontierQueue.map((q) => ({ ...q }))
+  }
+
+  // 1. Update cumulative Round Quality Pass Rate KPI
+  if (round.qualityGate) {
+    next.stats.totalRounds += 1
+    if (round.qualityGate.passed) next.stats.passedRounds += 1
+    if (round.qualityGate.rolledBack || round.qualityGate.regressionDetected) {
+      next.stats.regressionBlockedRounds += 1
+    }
+    next.stats.qualityPassRate = next.stats.totalRounds > 0
+      ? Math.round((next.stats.passedRounds / next.stats.totalRounds) * 100)
+      : 0
+  }
+
+  // Helper to upsert explored area
+  const upsertArea = (area: string, status: LoopExploredArea['status'], note?: string) => {
+    const clean = trimSentenceSafe(area, 160)
+    if (!clean) return
+    const key = clean.toLowerCase()
+    const hit = next.exploredAreas.find((a) => a.area.toLowerCase() === key)
+    if (hit) {
+      hit.status = status
+      hit.lastRound = round.round
+      hit.lastRunId = run.id
+      if (note) hit.note = trimSentenceSafe(note, 220)
+    } else {
+      next.exploredAreas.unshift({
+        area: clean,
+        status,
+        lastRound: round.round,
+        lastRunId: run.id,
+        ...(note ? { note: trimSentenceSafe(note, 220) } : {})
+      })
+    }
+  }
+
+  // Helper to upsert invariant
+  const upsertInvariant = (id: string, domain: string, statement: string, lockedByTest?: string) => {
+    const clean = trimSentenceSafe(statement, 280)
+    if (!clean) return
+    const hit = next.invariants.find((i) => i.id === id || i.statement.toLowerCase() === clean.toLowerCase())
+    if (hit) {
+      hit.statement = clean
+      if (lockedByTest) hit.lockedByTest = lockedByTest
+      hit.verifiedRound = round.round
+      hit.lastCheckedAt = now
+    } else {
+      next.invariants.unshift({
+        id,
+        domain,
+        statement: clean,
+        ...(lockedByTest ? { lockedByTest } : {}),
+        verifiedRound: round.round,
+        lastCheckedAt: now
+      })
+    }
+  }
+
+  // Helper to upsert failure pattern
+  const recordFailure = (domain: string, pattern: string, avoidRule: string) => {
+    const cleanPattern = trimSentenceSafe(pattern, 220)
+    const cleanAvoid = trimSentenceSafe(avoidRule, 240)
+    if (!cleanPattern) return
+    const key = cleanPattern.toLowerCase()
+    const hit = next.failurePatterns.find((f) => f.pattern.toLowerCase() === key)
+    if (hit) {
+      hit.occurrences += 1
+      hit.lastSeenAt = now
+      if (cleanAvoid) hit.avoidRule = cleanAvoid
+    } else {
+      next.failurePatterns.unshift({
+        id: `FP-${next.failurePatterns.length + 1}`,
+        domain,
+        pattern: cleanPattern,
+        avoidRule: cleanAvoid || cleanPattern,
+        occurrences: 1,
+        lastSeenAt: now
+      })
+    }
+  }
+
+  // 2. Checked screens from Reviewer → exploredAreas
+  for (const screen of round.review?.checkedItems ?? []) {
+    upsertArea(screen, 'verified')
+  }
+
+  // 3. Value requirements verified → invariants, pending/failed → frontierQueue
+  const primaryE2E = opts?.e2eTestFiles?.[0] ?? round.context.e2eTestFiles?.[0]
+  for (const vc of round.triage?.valueChecks ?? []) {
+    const req = run.valueRequirements?.find((v) => v.id === vc.id)
+    if (vc.status === 'verified') {
+      upsertInvariant(vc.id, 'value', req ? `${req.id}: ${req.text}` : `${vc.id}: ${vc.note}`, primaryE2E)
+      upsertArea(vc.id, 'verified', vc.note)
+      // Remove from frontier once verified
+      next.frontierQueue = next.frontierQueue.filter((q) => q.id !== vc.id && q.area !== vc.id)
+    } else if (vc.status === 'failed') {
+      upsertArea(vc.id, 'regressed', vc.note)
+      recordFailure('value', `${vc.id} 未達/退行: ${vc.note}`, req ? `価値要件 ${vc.id} を決定論 E2E で固定してから完了する` : vc.note)
+    }
+  }
+
+  // 4. Regression rollback → high-signal failurePattern
+  if (round.qualityGate?.regressionDetected || round.qualityGate?.rolledBack) {
+    const summary = round.implement?.summary ? ` (${trimSentenceSafe(round.implement.summary, 100)})` : ''
+    recordFailure(
+      'regression',
+      `Round ${round.round} 品質退行: ${round.qualityGate.reason}${summary}`,
+      '変更を単一ドメイン・少数ファイルに絞り、型チェック＋全単体テスト＋E2E全通過を確認してから終了する'
+    )
+  }
+
+  // 5. Critical/High active findings → mark area needs_work + track recurring patterns
+  const activeFindings = round.triage ? round.triage.acceptedFindings : (round.review?.findings ?? [])
+  for (const f of activeFindings) {
+    if (f.screenUrl || f.file) {
+      upsertArea(f.screenUrl || f.file || f.title, 'needs_work', f.title)
+    }
+    if (f.severity === 'critical' || f.severity === 'high') {
+      recordFailure(
+        f.category,
+        f.title,
+        f.acceptanceCriteria || trimSentenceSafe(f.detail, 200)
+      )
+    }
+  }
+
+  // 6. Deferred findings (overflow from hard per-round batch cap) → frontierQueue
+  for (const df of opts?.deferredFindings ?? []) {
+    const area = trimSentenceSafe(df.screenUrl || df.file || df.title, 180)
+    const key = `${df.category}|${df.title.trim().toLowerCase()}`
+    const exists = next.frontierQueue.some((q) => `${q.domain}|${q.reason.toLowerCase()}`.includes(df.title.trim().toLowerCase()) || q.area.toLowerCase() === area.toLowerCase())
+    if (!exists) {
+      next.frontierQueue.push({
+        id: df.id || `FR-${next.frontierQueue.length + 1}`,
+        domain: df.category,
+        area,
+        priority: df.severity,
+        reason: trimSentenceSafe(`${df.title}${df.acceptanceCriteria ? ` — ${df.acceptanceCriteria}` : ''}`, 240),
+        addedAt: now
+      })
+    }
+    void key
+  }
+
+  // Remove items from frontierQueue that were completed in a green round
+  if (round.qualityGate?.passed && round.implement?.completedItems?.length) {
+    const completedText = round.implement.completedItems.join(' ').toLowerCase()
+    next.frontierQueue = next.frontierQueue.filter((q) => !completedText.includes(q.id.toLowerCase()) && !completedText.includes(q.area.toLowerCase()))
+  }
+
+  // Sort failure patterns by occurrences desc, frontierQueue by priority
+  next.failurePatterns.sort((a, b) => b.occurrences - a.occurrences)
+  next.frontierQueue.sort((a, b) => (SEVERITY_RANK[a.priority] ?? 9) - (SEVERITY_RANK[b.priority] ?? 9))
+
+  next.exploredAreas = next.exploredAreas.slice(0, 80)
+  next.invariants = next.invariants.slice(0, 60)
+  next.failurePatterns = next.failurePatterns.slice(0, 50)
+  next.frontierQueue = next.frontierQueue.slice(0, 50)
+  return next
+}
+
+/** 創薬AI型 累積探索知識ベースを人間・Agent が読みやすい Markdown（knowledge.md）へ整形する */
+export function formatExplorationKnowledgeMarkdown(knowledge: LoopExplorationKnowledge): string {
+  const lines: string[] = [
+    '# Agent Loop 累積探索知識ベース（Drug-Discovery Exploration Memory）',
+    '',
+    `- **累計 1ラウンド品質合格率 (KPI)**: **${knowledge.stats.qualityPassRate}%** (${knowledge.stats.passedRounds} / ${knowledge.stats.totalRounds} ラウンド合格 · 退行ブロック/ロールバック ${knowledge.stats.regressionBlockedRounds} 回)`,
+    `- **最終更新**: ${knowledge.updatedAt}`,
+    ''
+  ]
+
+  lines.push(`## 1. 検証済み不変条件 (${knowledge.invariants.length} 件 — 二度と退行させない)`, '')
+  if (knowledge.invariants.length > 0) {
+    for (const inv of knowledge.invariants) {
+      lines.push(`- **[${inv.id}][${inv.domain}]** ${inv.statement}${inv.lockedByTest ? ` — テスト固定: \`${inv.lockedByTest}\`` : ''}`)
+    }
+  } else {
+    lines.push('- まだ確定した不変条件はありません（検証済みの価値要件・E2E固定項目が自動蓄積されます）。')
+  }
+  lines.push('')
+
+  lines.push(`## 2. 失敗仮説・退行パターン (${knowledge.failurePatterns.length} 件 — 同じモグラ叩きを繰り返さない)`, '')
+  if (knowledge.failurePatterns.length > 0) {
+    for (const fp of knowledge.failurePatterns) {
+      lines.push(`- **[${fp.domain} ×${fp.occurrences}]** ${fp.pattern} → **回避ルール**: ${fp.avoidRule}`)
+    }
+  } else {
+    lines.push('- まだ失敗・退行パターンは記録されていません。')
+  }
+  lines.push('')
+
+  lines.push(`## 3. 未探索・次ラウンド優先フロンティア (${knowledge.frontierQueue.length} 件 — 局所最適化を防ぐ)`, '')
+  if (knowledge.frontierQueue.length > 0) {
+    for (const q of knowledge.frontierQueue) {
+      lines.push(`- **[${q.priority}/${q.domain}] ${q.area}**: ${q.reason}`)
+    }
+  } else {
+    lines.push('- 繰り越し中のフロンティア項目はありません。')
+  }
+  lines.push('')
+
+  lines.push(`## 4. 探索済み領域マップ (${knowledge.exploredAreas.length} 件)`, '')
+  if (knowledge.exploredAreas.length > 0) {
+    for (const a of knowledge.exploredAreas.slice(0, 40)) {
+      const icon = a.status === 'verified' ? '✅' : a.status === 'regressed' ? '❌' : '🟡'
+      lines.push(`- ${icon} **${a.area}** (\`${a.status}\`, R${a.lastRound})${a.note ? ` — ${a.note}` : ''}`)
+    }
+  } else {
+    lines.push('- まだ探索済み領域はありません。')
+  }
+  lines.push('')
+  return `${lines.join('\n').trimEnd()}\n`
+}
+
 // ───────────────────────── 教訓（lessons.md）の蓄積 ─────────────────────────
 
-/** 完了したループや指摘から次回のループで使う教訓を抽出し、重複を除いて lessons.md に追記する */
+/** 完了したループや指摘から次回のループで使う教訓を抽出し、文途中で切れず重複を除いて lessons.md に追記する */
 export function mergeLoopLessons(existingMarkdown: string, run: Pick<LoopRun, 'id' | 'goal' | 'rounds' | 'steeringNotes'>): string {
   const existingLines = existingMarkdown
     .split(/\r?\n/)
@@ -3414,7 +4247,8 @@ export function mergeLoopLessons(existingMarkdown: string, run: Pick<LoopRun, 'i
   const fresh: string[] = []
 
   const add = (line: string) => {
-    const clean = line.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 260)
+    if (fresh.length >= 20) return
+    const clean = trimSentenceSafe(line, 240)
     if (!clean) return
     const bullet = `- ${clean}`
     const key = bullet.toLowerCase()
@@ -3427,6 +4261,9 @@ export function mergeLoopLessons(existingMarkdown: string, run: Pick<LoopRun, 'i
     for (const lesson of round.review?.lessons ?? []) add(lesson)
     for (const lesson of round.triage?.lessons ?? []) add(`[main] ${lesson}`)
     for (const lesson of round.security?.lessons ?? []) add(`[security] ${lesson}`)
+    if (round.qualityGate?.rolledBack) {
+      add(`[regression-guard] Round ${round.round} rolled back: ${round.qualityGate.reason}`)
+    }
     // critical / high の指摘は、次回同じ失敗を繰り返さない教訓として残す
     const findingsToRemember = round.triage ? round.triage.acceptedFindings : (round.review?.findings ?? [])
     for (const f of [...findingsToRemember, ...(round.security?.findings ?? [])]) {
@@ -3444,9 +4281,11 @@ export function mergeLoopLessons(existingMarkdown: string, run: Pick<LoopRun, 'i
     ? existingMarkdown.trimEnd()
     : '# Agent Loop Lessons\n\nPrevious findings and lessons automatically fed into future review/implement loops.'
   const merged = `${base}\n\n${heading}\n${fresh.join('\n')}\n`
-  // 上限を超えたら先頭の古いセクションを落として直近を残す
+  // 上限を超えたらセクション境界または行境界で古い箇所を落とし、文の途中で絶対に切らない
   if (merged.length <= AGENT_LOOP_LIMITS.maxLessonsChars) return merged
   const tail = merged.slice(merged.length - AGENT_LOOP_LIMITS.maxLessonsChars)
   const nextSection = tail.indexOf('\n## ')
-  return `# Agent Loop Lessons\n${nextSection >= 0 ? tail.slice(nextSection + 1) : tail}`
+  if (nextSection >= 0) return `# Agent Loop Lessons\n${tail.slice(nextSection + 1)}`
+  const nextLine = tail.indexOf('\n- ')
+  return `# Agent Loop Lessons\n\n${nextLine >= 0 ? tail.slice(nextLine + 1) : tail}`
 }

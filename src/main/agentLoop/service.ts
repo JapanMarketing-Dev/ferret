@@ -1,13 +1,15 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { lstatSync, readFileSync, writeFileSync } from 'node:fs'
 import { lstat, readdir, unlink } from 'node:fs/promises'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import {
   AGENT_LOOP_CONFIG_FILE,
   AGENT_LOOP_DIR,
   AGENT_LOOP_ERRORS_FILE,
   AGENT_LOOP_FEEDBACK_FILE,
   AGENT_LOOP_INDEX_FILE,
+  AGENT_LOOP_KNOWLEDGE_JSON,
+  AGENT_LOOP_KNOWLEDGE_MD,
   AGENT_LOOP_LESSONS_FILE,
   AGENT_LOOP_LIMITS,
   AGENT_LOOP_RUNS_DIR,
@@ -21,15 +23,18 @@ import {
   buildMainTriagePrompt,
   buildReviewerPrompt,
   buildSecurityPrompt,
+  createEmptyExplorationKnowledge,
   createLoopRunId,
   detectNetworkError,
   detectQuotaExhausted,
   detectReviewStagnation,
   enrichFindingsWithRoundScreenshots,
+  evaluateRoundQualityGate,
   findingsFromDeterministicChecks,
   formatAgentLoopIndexMarkdown,
   formatBrowserErrorsMarkdown,
   formatDeterministicChecksMarkdown,
+  formatExplorationKnowledgeMarkdown,
   formatFerretFeedbackMarkdown,
   formatImplementReportMarkdown,
   formatMorningSummaryMarkdown,
@@ -45,9 +50,11 @@ import {
   parseStepVerdict,
   pickImplementerForRound,
   sanitizeAgentLoopConfig,
+  sanitizeExplorationKnowledge,
   sanitizeLocalHealthUrl,
   selectPrioritizedFindingsBatch,
   summarizeRunProgress,
+  updateExplorationKnowledge,
   type AgentLoopConfig,
   type AgentLoopState,
   type FerretFeedbackOverview,
@@ -55,6 +62,7 @@ import {
   type LoopDeterministicToolId,
   type LoopDocRequest,
   type LoopExecutionEngine,
+  type LoopExplorationKnowledge,
   type LoopFinding,
   type LoopImplementResult,
   type LoopLiveLog,
@@ -68,6 +76,7 @@ import {
   type LoopTriageResult
 } from '@shared/agentLoop'
 import { tokenizeStartupCommand } from '@shared/agentLaunch'
+import { e2eTerminalEnv, type E2ETestingPreferences } from '@shared/e2eSettings'
 import type { AgentPreferences, Project } from '@shared/types'
 import { searchDirs } from '../agentDetection'
 import { resolveTrustedExecutable } from '../agentExecutable'
@@ -78,13 +87,17 @@ import {
   collectLoopRoundContext,
   collectSavedRoundScreenshots,
   createGitCheckpointCommit,
+  detectDefaultPostImplementCommand,
   detectDefaultVerifyCommand,
   ensureExistingGitBranch,
+  ensureProjectDeterministicE2E,
   listUntrackedFiles,
   prepareGitCheckpointBranch,
   probeLocalHealth,
   readFerretFeedbackOverview,
   readGitSnapshot,
+  rollbackUncommittedChanges,
+  type DeterministicE2EBootstrapResult,
   type LoopContextCollectorDeps
 } from './context'
 import {
@@ -100,6 +113,8 @@ export interface AgentLoopServiceDeps extends LoopContextCollectorDeps {
   getAgentPrefs: () => AgentPreferences
   /** 設定（Settings.agentLoopPrompt）に保存された既定プロンプトを返す */
   getDefaultLoopPrompt?: () => string
+  /** 設定（Settings.e2eTesting）に保存された Ferret 全体の E2E AI / 実行設定を返す */
+  getE2EPreferences?: () => E2ETestingPreferences | undefined
   getBrowserEnv?: (projectId?: string) => Promise<Record<string, string>>
   clearBrowserErrors?: (projectId?: string | null) => void
   emitState: (state: AgentLoopState) => void
@@ -293,10 +308,11 @@ export class AgentLoopService {
         availableDeterministicTools
       }
     }
-    const [config, runs, lessons] = await Promise.all([
+    const [config, runs, lessons, knowledge] = await Promise.all([
       this.readConfig(root),
       this.listRuns(root),
-      this.readLessons(root)
+      this.readLessons(root),
+      this.readKnowledge(root)
     ])
     const activeRunId = this.active && this.active.root === root ? this.active.runId : null
     // アプリ再起動などで実行中のまま残ったランは stopped として扱う
@@ -313,6 +329,7 @@ export class AgentLoopService {
       activeRunId,
       runs: normalizedRuns,
       lessons,
+      knowledge,
       browserErrors,
       projectBenchmarks,
       liveLog: activeLogs[0] ?? null,
@@ -357,6 +374,8 @@ export class AgentLoopService {
     const effectiveHealthUrl = sanitizeLocalHealthUrl(config.healthCheckUrl) || localHealthUrlFromTargets(project?.urls)
     const effectiveVerifyCommand = config.verifyCommand
       || (config.enforceDeterministicGate ? await detectDefaultVerifyCommand(root).catch(() => '') : '')
+    const effectivePostImplementCommand = config.postImplementCommand
+      || await detectDefaultPostImplementCommand(root).catch(() => '')
     const nowDate = this.now()
     const createdAt = nowDate.toISOString()
     const deadlineAt = config.maxDurationHours > 0
@@ -391,9 +410,10 @@ export class AgentLoopService {
       ...(config.devServerCommand ? { devServerCommand: config.devServerCommand } : {}),
       maxFindingsPerRound: config.maxFindingsPerRound,
       ...(effectiveVerifyCommand ? { verifyCommand: effectiveVerifyCommand } : {}),
-      ...(config.postImplementCommand ? { postImplementCommand: config.postImplementCommand } : {}),
+      ...(effectivePostImplementCommand ? { postImplementCommand: effectivePostImplementCommand } : {}),
       requireFindingScreenshots: config.requireFindingScreenshots,
       enforceDeterministicGate: config.enforceDeterministicGate,
+      rollbackOnRegression: config.rollbackOnRegression,
       lockValuesWithDeterministicTests: config.lockValuesWithDeterministicTests,
       deterministicTools: config.deterministicTools,
       ...(config.efficiencyStrategy ? { efficiencyStrategy: config.efficiencyStrategy } : {}),
@@ -401,6 +421,7 @@ export class AgentLoopService {
       securityMode: config.securityMode,
       useGoalCommand: config.useGoalCommand,
       useChrome: config.useChrome,
+      chromeReviewCadence: config.chromeReviewCadence,
       autoFallbackOnStall: config.autoFallbackOnStall,
       fallbackImplementer: config.fallbackImplementer,
       roles: config.roles,
@@ -776,6 +797,11 @@ export class AgentLoopService {
       await this.ensureLessonsFile(root)
       return AGENT_LOOP_LESSONS_FILE
     }
+    if (req.kind === 'knowledge') {
+      const kb = await this.readKnowledge(root)
+      await this.writeContainedMarkdown(root, AGENT_LOOP_KNOWLEDGE_MD, formatExplorationKnowledgeMarkdown(kb))
+      return AGENT_LOOP_KNOWLEDGE_MD
+    }
     if (req.kind === 'errors') {
       const errors = this.deps.getBrowserErrors ? this.deps.getBrowserErrors(projectId).slice(0, 100) : []
       await this.writeContainedMarkdown(root, AGENT_LOOP_ERRORS_FILE, formatBrowserErrorsMarkdown(errors))
@@ -845,9 +871,12 @@ export class AgentLoopService {
     this.acquireLoopWakeLock()
     run.wakeLockActive = Boolean(this.wakeLockRelease)
     try {
-      let extraEnv: Record<string, string> = {}
+      let extraEnv: Record<string, string> = {
+        ...e2eTerminalEnv(this.deps.getE2EPreferences?.())
+      }
       if (this.deps.getBrowserEnv) {
-        extraEnv = await this.deps.getBrowserEnv(run.projectId ?? undefined).catch(() => ({}))
+        const bEnv = await this.deps.getBrowserEnv(run.projectId ?? undefined).catch(() => ({}))
+        extraEnv = { ...extraEnv, ...bEnv }
       }
 
       const useChrome = run.useChrome ?? config.useChrome
@@ -892,6 +921,8 @@ export class AgentLoopService {
           }))
       }
 
+      let e2eBootstrapFindings: LoopFinding[] = []
+
       const effectiveReviewDecision = (roundObj: LoopRound): {
         verdict: 'ok' | 'needs_changes'
         findings: LoopFinding[]
@@ -913,14 +944,17 @@ export class AgentLoopService {
             summary = `${pendingValues.length} human value requirement(s) still not verified.`
           }
         }
-        // 決定論ツール群（gitleaks / osv-scanner / semgrep / trivy / lighthouse / oxlint）が失敗している間は承認せず必ず修正へ渡す
-        const detFindings = findingsFromDeterministicChecks(roundObj.context.deterministicChecks ?? [])
+        // 決定論ツール群（gitleaks / osv-scanner / semgrep / trivy / lighthouse / oxlint）および E2E 導入チェックが失敗している間は承認せず必ず修正へ渡す
+        const detFindings = [
+          ...findingsFromDeterministicChecks(roundObj.context.deterministicChecks ?? []),
+          ...e2eBootstrapFindings
+        ]
         if (detFindings.length > 0) {
           verdict = 'needs_changes'
           const existingIds = new Set(findings.map((f) => f.id))
           const missing = detFindings.filter((f) => !existingIds.has(f.id))
           findings = [...missing, ...findings]
-          const detNote = `Deterministic tool suite flagged ${detFindings.length} issue(s): ${detFindings.map((f) => f.id).join(', ')}.`
+          const detNote = `Deterministic checks flagged ${detFindings.length} item(s): ${detFindings.map((f) => f.id).join(', ')}.`
           summary = summary ? `${summary} / ${detNote}` : detNote
         }
         return { verdict, findings, summary }
@@ -1056,7 +1090,11 @@ export class AgentLoopService {
 
       while (run.currentRound <= run.maxRounds) {
         if (signal.aborted) return
-        // 時間予算（例: 10時間）に達していたら、進行中ラウンドを壊さずここで綺麗に完了して朝の成果レポートを保存する
+        // 途中で差し込まれたステアリング指示と config.json の変更を最新化する
+        await this.syncSteeringFromDisk(root, run)
+        await this.syncRunConfigFromDisk(root, run)
+
+        // 時間予算（明示設定されている場合のみ）に達していたら、進行中ラウンドを壊さずここで綺麗に完了して成果レポートを保存する
         if (run.rounds.length > 0 && isTimeBudgetExceeded()) {
           await this.finishRun(
             root,
@@ -1066,8 +1104,27 @@ export class AgentLoopService {
           )
           return
         }
-        // 途中で差し込まれたステアリング指示を最新の保存状態から取り込む
-        await this.syncSteeringFromDisk(root, run)
+
+        // 途中から開始・再開したリポジトリでも e2e 決定論テスト基盤が入っているか毎ラウンド確認・自動整備する
+        e2eBootstrapFindings = []
+        if (!this.deps.runner || this.deps.getE2EPreferences) {
+          const e2eBoot = await ensureProjectDeterministicE2E(root, {
+            e2ePrefs: this.deps.getE2EPreferences?.(),
+            healthUrl: run.healthCheckUrl,
+            lockValuesWithDeterministicTests: run.lockValuesWithDeterministicTests ?? config.lockValuesWithDeterministicTests
+          }).catch((): DeterministicE2EBootstrapResult => ({ scaffoldedConfig: false }))
+          if (e2eBoot.needsBootstrapFinding) {
+            e2eBootstrapFindings = [e2eBoot.needsBootstrapFinding]
+          }
+          // e2e 整備後に config.verifyCommand が未指定（自動検出モード）なら、追加された .e2e/cache を即座に verifyCommand へ反映する
+          const savedCfg = await this.readConfig(root).catch(() => null)
+          if (!savedCfg?.verifyCommand && (run.enforceDeterministicGate ?? true)) {
+            const refreshedCmd = await detectDefaultVerifyCommand(root, {
+              strictCache: this.deps.getE2EPreferences?.()?.strictCacheInGate !== false
+            }).catch(() => '')
+            if (refreshedCmd) run.verifyCommand = refreshedCmd
+          }
+        }
 
         // 1. コンテキスト収集（スクショ・ベンチマーク・エラーログ・Ferret他フィードバック・git 差分・localhost 死活監視）
         run.status = 'collecting'
@@ -1109,11 +1166,14 @@ export class AgentLoopService {
 
         try {
           // 1.5 決定論的プレゲート（型チェック / 単体テスト / npx e2e run --strict-cache 等）
-          // 壊れた状態で Chrome レビューに 20 分費やすのを防ぎ、失敗時は即座に Implementer へ差し戻す
-          const gateCmd = run.verifyCommand?.trim()
-            || (enforceGate ? await detectDefaultVerifyCommand(root).catch(() => '') : '')
+          // 途中から e2e が導入された場合も自動で検出して組み込む
+          const strictCache = this.deps.getE2EPreferences?.()?.strictCacheInGate !== false
+          const autoDetectedCmd = enforceGate
+            ? await detectDefaultVerifyCommand(root, { strictCache }).catch(() => '')
+            : ''
+          const gateCmd = run.verifyCommand?.trim() || autoDetectedCmd
           if (enforceGate && gateCmd && consecutiveStagnantGateSkips < 2) {
-            const gateRes = await this.executeDeterministicGate(root, gateCmd, signal)
+            const gateRes = await this.executeDeterministicGate(root, gateCmd, signal, run.healthCheckUrl)
             if (signal.aborted) return
             roundObj.context.deterministicGate = gateRes
             if (!gateRes.ok) {
@@ -1267,6 +1327,11 @@ export class AgentLoopService {
 
             const decision = effectiveReviewDecision(roundObj)
             if (decision.verdict === 'ok' && sec.verdict === 'ok') {
+              roundObj.qualityGate = evaluateRoundQualityGate({
+                baselineGate: roundObj.context.deterministicGate,
+                reviewApprovedNoChanges: true
+              })
+              await this.persistRoundKnowledge(root, run, roundObj)
               roundObj.finishedAt = this.now().toISOString()
               await this.finishRun(root, run, 'approved', decision.summary)
               return
@@ -1293,16 +1358,57 @@ export class AgentLoopService {
             continue
           }
 
-          // 2-B. 通常モード（1. Reviewer Subagent → 2. Main Agent 精査・価値確認 → 必要なら 3. Implementer Subagent → 最後に Security）
-          const review = await this.runStepWithRetry(
-            () => this.runReviewStep(root, run, roundObj, lessonsText, extraEnv, signal, {
-              useChrome,
-              useGoalCommand,
-              executionEngine
-            }),
-            signal
+          // 2-B. 通常モード（E2E・決定論テストで修正判定を行い、Claude Chrome は必要な節目で「人の代わりの違和感チェック」として実行）
+          const cadence = run.chromeReviewCadence ?? config.chromeReviewCadence ?? 'smart'
+          const prevRound = run.rounds.length >= 2 ? run.rounds[run.rounds.length - 2] : undefined
+          const prevHasRemainingQueue = Boolean(
+            (prevRound?.implement?.deferredFindingsCount ?? 0) > 0
+            || (prevRound?.implement?.remainingItems?.length ?? 0) > 0
           )
-          if (signal.aborted) return
+          const skipChromeThisRound = useMainTriage && (
+            cadence === 'final-only'
+            || (cadence === 'smart' && run.currentRound > 1 && prevHasRemainingQueue)
+          )
+
+          let review: LoopStepResult
+          if (skipChromeThisRound) {
+            roundObj.e2eSkippedChrome = true
+            const nowIso = this.now().toISOString()
+            const carryFindings: LoopFinding[] = (prevRound?.implement?.remainingItems ?? []).map((text, idx) => ({
+              id: `REM-${idx + 1}`,
+              severity: 'high' as const,
+              category: 'value' as const,
+              title: text.slice(0, 140),
+              detail: `Remaining from Round ${prevRound!.round}: ${text}`
+            }))
+            const gateNote = roundObj.context.deterministicGate
+              ? `Deterministic E2E/verification gate PASSED (${roundObj.context.deterministicGate.command}).`
+              : 'Deterministic checks verified.'
+            review = {
+              role: 'reviewer',
+              agent: run.roles.reviewer.agent,
+              model: run.roles.reviewer.model,
+              verdict: carryFindings.length > 0 ? 'needs_changes' : 'ok',
+              summary: `${gateNote} Skipped Chrome review to verify via E2E and advance remaining implementation batch without delay.`,
+              findings: carryFindings,
+              lessons: [],
+              startedAt: nowIso,
+              finishedAt: nowIso,
+              durationMs: 0,
+              exitCode: 0
+            }
+            roundObj.review = review
+          } else {
+            review = await this.runStepWithRetry(
+              () => this.runReviewStep(root, run, roundObj, lessonsText, extraEnv, signal, {
+                useChrome,
+                useGoalCommand,
+                executionEngine
+              }),
+              signal
+            )
+            if (signal.aborted) return
+          }
 
           if (useMainTriage) {
             await this.runStepWithRetry(
@@ -1316,7 +1422,32 @@ export class AgentLoopService {
             if (signal.aborted) return
           }
 
-          const decision = effectiveReviewDecision(roundObj)
+          let decision = effectiveReviewDecision(roundObj)
+          // Chrome を省略したラウンドで E2E＋Main 判定がすべて OK になった場合、承認直前に1回だけ Chrome で「人の代わりの違和感チェック」を通す
+          if (decision.verdict === 'ok' && roundObj.e2eSkippedChrome && useChrome) {
+            roundObj.e2eSkippedChrome = false
+            review = await this.runStepWithRetry(
+              () => this.runReviewStep(root, run, roundObj, lessonsText, extraEnv, signal, {
+                useChrome,
+                useGoalCommand,
+                executionEngine
+              }),
+              signal
+            )
+            if (signal.aborted) return
+            if (useMainTriage) {
+              await this.runStepWithRetry(
+                () => this.runMainTriageStep(root, run, roundObj, review, lessonsText, extraEnv, signal, {
+                  useChrome,
+                  useGoalCommand,
+                  executionEngine
+                }),
+                signal
+              )
+              if (signal.aborted) return
+            }
+            decision = effectiveReviewDecision(roundObj)
+          }
           if (decision.verdict === 'ok') {
             // レビュー＋メイン価値検証 OK → セキュリティチェックへ（on-approve または every-round）
             if (run.securityMode !== 'off') {
@@ -1330,6 +1461,11 @@ export class AgentLoopService {
               )
               if (signal.aborted) return
               if (sec.verdict === 'ok') {
+                roundObj.qualityGate = evaluateRoundQualityGate({
+                  baselineGate: roundObj.context.deterministicGate,
+                  reviewApprovedNoChanges: true
+                })
+                await this.persistRoundKnowledge(root, run, roundObj)
                 roundObj.finishedAt = this.now().toISOString()
                 await this.finishRun(root, run, 'approved', decision.summary)
                 return
@@ -1349,6 +1485,11 @@ export class AgentLoopService {
               continue
             }
 
+            roundObj.qualityGate = evaluateRoundQualityGate({
+              baselineGate: roundObj.context.deterministicGate,
+              reviewApprovedNoChanges: true
+            })
+            await this.persistRoundKnowledge(root, run, roundObj)
             roundObj.finishedAt = this.now().toISOString()
             await this.finishRun(root, run, 'approved', decision.summary)
             return
@@ -1490,6 +1631,7 @@ export class AgentLoopService {
 
     const prevRounds = run.rounds.slice(0, -1)
     const prevImpl = [...prevRounds].reverse().find((r) => r.implement)?.implement
+    const knowledge = await this.readKnowledge(root)
     const prompt = buildReviewerPrompt({
       projectName: run.projectName,
       goal: run.goal,
@@ -1499,6 +1641,7 @@ export class AgentLoopService {
       previousRounds: prevRounds,
       steeringNotes: run.steeringNotes,
       lessons,
+      knowledge,
       useChrome: !!opts?.useChrome,
       systemValueStatement: run.systemValueStatement,
       valueRequirements: run.valueRequirements,
@@ -1637,6 +1780,7 @@ export class AgentLoopService {
     const triageReportFile = `${roundRel}/triage.md`
     const resultFile = `${roundRel}/main-result.json`
 
+    const knowledge = await this.readKnowledge(root)
     const prompt = buildMainTriagePrompt({
       projectName: run.projectName,
       goal: run.goal,
@@ -1650,6 +1794,7 @@ export class AgentLoopService {
       previousRounds: run.rounds.slice(0, -1),
       steeringNotes: run.steeringNotes,
       lessons,
+      knowledge,
       systemValueStatement: run.systemValueStatement,
       valueRequirements: run.valueRequirements,
       maxFindingsPerRound: run.maxFindingsPerRound ?? AGENT_LOOP_LIMITS.defaultFindingsPerRound,
@@ -1780,7 +1925,10 @@ export class AgentLoopService {
     const focusedFindings = batch.selected
     const deferredFindingsCount = batch.deferred.length
 
-    const lessons = await this.readLessons(root)
+    const [lessons, knowledge] = await Promise.all([
+      this.readLessons(root),
+      this.readKnowledge(root)
+    ])
     const prompt = buildImplementerPrompt({
       projectName: run.projectName,
       goal: run.goal,
@@ -1792,6 +1940,7 @@ export class AgentLoopService {
       context: roundObj.context,
       steeringNotes: run.steeringNotes,
       lessons,
+      knowledge,
       systemValueStatement: run.systemValueStatement,
       valueRequirements: run.valueRequirements,
       reviewReportFile: roundObj.review?.reportFile,
@@ -1882,16 +2031,53 @@ export class AgentLoopService {
       : null
     const inlineDiff = git.diffSnippet ? git.diffSnippet.slice(0, AGENT_LOOP_LIMITS.maxInlineDiffChars) : undefined
 
-    // Git チェックポイントモードが有効なら、開始前からあった未追跡ファイルを除外してこのラウンドの変更をコミットする
+    // ゼロ退行プロモーションゲート: チェックポイントコミット前に決定論検証（型・単体テスト・E2E）を実行し、
+    // 緑ベースラインからの退行や失敗数悪化があれば変更パッチを退避して自動ロールバックする。
     const gitMode = run.gitCheckpointMode ?? 'branch'
-    const checkpoint: { sha?: string; message?: string } = gitMode !== 'off' && gitChangedFiles.length > 0
-      ? await createGitCheckpointCommit(root, roundObj.round, summary, run.baselineUntrackedFiles ?? []).catch(() => ({}))
-      : {}
-
-    // 実装後のビルド・実機反映コマンドが設定されていれば、コミット直後に自動実行して localhost を最新化する
-    const postCommandResult = !quotaExhausted && !networkInterrupted && !signal.aborted && run.postImplementCommand?.trim()
-      ? await this.executePostImplementCommand(root, run.postImplementCommand.trim(), signal)
+    const rollbackEnabled = run.rollbackOnRegression !== false
+    const verifyCmd = run.verifyCommand?.trim()
+    const postVerifyGate = !quotaExhausted && !networkInterrupted && !signal.aborted && verifyCmd && gitChangedFiles.length > 0
+      ? await this.executeDeterministicGate(root, verifyCmd, signal, roundObj.context.serverHealth?.url ?? run.healthCheckUrl)
       : undefined
+
+    let qualityGate = evaluateRoundQualityGate({
+      baselineGate: roundObj.context.deterministicGate,
+      postGate: postVerifyGate,
+      implementTimedOut: execRes.timedOut,
+      implementQuotaExhausted: quotaExhausted
+    })
+
+    let checkpoint: { sha?: string; message?: string } = {}
+    let postCommandResult: LoopPostCommandResult | undefined
+
+    if (qualityGate.regressionDetected && rollbackEnabled && gitMode !== 'off' && gitChangedFiles.length > 0) {
+      const failedPatchRel = `${AGENT_LOOP_DIR}/${run.id}/round-${roundObj.round}/failed.patch`
+      if (git.diffSnippet) {
+        const savedPatch = await this.writeContainedMarkdown(root, failedPatchRel, git.diffSnippet.slice(0, AGENT_LOOP_LIMITS.maxDiffFileChars))
+        if (savedPatch) qualityGate.failedPatchFile = savedPatch
+      }
+      const rolledBack = await rollbackUncommittedChanges(root, run.baselineUntrackedFiles ?? []).catch(() => false)
+      qualityGate.rolledBack = rolledBack
+      qualityGate.passed = false
+    } else {
+      // 退行なし（または赤ベースラインからの改善）→ チェックポイントコミット＆実装後反映コマンドを実行
+      checkpoint = gitMode !== 'off' && gitChangedFiles.length > 0
+        ? await createGitCheckpointCommit(root, roundObj.round, summary, run.baselineUntrackedFiles ?? []).catch(() => ({}))
+        : {}
+      postCommandResult = !quotaExhausted && !networkInterrupted && !signal.aborted && run.postImplementCommand?.trim()
+        ? await this.executePostImplementCommand(root, run.postImplementCommand.trim(), signal)
+        : undefined
+      if (postCommandResult) {
+        qualityGate = evaluateRoundQualityGate({
+          baselineGate: roundObj.context.deterministicGate,
+          postGate: postVerifyGate,
+          postCommandResult,
+          implementTimedOut: execRes.timedOut,
+          implementQuotaExhausted: quotaExhausted
+        })
+      }
+    }
+    roundObj.qualityGate = qualityGate
 
     const impl: LoopImplementResult = {
       agent: roleCfg.agent,
@@ -1933,6 +2119,7 @@ export class AgentLoopService {
     }
     roundObj.implement = impl
     run.updatedAt = impl.finishedAt
+    await this.persistRoundKnowledge(root, run, roundObj, batch.deferred)
     await this.persistRoundReadme(root, run, roundObj)
     await this.writeRun(root, run)
     await this.publish()
@@ -2185,7 +2372,8 @@ export class AgentLoopService {
 
     this.stopManagedDevServer()
     try {
-      const resolved = resolveSpawn(trusted.path, args, process.env)
+      const childEnv = this.buildCommandProcessEnv(trusted.path, dirs)
+      const resolved = resolveSpawn(trusted.path, args, childEnv)
       const child = spawn(resolved.file, resolved.args, {
         cwd: root,
         env: resolved.env,
@@ -2218,10 +2406,72 @@ export class AgentLoopService {
     }
   }
 
+  private buildCommandProcessEnv(
+    trustedExecutablePath: string,
+    dirs?: readonly string[],
+    healthUrl?: string
+  ): NodeJS.ProcessEnv {
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...e2eTerminalEnv(this.deps.getE2EPreferences?.())
+    }
+    if (healthUrl) {
+      env.APP_URL = env.APP_URL || healthUrl
+    }
+    if (process.platform !== 'win32') {
+      const binDir = dirname(trustedExecutablePath)
+      const current = (env.PATH || '').split(':').filter(Boolean)
+      const merged = Array.from(new Set([binDir, ...(dirs ?? []), ...current]))
+      env.PATH = merged.join(':')
+    }
+    // 対話プロンプト（wrangler (Y/n) や npx 確認等）で検証・反映コマンドがハングしないよう非対話環境を明示する
+    env.CI = env.CI || 'true'
+    env.WRANGLER_SEND_METRICS = 'false'
+    env.npm_config_yes = 'true'
+    return env
+  }
+
+  private async syncRunConfigFromDisk(root: string, run: LoopRun): Promise<void> {
+    try {
+      const latest = await this.readConfig(root)
+      run.roles = latest.roles
+      run.fallbackImplementer = latest.fallbackImplementer
+      run.maxFindingsPerRound = latest.maxFindingsPerRound
+      run.requireFindingScreenshots = latest.requireFindingScreenshots
+      run.enforceDeterministicGate = latest.enforceDeterministicGate
+      run.rollbackOnRegression = latest.rollbackOnRegression
+      run.lockValuesWithDeterministicTests = latest.lockValuesWithDeterministicTests
+      run.deterministicTools = latest.deterministicTools
+      run.chromeReviewCadence = latest.chromeReviewCadence
+      if (latest.efficiencyStrategy) run.efficiencyStrategy = latest.efficiencyStrategy
+      if (latest.postImplementCommand) {
+        run.postImplementCommand = latest.postImplementCommand
+      } else if (!run.postImplementCommand) {
+        const detectedPost = await detectDefaultPostImplementCommand(root).catch(() => '')
+        if (detectedPost) run.postImplementCommand = detectedPost
+      }
+      if (latest.verifyCommand) {
+        run.verifyCommand = latest.verifyCommand
+      } else if (latest.enforceDeterministicGate) {
+        const detected = await detectDefaultVerifyCommand(root, {
+          strictCache: this.deps.getE2EPreferences?.()?.strictCacheInGate !== false
+        }).catch(() => '')
+        if (detected) run.verifyCommand = detected
+      }
+      if (latest.maxDurationHours === 0) {
+        run.maxDurationHours = 0
+        delete run.deadlineAt
+      }
+    } catch {
+      // ignore disk read errors mid-loop
+    }
+  }
+
   private async executeDeterministicGate(
     root: string,
     rawCommand: string,
-    signal: AbortSignal
+    signal: AbortSignal,
+    healthUrl?: string
   ): Promise<LoopPostCommandResult> {
     if (this.deps.runDeterministicGate) {
       return this.deps.runDeterministicGate(root, rawCommand, signal).catch((err): LoopPostCommandResult => ({
@@ -2232,7 +2482,7 @@ export class AgentLoopService {
         outputTail: err instanceof Error ? err.message : String(err)
       }))
     }
-    return this.executeChainedCommand(root, rawCommand, signal)
+    return this.executeChainedCommand(root, rawCommand, signal, healthUrl)
   }
 
   /**
@@ -2259,7 +2509,8 @@ export class AgentLoopService {
   private async executeChainedCommand(
     root: string,
     rawCommand: string,
-    signal: AbortSignal
+    signal: AbortSignal,
+    healthUrl?: string
   ): Promise<LoopPostCommandResult> {
     const started = Date.now()
     const segments = rawCommand
@@ -2305,7 +2556,8 @@ export class AgentLoopService {
       appendTail(`$ ${seg}\n`)
       const exitCode = await new Promise<number | null>((resolveCode) => {
         try {
-          const resolved = resolveSpawn(trusted.path, args, process.env)
+          const childEnv = this.buildCommandProcessEnv(trusted.path, dirs, healthUrl)
+          const resolved = resolveSpawn(trusted.path, args, childEnv)
           const child = spawn(resolved.file, resolved.args, {
             cwd: root,
             env: resolved.env,
@@ -2402,15 +2654,17 @@ export class AgentLoopService {
   }
 
   private async syncSharedMarkdownDocs(root: string, projectId: string | null, projectName: string): Promise<void> {
-    const [lessonsText, runs, fb] = await Promise.all([
+    const [lessonsText, runs, fb, knowledge] = await Promise.all([
       this.readLessons(root),
       this.listRuns(root),
-      this.fetchFeedbackOverview().catch(() => ({ path: null, themesCount: 0, preview: '' }))
+      this.fetchFeedbackOverview().catch(() => ({ path: null, themesCount: 0, preview: '' })),
+      this.readKnowledge(root)
     ])
     const errors = this.deps.getBrowserErrors ? this.deps.getBrowserErrors(projectId).slice(0, 100) : []
     const lessonsCount = lessonsText.split(/\r?\n/).filter((l) => l.trim().startsWith('- ')).length
     await Promise.all([
       this.ensureLessonsFile(root),
+      this.writeContainedMarkdown(root, AGENT_LOOP_KNOWLEDGE_MD, formatExplorationKnowledgeMarkdown(knowledge)),
       this.writeContainedMarkdown(root, AGENT_LOOP_ERRORS_FILE, formatBrowserErrorsMarkdown(errors)),
       this.writeContainedMarkdown(root, AGENT_LOOP_FEEDBACK_FILE, formatFerretFeedbackMarkdown(fb)),
       this.writeContainedMarkdown(
@@ -2704,6 +2958,53 @@ export class AgentLoopService {
         return ''
       }
     })
+  }
+
+  private async readKnowledge(root: string): Promise<LoopExplorationKnowledge> {
+    return this.withIoLock(root, async () => {
+      const file = join(root, ...AGENT_LOOP_KNOWLEDGE_JSON.split('/'))
+      try {
+        assertContained(root, file)
+        const raw = await readFileNoFollow(file, 'utf8', { maxBytes: 512 * 1024 })
+        return sanitizeExplorationKnowledge(JSON.parse(raw))
+      } catch {
+        return createEmptyExplorationKnowledge()
+      }
+    })
+  }
+
+  private async writeKnowledge(root: string, knowledge: LoopExplorationKnowledge): Promise<void> {
+    return this.withIoLock(root, async () => {
+      const dir = join(root, ...AGENT_LOOP_DIR.split('/'))
+      const jsonFile = join(root, ...AGENT_LOOP_KNOWLEDGE_JSON.split('/'))
+      const mdFile = join(root, ...AGENT_LOOP_KNOWLEDGE_MD.split('/'))
+      await ensureGitExclude(root).catch(() => undefined)
+      await mkdirContained(dir, { root })
+      assertContained(root, jsonFile)
+      assertContained(root, mdFile)
+      await Promise.all([
+        this.writeTextSafe(jsonFile, `${JSON.stringify(knowledge, null, 2)}\n`),
+        this.writeTextSafe(mdFile, formatExplorationKnowledgeMarkdown(knowledge))
+      ])
+    })
+  }
+
+  private async persistRoundKnowledge(
+    root: string,
+    run: LoopRun,
+    roundObj: LoopRound,
+    deferredFindings?: readonly LoopFinding[]
+  ): Promise<void> {
+    try {
+      const current = await this.readKnowledge(root)
+      const next = updateExplorationKnowledge(current, run, roundObj, {
+        deferredFindings,
+        e2eTestFiles: roundObj.context.e2eTestFiles
+      })
+      await this.writeKnowledge(root, next)
+    } catch {
+      // 非致命
+    }
   }
 
   private async persistLessons(root: string, run: LoopRun): Promise<void> {

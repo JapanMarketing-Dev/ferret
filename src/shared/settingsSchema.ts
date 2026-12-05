@@ -338,6 +338,23 @@ export const SETTINGS_SCHEMA: JsonSchema = {
     },
     agentPrompt: str('One-line instruction sent to the agent with a review. {{path}} is the absolute path of feedback.md, {{relpath}} the project-relative path. Omit for the default.', { maxLength: 2000 }),
     agentLoopPrompt: str('Default recurring prompt used automatically whenever the Agent Loop runs. Omit to use the built-in default.', { maxLength: 4000 }),
+    e2eTesting: {
+      type: 'object',
+      description: 'Global E2E (e2e.com) and deterministic test AI & replay configuration shared across all projects.',
+      additionalProperties: false,
+      properties: {
+        provider: {
+          type: 'string',
+          description: 'AI provider used for E2E authoring and healing steps (claude-code and codex use subscription ACP without API keys).',
+          enum: ['claude-code', 'codex', 'chatgpt', 'copilot', 'vercel', 'openrouter', 'openai', 'anthropic', 'google', 'openai-compatible'],
+          default: 'claude-code'
+        },
+        model: str('Optional model override for E2E authoring/healing steps.', { maxLength: 120 }),
+        baseUrl: str('Base URL when provider is openai-compatible (e.g. http://127.0.0.1:11434/v1).', { maxLength: 500 }),
+        autoBootstrap: bool('Automatically scaffold deterministic E2E setup for repositories on start or mid-run resume.', { default: true }),
+        strictCacheInGate: bool('Run E2E deterministic pre-gate with --strict-cache (0 LLM calls).', { default: true })
+      }
+    },
     whisperModel: str('Absolute path of the local whisper.cpp model (ggml .bin) used for local transcription.'),
     capture: {
       type: 'object',

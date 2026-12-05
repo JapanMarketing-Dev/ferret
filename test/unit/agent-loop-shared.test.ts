@@ -15,8 +15,12 @@ import {
   buildSecurityPrompt,
   buildTerminalStepRequest,
   computeFindingsTrend,
+  computeRunQualityPassRate,
+  createEmptyExplorationKnowledge,
   defaultModelForAgent,
   detectReviewStagnation,
+  evaluateRoundQualityGate,
+  formatExplorationKnowledgeMarkdown,
   formatModelDisplay,
   formatMorningSummaryMarkdown,
   isLoopRunning,
@@ -25,6 +29,7 @@ import {
   mergeLoopLessons,
   modelsForAgent,
   normalizeGoalInput,
+  parseDeterministicFailureCount,
   parseImplementReport,
   parseMainTriage,
   parseStepVerdict,
@@ -35,7 +40,11 @@ import {
   sanitizeBenchmarkUrl,
   sanitizeLocalHealthUrl,
   sanitizeModelName,
-  summarizeRunProgress
+  selectFocusedFindingsBatch,
+  summarizeLiveAgentActivity,
+  summarizeRunProgress,
+  trimSentenceSafe,
+  updateExplorationKnowledge
 } from '@shared/agentLoop'
 import { decodeCenterTab, encodeCenterTab } from '@shared/projectSession'
 
@@ -201,9 +210,18 @@ describe('エージェントループの既定値とサニタイズ', () => {
       rounds: []
     })
     expect(md).toContain('Agent Loop 成果レポート — DemoApp')
+    expect(md).toContain('1. どれぐらい良くなったか')
+    expect(md).toContain('2. どこを改善したか')
     expect(md).toContain('10h 0m')
     expect(md).toContain('ferret/loop-20261205-000000-ab12')
     expect(md).toContain('V1')
+
+    expect(
+      summarizeLiveAgentActivity('\u001b[32m╭──────╮\u001b[0m\n│ ▸ Running npx vitest run src/billing.test.ts │\n{\n  "verdict": "ok"\n}\n</ferret_fix>\n')
+    ).toBe('Running npx vitest run src/billing.test.ts')
+    expect(
+      summarizeLiveAgentActivity('╭──────╮\n│ ▸ Editing worker/api/billing.ts │\n╰──────╯\n')
+    ).toBe('Editing worker/api/billing.ts')
   })
 
   it('runId と中央タブ agent-loop の検証', () => {
@@ -363,7 +381,7 @@ describe('判定のパースとプロンプト生成・教訓の蓄積', () => {
     expect(reviewPrompt).toContain('TypeError: x is null')
     expect(reviewPrompt).toContain('Always verify empty states')
     expect(reviewPrompt).toContain('Check dark theme contrast')
-    expect(reviewPrompt).toContain('Live Chrome Full-Screen & Full-Feature Verification')
+    expect(reviewPrompt).toContain('Adversarial Human-Proxy Chrome Inspection')
     expect(reviewPrompt).toContain('DO NOT STOP AT THE TOP/LANDING PAGE')
     expect(reviewPrompt).toContain('ferret-feedback (10 themes)')
     expect(reviewPrompt).toContain('/home/user/.claude/skills/ferret-feedback/feedback.md')
@@ -532,5 +550,101 @@ describe('判定のパースとプロンプト生成・教訓の蓄積', () => {
     expect(triagePrompt).toContain('triage.md')
     expect(triagePrompt).toContain('すべての機能が1クリックで完了すること')
     expect(triagePrompt).toContain('[V1]')
+  })
+
+  it('創薬AI型の探索知識ベース・品質合格率KPI・ゼロ退行判定・敵対的分離が正しく機能する', () => {
+    // 1. 失敗件数パーサ（Vitest / TypeScript）
+    expect(parseDeterministicFailureCount('Tests  53 failed | 120 passed')).toBe(53)
+    expect(parseDeterministicFailureCount('Found 21 errors in 8 files.')).toBe(21)
+
+    // 2. ゼロ退行ゲート判定（緑→緑合格 / 緑→赤退行 / 赤53→赤12改善 / 赤53→赤60退行）
+    const greenGate = { command: 'npm test', ok: true, exitCode: 0, durationMs: 100 }
+    const red53 = { command: 'npm test', ok: false, exitCode: 1, durationMs: 100, outputTail: 'Tests  53 failed | 10 passed' }
+    const red12 = { command: 'npm test', ok: false, exitCode: 1, durationMs: 100, outputTail: 'Tests  12 failed | 51 passed' }
+    const red60 = { command: 'npm test', ok: false, exitCode: 1, durationMs: 100, outputTail: 'Tests  60 failed | 3 passed' }
+    expect(evaluateRoundQualityGate({ baselineGate: greenGate, postGate: greenGate }).passed).toBe(true)
+    expect(evaluateRoundQualityGate({ baselineGate: greenGate, postGate: red12 }).regressionDetected).toBe(true)
+    const improved = evaluateRoundQualityGate({ baselineGate: red53, postGate: red12 })
+    expect(improved.regressionDetected).toBe(false)
+    expect(improved.passed).toBe(false)
+    expect(evaluateRoundQualityGate({ baselineGate: red53, postGate: red60 }).regressionDetected).toBe(true)
+
+    // 3. 1ラウンド品質合格率 KPI
+    const passRate = computeRunQualityPassRate([
+      { round: 1, startedAt: '', context: { collectedAt: '', appShots: [], benchmarkShots: [], benchmarkUrls: [], errors: [], previousLessonsCount: 0, previousFeedbackSnippet: '', valueUseCaseSummary: '' }, qualityGate: { passed: true, deterministicGreen: true, regressionDetected: false, reason: 'OK' } },
+      { round: 2, startedAt: '', context: { collectedAt: '', appShots: [], benchmarkShots: [], benchmarkUrls: [], errors: [], previousLessonsCount: 0, previousFeedbackSnippet: '', valueUseCaseSummary: '' }, qualityGate: { passed: false, deterministicGreen: false, regressionDetected: true, rolledBack: true, reason: 'Regressed' } },
+      { round: 3, startedAt: '', context: { collectedAt: '', appShots: [], benchmarkShots: [], benchmarkUrls: [], errors: [], previousLessonsCount: 0, previousFeedbackSnippet: '', valueUseCaseSummary: '' }, qualityGate: { passed: true, deterministicGreen: true, regressionDetected: false, reason: 'OK' } }
+    ])
+    expect(passRate).toEqual({ total: 3, passed: 2, failed: 1, rolledBack: 1, rate: 67 })
+
+    // 4. バッチ上限キャップ & 創薬AI型 探索知識ベース更新
+    const { batch, deferred } = selectFocusedFindingsBatch([
+      { id: 'F1', severity: 'low', category: 'ui', title: 'Low item', detail: 'd' },
+      { id: 'F2', severity: 'critical', category: 'bug', title: 'Billing mismatch', detail: 'd' },
+      { id: 'F3', severity: 'high', category: 'value', title: 'Dead-end approval', detail: 'd' }
+    ], 2)
+    expect(batch.map((f) => f.id)).toEqual(['F2', 'F3'])
+    expect(deferred.map((f) => f.id)).toEqual(['F1'])
+
+    const kb = updateExplorationKnowledge(
+      createEmptyExplorationKnowledge(),
+      { id: 'run-1', valueRequirements: [{ id: 'V1', text: '料金モデル統一', status: 'verified' }] },
+      {
+        round: 1,
+        startedAt: '',
+        context: { collectedAt: '', appShots: [], benchmarkShots: [], benchmarkUrls: [], errors: [], previousLessonsCount: 0, previousFeedbackSnippet: '', valueUseCaseSummary: '', e2eTestFiles: ['tests/core.e2e.ts'] },
+        triage: {
+          agent: 'antigravity', model: 'gemini-4-neon-high', verdict: 'needs_changes', allHumanValuesSatisfied: false,
+          summary: 'Checked', acceptedFindings: batch, dismissedFindings: [],
+          valueChecks: [{ id: 'V1', status: 'verified', note: 'E2E passed' }], lessons: [],
+          startedAt: '', finishedAt: '', durationMs: 10, exitCode: 0
+        },
+        qualityGate: { passed: false, deterministicGreen: false, regressionDetected: true, rolledBack: true, reason: 'Vitest 53 failed' }
+      },
+      { deferredFindings: deferred }
+    )
+    expect(kb.invariants.some((i) => i.id === 'V1' && i.lockedByTest === 'tests/core.e2e.ts')).toBe(true)
+    expect(kb.failurePatterns.some((p) => p.domain === 'regression')).toBe(true)
+    expect(kb.frontierQueue.some((q) => q.id === 'F1')).toBe(true)
+    expect(kb.stats).toEqual({ totalRounds: 1, passedRounds: 0, regressionBlockedRounds: 1, qualityPassRate: 0 })
+
+    const kbMd = formatExplorationKnowledgeMarkdown(kb)
+    expect(kbMd).toContain('1ラウンド品質合格率')
+    expect(kbMd).toContain('V1')
+    expect(kbMd).toContain('Low item')
+
+    // 5. 敵対的分離: Reviewer プロンプトは Implementer の自己申告（summary）を見ず、知識ベースを受け取る
+    const criticPrompt = buildReviewerPrompt({
+      projectName: 'DemoApp',
+      goal: DEFAULT_AGENT_LOOP_PROMPT,
+      round: 2,
+      maxRounds: 5,
+      context: { collectedAt: '', appShots: [], benchmarkShots: [], benchmarkUrls: [], errors: [], previousLessonsCount: 0, previousFeedbackSnippet: '', valueUseCaseSummary: '' },
+      previousRounds: [
+        {
+          round: 1,
+          startedAt: '',
+          context: { collectedAt: '', appShots: [], benchmarkShots: [], benchmarkUrls: [], errors: [], previousLessonsCount: 0, previousFeedbackSnippet: '', valueUseCaseSummary: '' },
+          implement: {
+            agent: 'antigravity', model: 'gemini-4-neon-high',
+            summary: 'SECRET_IMPLEMENTER_EXCUSE_SHOULD_BE_HIDDEN',
+            filesChanged: ['src/billing.ts'], startedAt: '', finishedAt: '', durationMs: 10, exitCode: 0
+          }
+        }
+      ],
+      steeringNotes: [],
+      lessons: '',
+      knowledge: kb,
+      useChrome: true
+    })
+    expect(criticPrompt).not.toContain('SECRET_IMPLEMENTER_EXCUSE_SHOULD_BE_HIDDEN')
+    expect(criticPrompt).toContain('Cumulative Exploration Knowledge Base')
+    expect(criticPrompt).toContain('Independent Adversarial Concept Critic')
+
+    // 6. 長い価値要件（800文字）が 400 文字で途中切断されないこと＆文途中切れ防止
+    const longReq = 'あ'.repeat(750)
+    const cfg = sanitizeAgentLoopConfig({ valueRequirements: [{ id: 'V1', text: longReq, status: 'pending' }] })
+    expect(cfg.valueRequirements[0]!.text).toBe(longReq)
+    expect(trimSentenceSafe('最初の文です。次の長い文がここに続きますが安全に切られます。', 14)).toBe('最初の文です。')
   })
 })

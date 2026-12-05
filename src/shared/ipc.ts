@@ -258,6 +258,8 @@ export interface IpcRequests {
   'settings:agentPrompt': (template: string) => void
   /** エージェントループの固定プロンプト。空文字で既定文に戻す */
   'settings:agentLoopPrompt': (prompt: string) => void
+  /** Ferret 全体の E2E・決定論テスト AI / 実行設定を更新する */
+  'settings:e2eTesting': (prefs: import('./e2eSettings').E2ETestingPreferences) => void
   /** Agent への依頼文の変更（src/shared/agentRequests.ts）。定期の送った時刻は main が持つ */
   'settings:agentRequests': (prefs: import('./agentRequests').AgentRequestPrefs) => void
   /** 選んだ依頼文を、開いているプロジェクトの Agent へ送る（複数ならまとめて1つの依頼） */
@@ -869,6 +871,7 @@ export const IPC_REQUEST_CHANNELS = [
   'agents:resources',
   'settings:agentPrompt',
   'settings:agentLoopPrompt',
+  'settings:e2eTesting',
   'settings:agentRequests',
   'agentRequests:send',
   'devPlaybook:state', 'devPlaybook:add', 'devPlaybook:addFile', 'devPlaybook:digest', 'devPlaybook:rebuild', 'devPlaybook:setEnabled', 'devPlaybook:remove',

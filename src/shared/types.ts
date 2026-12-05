@@ -420,6 +420,8 @@ export interface Settings {
   agentPrompt?: string
   /** エージェントループで毎回使う固定プロンプト。未設定・空なら既定文（src/shared/agentLoop.ts） */
   agentLoopPrompt?: string
+  /** Ferret 全体で共有する E2E・決定論テストの AI / 実行設定（キーは入れない。src/shared/e2eSettings.ts） */
+  e2eTesting?: import('./e2eSettings').E2ETestingPreferences
   /** 全体（すべてのプロダクト）で人が書く、共通のルールとプロダクトごとのルール（src/shared/orchestrator.ts） */
   orchestra?: import('./orchestrator').OrchestraRules
   /** Agent への依頼文（dream・コンパクト・セキュリティなど。src/shared/agentRequests.ts） */
